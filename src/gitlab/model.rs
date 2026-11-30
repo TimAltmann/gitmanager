@@ -2835,7 +2835,12 @@ mod tests {
         // GitLab meldet nur den ersten Check: Entwurf/Approvals verdecken CONFLICT
         let snap = sample_snapshot(false);
         let mut mr = by_iid(&snap.mine, 412).clone();
-        for status in ["DRAFT_STATUS", "NOT_APPROVED", "CHECKING", "DISCUSSIONS_NOT_RESOLVED"] {
+        for status in [
+            "DRAFT_STATUS",
+            "NOT_APPROVED",
+            "CHECKING",
+            "DISCUSSIONS_NOT_RESOLVED",
+        ] {
             mr.detailed_merge_status = Some(status.to_string());
             mr.conflicts = Some(true);
             assert!(has_conflicts(&mr), "{status}");
