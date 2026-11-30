@@ -461,7 +461,7 @@ fn mr_fragment() -> Fragment {
     items.push(Field::object("headPipeline", &["Pipeline"], scalars("status path")).into());
     items.extend(scalars(
         "resolvableDiscussionsCount resolvedDiscussionsCount detailedMergeStatus \
-         userNotesCount commitCount",
+         conflicts userNotesCount commitCount",
     ));
     let mut reviewer = scalars("username name");
     let interaction = Field::object(
@@ -1114,6 +1114,9 @@ pub struct MrNode {
     pub resolvable_discussions: Option<u32>,
     pub resolved_discussions: Option<u32>,
     pub detailed_merge_status: Option<String>,
+    /// `conflicts` (= `cannot_be_merged?`): unabhängig davon, welchen
+    /// Check `detailedMergeStatus` als ersten meldet (Entwurf, Approvals …)
+    pub conflicts: Option<bool>,
     pub reviewers: Option<Vec<ReviewerNode>>,
     /// Nur bei Erwähnungen (`opened`, `closed`, `merged`, …)
     pub state: Option<String>,
@@ -1304,6 +1307,7 @@ fn parse_mr(v: &Value) -> Option<MrNode> {
         resolvable_discussions: number(v, "resolvableDiscussionsCount"),
         resolved_discussions: number(v, "resolvedDiscussionsCount"),
         detailed_merge_status: text(v, "detailedMergeStatus"),
+        conflicts: flag(v, "conflicts"),
         reviewers: nodes(v, "reviewers").map(|n| {
             n.into_iter()
                 .map(|r| ReviewerNode {
@@ -1722,6 +1726,8 @@ mod tests {
         assert_eq!(mr.approvals_left, None);
         assert_eq!(mr.approved_by, Some(Vec::new()));
         assert_eq!(mr.detailed_merge_status.as_deref(), Some("DRAFT_STATUS"));
+        // Entwurf verdeckt CONFLICT in `detailedMergeStatus`, `conflicts` nicht
+        assert_eq!(mr.conflicts, Some(true));
     }
 
     #[test]
@@ -2433,7 +2439,7 @@ mod tests {
     fn dashboard_text_contains_mr_fragment() {
         let text = dashboard().text();
         assert!(text.starts_with("query GmDashboard { metadata { version enterprise } currentUser { username name authored: authoredMergeRequests(state: opened, first: 50, sort: UPDATED_DESC) { pageInfo { hasNextPage endCursor } nodes { ...Mr } } reviewing: reviewRequestedMergeRequests("), "{text}");
-        let fragment = "fragment Mr on MergeRequest { id iid title draft webUrl webPath updatedAt sourceBranch targetBranch sourceBranchExists diffHeadSha project { fullPath } sourceProject { fullPath } author { username name } approvedBy { nodes { username name bot } } approvalsRequired approvalsLeft headPipeline { status path } resolvableDiscussionsCount resolvedDiscussionsCount detailedMergeStatus userNotesCount commitCount reviewers { nodes { username name mergeRequestInteraction { reviewState } } } }";
+        let fragment = "fragment Mr on MergeRequest { id iid title draft webUrl webPath updatedAt sourceBranch targetBranch sourceBranchExists diffHeadSha project { fullPath } sourceProject { fullPath } author { username name } approvedBy { nodes { username name bot } } approvalsRequired approvalsLeft headPipeline { status path } resolvableDiscussionsCount resolvedDiscussionsCount detailedMergeStatus conflicts userNotesCount commitCount reviewers { nodes { username name mergeRequestInteraction { reviewState } } } }";
         assert!(text.ends_with(fragment), "{text}");
         assert_eq!(text.matches("...Mr").count(), 2);
         assert_eq!(text.matches("fragment Mr").count(), 1);
