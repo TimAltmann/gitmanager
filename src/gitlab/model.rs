@@ -201,6 +201,8 @@ pub struct MergeRequest {
     pub threads_open: u32,
     pub threads_resolved: u32,
     pub detailed_merge_status: Option<String>,
+    /// GraphQL `conflicts`; `None` = Feld fehlt (altes GitLab)
+    pub conflicts: Option<bool>,
     pub reviewers: Vec<Reviewer>,
     /// Unix-Sekunden
     pub updated_at: Option<i64>,
@@ -244,6 +246,7 @@ impl MergeRequest {
             resolvable_discussions,
             resolved_discussions,
             detailed_merge_status,
+            conflicts,
             reviewers,
             state: _,
             user_notes_count,
@@ -303,6 +306,7 @@ impl MergeRequest {
             threads_open: resolvable_discussions.unwrap_or(0).saturating_sub(resolved),
             threads_resolved: resolved,
             detailed_merge_status,
+            conflicts,
             reviewers,
             updated_at: updated_at.as_deref().and_then(parse_rfc3339),
             reasons: Vec::new(),
@@ -1169,12 +1173,16 @@ pub fn ready(mr: &MergeRequest) -> bool {
         && mr.threads_open == 0
 }
 
-/// Merge-Konflikte mit dem Ziel-Branch (`detailedMergeStatus == CONFLICT`);
-/// ohne das Feld (altes GitLab) unbekannt → `false`.
+/// Merge-Konflikte mit dem Ziel-Branch: GraphQL `conflicts` oder
+/// `detailedMergeStatus == CONFLICT`. Letzteres allein reicht nicht – GitLab
+/// meldet dort nur den ersten fehlschlagenden Check, ein Entwurf oder
+/// fehlende Approvals verdecken den Konflikt. Ohne beide Felder → `false`.
 pub fn has_conflicts(mr: &MergeRequest) -> bool {
-    mr.detailed_merge_status
-        .as_deref()
-        .is_some_and(|s| s.eq_ignore_ascii_case("CONFLICT"))
+    mr.conflicts == Some(true)
+        || mr
+            .detailed_merge_status
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("CONFLICT"))
 }
 
 /// (gegeben, erforderlich, fehlend). `left` von GitLab (kennt z. B. Code
@@ -2820,6 +2828,28 @@ mod tests {
         // Altes GitLab ohne das Feld: unbekannt, kein Chip
         mr.detailed_merge_status = None;
         assert!(!has_conflicts(&mr));
+    }
+
+    #[test]
+    fn conflicts_flag_wins_over_other_merge_status() {
+        // GitLab meldet nur den ersten Check: Entwurf/Approvals verdecken CONFLICT
+        let snap = sample_snapshot(false);
+        let mut mr = by_iid(&snap.mine, 412).clone();
+        for status in [
+            "DRAFT_STATUS",
+            "NOT_APPROVED",
+            "CHECKING",
+            "DISCUSSIONS_NOT_RESOLVED",
+        ] {
+            mr.detailed_merge_status = Some(status.to_string());
+            mr.conflicts = Some(true);
+            assert!(has_conflicts(&mr), "{status}");
+            mr.conflicts = Some(false);
+            assert!(!has_conflicts(&mr), "{status}");
+        }
+        mr.detailed_merge_status = None;
+        mr.conflicts = Some(true);
+        assert!(has_conflicts(&mr));
     }
 
     #[test]
