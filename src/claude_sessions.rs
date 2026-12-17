@@ -322,7 +322,7 @@ impl SessionScan {
 /// Ergebnis je Datei, gültig solange Änderungszeit und Größe gleich sind.
 #[derive(Debug)]
 struct CachedFile {
-    mtime: i64,
+    mtime: Option<std::time::SystemTime>,
     len: u64,
     session: Option<AiSession>,
     /// Arbeitsordner aus der ganzen Datei (erst gelesen, wenn Kopf und
@@ -521,8 +521,7 @@ pub fn scan_sessions(
     cache: &mut SessionCache,
 ) -> SessionScan {
     let mut seen = HashSet::new();
-    let mut sessions = Vec::new();
-    let mut logs = HashMap::new();
+    let mut candidates = Vec::new();
     let targets = session_targets(repos);
     let matcher = RepoMatcher::new(&targets);
     let project_dirs = std::fs::read_dir(projects_dir)
@@ -544,11 +543,7 @@ pub fn scan_sessions(
             if !meta.is_file() {
                 continue;
             }
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_secs() as i64);
+            let mtime = meta.modified().ok();
             let len = meta.len();
             let fresh = cache
                 .entries
@@ -581,14 +576,28 @@ pub fn scan_sessions(
                     session.work_dirs = full.clone();
                 }
             }
-            logs.insert(
-                session.id.clone(),
-                vec![crate::work_week::LogPart::whole(path)],
-            );
-            sessions.push(session);
+            candidates.push((session, mtime, path));
         }
     }
     cache.entries.retain(|p, _| seen.contains(p));
+    // Kopierte Projektverläufe können dieselbe ID enthalten. Für Karte,
+    // Live-Titel und Journal dieselbe neueste Datei wählen, bei Gleichstand
+    // entscheidet der Pfad unabhängig von der Verzeichnisreihenfolge.
+    candidates.sort_unstable_by(|(a, ta, pa), (b, tb, pb)| {
+        a.id.cmp(&b.id)
+            .then_with(|| tb.cmp(ta))
+            .then_with(|| pa.cmp(pb))
+    });
+    candidates.dedup_by(|a, b| a.0.id == b.0.id);
+    let mut sessions = Vec::with_capacity(candidates.len());
+    let mut logs = HashMap::new();
+    for (session, _, path) in candidates {
+        logs.insert(
+            session.id.clone(),
+            vec![crate::work_week::LogPart::whole(path, None)],
+        );
+        sessions.push(session);
+    }
     let all = sessions.iter().map(|s| (s.id.clone(), s.clone())).collect();
     let entries = assign_to_repos(sessions, &targets, |p| Path::new(p).exists());
     SessionScan {

@@ -3,13 +3,16 @@
 use crate::claude_live::{LiveSession, LiveStatus};
 use crate::claude_preview::is_codex_prompt;
 use crate::claude_sessions::SessionScan;
-use crate::codex_sessions::{is_compressed, turn_cwd, valid_id};
+use crate::codex_sessions::{is_compressed, rollout_files, rollout_name, turn_cwd, valid_id};
 use crate::gitlab::time::parse_rfc3339;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const VERSION_CHECK: Duration = Duration::from_secs(10);
 
 #[cfg(windows)]
 fn locked(mut file: File) -> bool {
@@ -211,6 +214,8 @@ impl Cursor {
 pub struct Snapshot {
     held: HashSet<String>,
     cwd_mismatch: bool,
+    last_version_check: Option<Instant>,
+    newer_rollout: bool,
     cursors: HashMap<String, Cursor>,
     pub live: Vec<LiveSession>,
 }
@@ -220,6 +225,7 @@ impl Snapshot {
         // Ein neuer turn_context kann erst nach dem Scan zur Sperre
         // erscheinen. Dann die Repo-Zuordnung ebenfalls erneuern.
         self.held != previous.held
+            || self.newer_rollout
             || (self.cwd_mismatch && !previous.cwd_mismatch)
             || self.cursors.iter().any(|(key, cursor)| {
                 cursor.prompt_offset != 0
@@ -295,7 +301,38 @@ impl Snapshot {
                 next.cursors.insert(key, cursor);
             }
         }
+        // Ein Revert kann die Sperre und die alte Datei unverändert lassen.
+        // Nur die Dateinamen vergleichen, den Scan erst bei einer neueren
+        // Version anstoßen. Ungelöste Sperren behandelt needs_discovery().
+        if !next.cursors.is_empty() {
+            let last = self.last_version_check.unwrap_or_else(Instant::now);
+            next.last_version_check = Some(last);
+            if last.elapsed() >= VERSION_CHECK {
+                next.newer_rollout = next.has_newer_rollout(home);
+                next.last_version_check = Some(Instant::now());
+            }
+        }
         Some(next)
+    }
+
+    fn has_newer_rollout(&self, home: &Path) -> bool {
+        let current: HashMap<_, _> = self
+            .cursors
+            .iter()
+            .filter_map(|(key, cursor)| {
+                Some((
+                    key.strip_prefix("codex:")?,
+                    rollout_name(&cursor.path).map(|name| name.version),
+                ))
+            })
+            .collect();
+        rollout_files(home).any(|file| {
+            rollout_name(file.path()).is_some_and(|name| {
+                current
+                    .get(name.thread)
+                    .is_some_and(|version| Some(name.version) > *version)
+            })
+        })
     }
 }
 
@@ -373,6 +410,63 @@ mod tests {
         let closed = poll(&complete);
         assert!(closed.live.is_empty());
         assert!(closed.changed(&complete));
+    }
+
+    #[test]
+    fn revert_with_unchanged_lock_discovers_new_rollout() {
+        use crate::codex_sessions::{merge, CodexCache};
+        use crate::git::RepoInfo;
+        use std::fs;
+
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("sessions");
+        let locks = home.path().join("thread-writer-locks");
+        let repo = home.path().join("repo");
+        let subdir = repo.join("src");
+        for path in [&dir, &locks, &subdir] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let lock = File::create(locks.join(format!("{ID}.lock"))).unwrap();
+        lock.lock().unwrap();
+        let name = format!("rollout-2026-12-17T10-00-00-{ID}");
+        let write = |suffix: &str, cwd: &Path, status: &str| {
+            let meta = json!({"type":"session_meta","payload":{"id":ID,"cwd":repo}});
+            let turn = json!({"type":"turn_context","payload":{"cwd":cwd}});
+            let prompt =
+                json!({"type":"event_msg","payload":{"type":"user_message","message":status}});
+            let event = json!({"type":"event_msg","payload":{"type":status}});
+            fs::write(
+                dir.join(format!("{name}{suffix}.jsonl")),
+                format!("{meta}\n{turn}\n{prompt}\n{event}\n"),
+            )
+            .unwrap();
+        };
+        let repos = [RepoInfo::new(repo.clone(), "main".into(), false, false)];
+        let mut cache = CodexCache::default();
+        let mut scan = || {
+            let mut found = SessionScan::default();
+            merge(home.path(), &repos, &mut cache, &mut found);
+            Targets::from_scan(&found)
+        };
+        write("", &repo, "task_complete");
+        let targets = scan();
+        let mut old = Snapshot::default().poll(home.path(), &targets).unwrap();
+        assert_eq!(old.live[0].status, LiveStatus::Idle);
+        write(
+            "_019b1122-aabb-7ccd-8eff-000011112223",
+            &subdir,
+            "task_started",
+        );
+        assert!(!old.poll(home.path(), &targets).unwrap().changed(&old));
+        old.last_version_check = Some(Instant::now() - VERSION_CHECK);
+        let detected = old.poll(home.path(), &targets).unwrap();
+        assert!(detected.changed(&old));
+        let refreshed = scan();
+        let mut new = detected.poll(home.path(), &refreshed).unwrap();
+        assert_eq!(new.live[0].status, LiveStatus::Busy);
+        assert_eq!(Path::new(&new.live[0].cwd), subdir);
+        new.last_version_check = Some(Instant::now() - VERSION_CHECK);
+        assert!(!new.poll(home.path(), &refreshed).unwrap().changed(&new));
     }
 
     #[test]

@@ -41,18 +41,23 @@ pub struct LogPart {
     pub path: PathBuf,
     /// Exklusive Bytegrenze eines geerbten Codex-Rollouts, nach dem Entpacken.
     pub end: Option<u64>,
+    /// Branch aus den Metadaten dieses Rollouts, vor der Worktree-Zuordnung.
+    pub recorded_branch: Option<String>,
 }
 
 impl LogPart {
-    pub fn whole(path: PathBuf) -> Self {
-        Self { path, end: None }
+    pub fn whole(path: PathBuf, recorded_branch: Option<String>) -> Self {
+        Self {
+            path,
+            end: None,
+            recorded_branch,
+        }
     }
 }
 
 pub struct Source {
     id: String,
     title: String,
-    branch: Option<String>,
     repo: String,
     parts: Vec<LogPart>,
 }
@@ -65,7 +70,6 @@ pub fn sources(scan: &SessionScan) -> Vec<Source> {
             Some(Source {
                 id: s.id.clone(),
                 title: s.title.clone(),
-                branch: s.git_branch.clone(),
                 repo: entry.repo_name.clone(),
                 parts: scan.logs.get(&s.id)?.clone(),
             })
@@ -85,10 +89,7 @@ pub struct Entry {
 
 impl Entry {
     pub fn same_topic(&self, other: &Self) -> bool {
-        match &self.ticket {
-            Some(id) => other.ticket.as_ref() == Some(id),
-            None => self.id == other.id,
-        }
+        self.id == other.id || (self.ticket.is_some() && self.ticket == other.ticket)
     }
 
     pub fn times(&self) -> String {
@@ -204,11 +205,14 @@ impl Cache {
         } else {
             Box::new(file)
         };
-        let days = activity(
+        let mut days = activity(
             BufReader::new(reader.take(part.end.unwrap_or(u64::MAX))),
             provider,
             &Local,
         )?;
+        for span in days.values_mut().filter(|s| s.branch.is_none()) {
+            span.branch.clone_from(&part.recorded_branch);
+        }
         Ok(Cached { stamp, days })
     }
 
@@ -237,7 +241,7 @@ impl Cache {
                 updated.insert(part, cached);
             }
             for (day, span) in days {
-                let branch = span.branch.or_else(|| source.branch.clone());
+                let branch = span.branch;
                 let ticket =
                     ticket(regex.as_ref(), &source.title, branch.as_deref()).map(str::to_owned);
                 journal.days.entry(day).or_default().push(Entry {
@@ -319,6 +323,116 @@ mod tests {
         assert_eq!(span.first.format("%H:%M").to_string(), "00:02");
         assert_eq!(span.last.format("%H:%M").to_string(), "00:10");
         assert_eq!(span.branch.as_deref(), Some("ABC-2"));
+    }
+
+    #[test]
+    fn codex_journal_keeps_recorded_branch_when_worktree_branch_changes() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("sessions");
+        let start = home.path().join("main");
+        let wt = home.path().join("wt");
+        for path in [&dir, &start, &wt] {
+            fs::create_dir(path).unwrap();
+        }
+        let id = "019b1122-aabb-7ccd-8eff-000011112222";
+        let meta = json!({"type":"session_meta","payload":{"id":id,"cwd":start,
+            "git":{"branch":"feature/ABC-17"}}});
+        let prompt = json!({"type":"event_msg","timestamp":"2026-03-02T10:00:00Z",
+            "payload":{"type":"user_message","message":"Login"}});
+        let turn = json!({"type":"turn_context","payload":{"cwd":wt}});
+        fs::write(
+            dir.join("rollout.jsonl"),
+            format!("{meta}\n{prompt}\n{turn}\n"),
+        )
+        .unwrap();
+        let mut repo = RepoInfo::new(start, "main".into(), false, false);
+        let mut cache = Cache::default();
+        let mut codex = CodexCache::default();
+        for branch in ["feature/ABC-18", "feature/ABC-19"] {
+            repo.worktrees = vec![crate::git::WorktreeHead {
+                path: wt.clone(),
+                branch: Some(branch.into()),
+            }];
+            let mut scan = SessionScan::default();
+            merge(
+                home.path(),
+                std::slice::from_ref(&repo),
+                &mut codex,
+                &mut scan,
+            );
+            assert_eq!(scan.entries[0].session.git_branch.as_deref(), Some(branch));
+            let journal = cache.build(sources(&scan), &default_ticket_regex());
+            let entry = &journal.days.first_key_value().unwrap().1[0];
+            assert_eq!(entry.branch.as_deref(), Some("feature/ABC-17"));
+            assert_eq!(entry.ticket.as_deref(), Some("ABC-17"));
+        }
+    }
+
+    #[test]
+    fn duplicate_claude_id_uses_one_consistent_log_and_repo() {
+        let home = tempfile::tempdir().unwrap();
+        let projects = home.path().join("projects");
+        let mut repos = Vec::new();
+        for name in ["b", "a"] {
+            let repo = home.path().join(name);
+            let dir = projects.join(name);
+            fs::create_dir(&repo).unwrap();
+            fs::create_dir_all(&dir).unwrap();
+            let user = json!({"type":"user","cwd":repo,"gitBranch":name,
+                "timestamp":"2026-03-02T10:00:00Z","message":{"content":name}});
+            let path = dir.join("same.jsonl");
+            fs::write(&path, format!("{user}\n")).unwrap();
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH)
+                .unwrap();
+            repos.push(RepoInfo::new(repo, "main".into(), false, false));
+        }
+        let mut cache = SessionCache::default();
+        let mut check = |expected: &str| {
+            let scan = scan_sessions(&projects, &repos, &mut cache);
+            assert_eq!(scan.all["same"].title, expected);
+            assert_eq!(scan.entries.len(), 1);
+            let journal = Cache::default().build(sources(&scan), "");
+            let rows = journal.days.first_key_value().unwrap().1;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].repo, expected);
+            assert_eq!(rows[0].branch.as_deref(), Some(expected));
+        };
+        check("a");
+        File::options()
+            .write(true)
+            .open(projects.join("b/same.jsonl"))
+            .unwrap()
+            .set_modified(SystemTime::now())
+            .unwrap();
+        check("b");
+    }
+
+    #[test]
+    fn same_session_links_days_in_both_directions_across_ticket_changes() {
+        use std::io::Write;
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        for (day, branch) in [(2, "main"), (3, "feature/ABC-17"), (4, "feature/ABC-18")] {
+            let event = json!({"type":"user","timestamp":format!("2026-03-0{day}T10:00:00Z"),
+                "gitBranch":branch});
+            writeln!(file, "{event}").unwrap();
+        }
+        let source = Source {
+            id: "same".into(),
+            title: "Login".into(),
+            repo: "repo".into(),
+            parts: vec![LogPart::whole(file.path().to_owned(), None)],
+        };
+        let journal = Cache::default().build(vec![source], &default_ticket_regex());
+        let days: Vec<_> = journal.days.values().map(|rows| &rows[0]).collect();
+        assert_eq!(days[0].ticket, None);
+        assert_eq!(days[1].ticket.as_deref(), Some("ABC-17"));
+        assert!(days[0].same_topic(days[1]));
+        assert!(days[1].same_topic(days[0]));
+        assert!(days[1].same_topic(days[2]));
     }
 
     #[test]

@@ -80,9 +80,13 @@ pub(crate) fn is_compressed(path: &Path) -> bool {
         .is_some_and(|name| name.as_encoded_bytes().ends_with(b".jsonl.zst"))
 }
 
-/// Codex sortiert nach dem Zeitstempel im Namen und bei Gleichstand
-/// nach der UUIDv7 des Rollouts. Bis zum ersten Revert ist sie die Thread-ID.
-fn rollout_version(path: &Path) -> Option<(&str, &str)> {
+pub(crate) struct RolloutName<'a> {
+    pub thread: &'a str,
+    /// Zeitstempel und UUIDv7 des Rollouts. Bis zum ersten Revert ist sie die Thread-ID.
+    pub version: (&'a str, &'a str),
+}
+
+pub(crate) fn rollout_name(path: &Path) -> Option<RolloutName<'_>> {
     let name = path.file_name()?.to_str()?;
     let stem = name
         .strip_suffix(".jsonl.zst")
@@ -90,7 +94,22 @@ fn rollout_version(path: &Path) -> Option<(&str, &str)> {
     let (timestamp, ids) = stem.strip_prefix("rollout-")?.split_at_checked(19)?;
     let ids = ids.strip_prefix('-')?;
     let (thread, rollout) = ids.split_once('_').unwrap_or((ids, ids));
-    (valid_id(thread) && valid_id(rollout)).then_some((timestamp, rollout))
+    (valid_id(thread) && valid_id(rollout)).then_some(RolloutName {
+        thread,
+        version: (timestamp, rollout),
+    })
+}
+
+pub(crate) fn rollout_files(home: &Path) -> impl Iterator<Item = walkdir::DirEntry> {
+    walkdir::WalkDir::new(home.join("sessions"))
+        .max_depth(4)
+        .into_iter()
+        .flatten()
+        .filter(|file| {
+            let path = file.path();
+            file.file_type().is_file()
+                && (path.extension().is_some_and(|s| s == "jsonl") || is_compressed(path))
+        })
 }
 
 /// Bei zstd ist kein Sprung ans Dateiende möglich. Nur die letzten
@@ -331,6 +350,7 @@ fn inherit(
             logs.push(LogPart {
                 path: path.clone(),
                 end: Some(base.end_byte_offset),
+                recorded_branch: prior.git_branch.clone(),
             });
         }
         if !prior.title.is_empty() {
@@ -353,17 +373,8 @@ fn inherit(
 pub fn merge(home: &Path, repos: &[RepoInfo], cache: &mut CodexCache, scan: &mut SessionScan) {
     let titles = titles(home);
     let mut old = std::mem::take(&mut cache.0);
-    for file in walkdir::WalkDir::new(home.join("sessions"))
-        .max_depth(4)
-        .into_iter()
-        .flatten()
-    {
+    for file in rollout_files(home) {
         let path = file.path();
-        if !file.file_type().is_file()
-            || !(path.extension().is_some_and(|s| s == "jsonl") || is_compressed(path))
-        {
-            continue;
-        }
         let Ok(meta) = file.metadata() else { continue };
         let Ok(modified) = meta.modified() else {
             continue;
@@ -397,7 +408,7 @@ pub fn merge(home: &Path, repos: &[RepoInfo], cache: &mut CodexCache, scan: &mut
         let Some(rollout) = &entry.rollout else {
             continue;
         };
-        let version = rollout_version(path);
+        let version = rollout_name(path).map(|name| name.version);
         if let Some((_, id)) = version {
             if !is_compressed(path) || !versions.contains_key(id) {
                 versions.insert(id.to_owned(), path.clone());
@@ -432,7 +443,7 @@ pub fn merge(home: &Path, repos: &[RepoInfo], cache: &mut CodexCache, scan: &mut
         }
         if let Some(path) = &s.rollout {
             logs.reverse();
-            logs.push(LogPart::whole(path.clone()));
+            logs.push(LogPart::whole(path.clone(), s.git_branch.clone()));
             scan.logs.insert(s.id.clone(), logs);
         }
         sessions.push(s);
