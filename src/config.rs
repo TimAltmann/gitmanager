@@ -873,13 +873,13 @@ pub struct AppConfig {
     #[serde(default)]
     pub worktree_root: Option<String>,
 
-    /// Standard-Ordner für „Neue Claude Session“ (vorausgewählt). Ältere
-    /// Versionen ignorieren das Feld.
+    /// Standard-Ordner für neue Claude- und Codex-Sessions. Der bisherige
+    /// Feldname bleibt für vorhandene Konfigurationen erhalten.
     #[serde(default)]
     pub claude_default_dir: Option<String>,
 
     /// Dateien, die beim Anlegen eines Worktrees und beim Start einer neuen
-    /// Claude Session im Ordner angelegt werden, falls sie dort fehlen
+    /// Claude- oder Codex-Session im Ordner angelegt werden, falls sie dort fehlen
     /// (z. B. eine lokale `dev_config.xml`). Ältere Versionen ignorieren das
     /// Feld.
     #[serde(default)]
@@ -889,6 +889,14 @@ pub struct AppConfig {
     /// ist. Ältere Versionen ignorieren das Feld.
     #[serde(default = "default_true")]
     pub claude_notify: bool,
+
+    /// Vollständiger Repo- oder Worktree-Pfad auf den Karten in AI Sessions.
+    #[serde(default)]
+    pub ai_full_paths: bool,
+
+    /// Erstes passendes Ticket im Session-Titel oder Branch. Leer deaktiviert die Suche.
+    #[serde(default = "default_ticket_regex")]
+    pub work_week_ticket_regex: String,
 
     /// Favorisierte Repos/Worktrees (Schlüssel aus `repo_state_key`); stehen
     /// oben in ihrer Liste. Ältere Versionen ignorieren das Feld.
@@ -984,7 +992,7 @@ impl AppConfig {
         absolute_dir(self.worktree_root.as_deref())
     }
 
-    /// Standard-Ordner für neue Claude Sessions, wie `worktree_root_dir`.
+    /// Standard-Ordner für neue Sessions, wie `worktree_root_dir`.
     pub fn claude_default_dir_path(&self) -> Option<PathBuf> {
         absolute_dir(self.claude_default_dir.as_deref())
     }
@@ -1103,10 +1111,16 @@ impl Default for AppConfig {
             claude_default_dir: None,
             folder_files: Vec::new(),
             claude_notify: default_true(),
+            ai_full_paths: false,
+            work_week_ticket_regex: default_ticket_regex(),
             favorite_repos: Vec::new(),
             favorite_sessions: Vec::new(),
         }
     }
+}
+
+pub fn default_ticket_regex() -> String {
+    r"\b[A-Z][A-Z0-9]+-\d+\b".into()
 }
 
 fn default_root_path() -> Option<PathBuf> {
@@ -1590,22 +1604,7 @@ impl AppConfig {
         if cfg.agents.is_empty() {
             cfg.agents = default_agents();
         }
-        // Migriere active_agent_id -> active_agent_ids falls nötig
-        if cfg.active_agent_ids.is_empty() {
-            if let Some(old) = cfg.active_agent_id.clone() {
-                if cfg.agents.iter().any(|a| a.id == old) {
-                    cfg.active_agent_ids = vec![old];
-                }
-            }
-        }
-        // Filtere ungültige IDs
-        cfg.active_agent_ids
-            .retain(|id| cfg.agents.iter().any(|a| &a.id == id));
-        if cfg.active_agent_ids.is_empty() && !cfg.agents.is_empty() {
-            cfg.active_agent_ids = vec![cfg.agents[0].id.clone()];
-        }
-        // Sync deprecated field
-        cfg.active_agent_id = cfg.active_agent_ids.first().cloned();
+        cfg.normalize_active_agents();
         // Per-Profil hidden_agent_ids / agent_order gegen tatsächliche Agents validieren
         let valid_agent_ids: Vec<String> = cfg.agents.iter().map(|a| a.id.clone()).collect();
         for p in &mut cfg.profiles {
@@ -1653,6 +1652,25 @@ impl AppConfig {
         self.profiles.iter().find(|p| p.id == id)
     }
 
+    fn normalize_active_agents(&mut self) {
+        // „Alle deaktivieren“ muss auch nach dem Neustart erhalten bleiben.
+        // Alte Konfigurationen enthalten nur die einzelne Agenten-ID.
+        if self.active_agent_ids.is_empty() {
+            let Some(old) = self.active_agent_id.take() else {
+                return;
+            };
+            self.active_agent_ids.push(old);
+        }
+        self.active_agent_ids
+            .retain(|id| self.agents.iter().any(|a| &a.id == id));
+        if self.active_agent_ids.is_empty() {
+            if let Some(first) = self.agents.first() {
+                self.active_agent_ids.push(first.id.clone());
+            }
+        }
+        self.active_agent_id = self.active_agent_ids.first().cloned();
+    }
+
     pub fn get_active_agent(&self) -> Option<&AgentProfile> {
         // Bevorzugt active_agent_ids[0], Fallback auf deprecated active_agent_id
         if !self.active_agent_ids.is_empty() {
@@ -1687,7 +1705,7 @@ impl AppConfig {
 
     pub fn is_agent_active(&self, agent_id: &str) -> bool {
         if !self.active_agent_ids.is_empty() {
-            self.active_agent_ids.contains(&agent_id.to_string())
+            self.active_agent_ids.iter().any(|id| id == agent_id)
         } else if let Some(old) = &self.active_agent_id {
             old == agent_id
         } else {
@@ -3084,16 +3102,17 @@ mod tests {
             active_agent_ids: vec!["invalid".to_string(), "claude".to_string()],
             ..Default::default()
         };
-        cfg.active_agent_ids
-            .retain(|id| cfg.agents.iter().any(|a| &a.id == id));
-        assert_eq!(cfg.active_agent_ids, vec!["claude".to_string()]);
+        cfg.normalize_active_agents();
+        assert_eq!(cfg.active_agent_ids, ["claude"]);
         cfg.active_agent_ids = vec!["invalid".to_string()];
-        cfg.active_agent_ids
-            .retain(|id| cfg.agents.iter().any(|a| &a.id == id));
-        if cfg.active_agent_ids.is_empty() && !cfg.agents.is_empty() {
-            cfg.active_agent_ids = vec![cfg.agents[0].id.clone()];
-        }
-        assert_eq!(cfg.active_agent_ids, vec!["claude".to_string()]);
+        cfg.normalize_active_agents();
+        assert_eq!(cfg.active_agent_ids, ["claude"]);
+        cfg.toggle_agent_active("claude");
+        cfg.normalize_active_agents();
+        assert!(cfg.get_active_agents().is_empty());
+        cfg.active_agent_id = Some("codex".into());
+        cfg.normalize_active_agents();
+        assert_eq!(cfg.active_agent_ids, ["codex"]);
         // empty agents fallback
         cfg.agents = vec![];
         if cfg.agents.is_empty() {
@@ -3856,6 +3875,27 @@ mod tests {
         let before = sorted.clone();
         assert!(!sorted.normalize());
         assert_eq!(sorted, before);
+    }
+
+    #[test]
+    fn ai_full_paths_persists_and_defaults_to_folder_names() {
+        let cfg = AppConfig {
+            ai_full_paths: true,
+            ..Default::default()
+        };
+        let mut value = serde_json::to_value(cfg).unwrap();
+        assert!(
+            serde_json::from_value::<AppConfig>(value.clone())
+                .unwrap()
+                .ai_full_paths
+        );
+        value.as_object_mut().unwrap().remove("ai_full_paths");
+        assert!(
+            !serde_json::from_value::<AppConfig>(value)
+                .unwrap()
+                .ai_full_paths
+        );
+        assert!(!AppConfig::default().ai_full_paths);
     }
 
     #[test]

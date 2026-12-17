@@ -14,3 +14,4 @@ pub mod theme;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub mod tray_popup;
 pub mod widgets;
+pub mod work_week;

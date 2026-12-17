@@ -12,21 +12,61 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::config::{AgentLaunchMode, AgentProfile};
+use crate::config::{AgentLaunchMode, AgentProfile, AppConfig};
 use crate::git::RepoInfo;
 
 /// Bytes vom Dateianfang (bis zum ersten `cwd` und zur ersten Frage)
-const HEAD_BYTES: u64 = 256 * 1024;
+pub(crate) const HEAD_BYTES: u64 = 256 * 1024;
 /// Bytes vom Dateiende (neuester Titel und letzter Prompt)
-const TAIL_BYTES: u64 = 64 * 1024;
+pub(crate) const TAIL_BYTES: u64 = 64 * 1024;
 
-/// Eine Claude-Code-Session (eine `.jsonl`-Datei).
+/// Claude behält die bisherigen IDs für Favoriten und Live-Zuordnung.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Provider {
+    Claude,
+    Codex,
+}
+
+impl Provider {
+    pub fn from_key(key: &str) -> Self {
+        if key.starts_with("codex:") {
+            Self::Codex
+        } else {
+            Self::Claude
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude",
+            Self::Codex => "Codex",
+        }
+    }
+    pub fn agent_id(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+        }
+    }
+
+    /// In der globalen Agentenauswahl aktiviert und noch konfiguriert.
+    pub fn active_profile(self, config: &AppConfig) -> Option<&AgentProfile> {
+        let id = self.agent_id();
+        if !config.is_agent_active(id) {
+            return None;
+        }
+        config.agents.iter().find(|agent| agent.id == id)
+    }
+}
+
+/// Eine Session im gemeinsamen Verlauf.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClaudeSession {
-    /// Dateiname ohne `.jsonl` (= Session-ID für `claude --resume`)
+pub struct AiSession {
+    /// Pfad zur Codex-Datei, deren Name zusätzlich einen Zeitstempel enthält.
+    pub rollout: Option<PathBuf>,
+    /// Claude-ID oder codex:<UUID>.
     pub id: String,
-    /// Startordner (erstes `cwd`); nur hier findet `claude --resume` die
-    /// Session. Git-Bash-Form (`/c/x`) als Windows-Pfad
+    /// Startordner (erstes `cwd`) zum Fortsetzen. Fehlt er bei Codex,
+    /// wird der aktuelle Arbeitsordner verwendet.
     pub cwd: String,
     /// Alle Arbeitsordner der Session, zuletzt benutzter zuerst (ohne
     /// Doppelte). Claude kann die Session in einem Ordner starten und dann in
@@ -65,7 +105,13 @@ pub fn path_key(p: &str) -> String {
 }
 
 fn path_key_with(p: &str, windows: bool) -> String {
-    let mut s = p.replace('\\', "/");
+    let mut s = if p.starts_with(r"\\?\") {
+        crate::git::strip_verbatim(Path::new(p))
+            .to_string_lossy()
+            .replace('\\', "/")
+    } else {
+        p.replace('\\', "/")
+    };
     // Wie `AppConfig::repo_state_key`: nur Windows ist case-insensitiv
     if windows {
         s = s.to_lowercase();
@@ -86,6 +132,11 @@ pub fn display_cwd(raw: &str) -> String {
 }
 
 fn display_cwd_with(raw: &str, gitbash: bool) -> String {
+    if raw.starts_with(r"\\?\") {
+        return crate::git::strip_verbatim(Path::new(raw))
+            .to_string_lossy()
+            .into_owned();
+    }
     match gitbash_drive(raw, gitbash) {
         Some(drive) if raw.len() > 2 => {
             format!(
@@ -111,17 +162,25 @@ pub fn native_path(raw: &str) -> String {
 
 /// Liest Kopf und Ende einer Session-Datei. `None` ohne `cwd`, ohne
 /// Unterhaltung (kein Titel, keine Frage, kein Prompt) oder bei Lesefehlern.
-pub fn parse_session(path: &Path) -> Option<ClaudeSession> {
+pub fn parse_session(path: &Path) -> Option<AiSession> {
     let id = path.file_stem()?.to_string_lossy().into_owned();
-    let mut file = File::open(path).ok()?;
+    let file = File::open(path).ok()?;
     let meta = file.metadata().ok()?;
-    let len = meta.len();
     let mtime = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_secs() as i64);
 
+    let (head, tail) = read_session_parts(file, meta.len())?;
+    parse_session_bytes(&id, &head, &tail, mtime)
+}
+
+/// Ab der aktuellen Position noch `len` Bytes.
+pub(crate) fn read_session_parts(
+    mut file: impl Read + Seek,
+    len: u64,
+) -> Option<(Vec<u8>, Vec<u8>)> {
     // Passt die Datei in Kopf + Ende, ganz lesen: sonst ginge die Zeile an
     // der Grenze verloren (im Kopf angeschnitten, im Ende verworfen)
     let head_bytes = if len <= HEAD_BYTES + TAIL_BYTES {
@@ -134,10 +193,11 @@ pub fn parse_session(path: &Path) -> Option<ClaudeSession> {
     let mut tail = Vec::new();
     if len > head_bytes {
         let n = TAIL_BYTES.min(len - head_bytes);
-        file.seek(SeekFrom::Start(len - n)).ok()?;
+        file.seek(SeekFrom::Current((len - head_bytes - n) as i64))
+            .ok()?;
         file.take(n).read_to_end(&mut tail).ok()?;
     }
-    parse_session_bytes(&id, &head, &tail, mtime)
+    Some((head, tail))
 }
 
 /// Text einer Nutzer-Nachricht (String oder Liste von Text-Blöcken).
@@ -175,7 +235,7 @@ pub(crate) fn parse_session_bytes(
     head: &[u8],
     tail: &[u8],
     mtime: i64,
-) -> Option<ClaudeSession> {
+) -> Option<AiSession> {
     let head = String::from_utf8_lossy(head);
     let tail = String::from_utf8_lossy(tail);
     let tail_lines = tail.split('\n').skip(1);
@@ -232,7 +292,8 @@ pub(crate) fn parse_session_bytes(
         .or(first_question)
         .or_else(|| last_prompt.clone())?;
     work_dirs.reverse();
-    Some(ClaudeSession {
+    Some(AiSession {
+        rollout: None,
         id: id.to_string(),
         cwd: cwd?,
         work_dirs,
@@ -246,7 +307,7 @@ pub(crate) fn parse_session_bytes(
 /// Eine Session mit dem Repo/Worktree, in dem sie liegt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionEntry {
-    pub session: ClaudeSession,
+    pub session: AiSession,
     pub repo_path: PathBuf,
     pub repo_name: String,
     /// Verknüpfter Worktree (`RepoInfo::is_linked_worktree`)
@@ -260,15 +321,29 @@ pub struct SessionScan {
     pub entries: Vec<SessionEntry>,
     /// Alle eingelesenen Sessions nach ID (auch außerhalb der Repos), für
     /// Titel offener Sessions
-    pub all: HashMap<String, ClaudeSession>,
+    pub all: HashMap<String, AiSession>,
+    /// Unveränderlicher Teil der Vorschau vor dem aktuellen Codex-Rollout.
+    pub codex_history: HashMap<String, Vec<crate::claude_preview::PreviewItem>>,
+    /// Beim Scan bekannte Repos und Worktrees für historische Arbeitsordner.
+    pub(crate) matcher: RepoMatcher,
+    /// Ungekürzte Codex-Titel für die konfigurierbare Ticketsuche.
+    pub(crate) full_titles: HashMap<String, std::sync::Arc<str>>,
+    /// Quelldateien für Vorschau und den erst bei Bedarf gestarteten Tagesindex.
+    pub logs: HashMap<String, Vec<crate::work_week::LogPart>>,
+}
+
+impl SessionScan {
+    pub fn preview_path(&self, id: &str) -> Option<&Path> {
+        Some(self.logs.get(id)?.last()?.path.as_path())
+    }
 }
 
 /// Ergebnis je Datei, gültig solange Änderungszeit und Größe gleich sind.
 #[derive(Debug)]
 struct CachedFile {
-    mtime: i64,
+    mtime: Option<std::time::SystemTime>,
     len: u64,
-    session: Option<ClaudeSession>,
+    session: Option<AiSession>,
     /// Arbeitsordner aus der ganzen Datei (erst gelesen, wenn Kopf und
     /// Ende keinen Repo-Ordner enthalten)
     full_work_dirs: Option<Vec<String>>,
@@ -301,7 +376,17 @@ pub fn claude_projects_dir() -> Option<PathBuf> {
     projects.is_dir().then_some(projects)
 }
 
-impl ClaudeSession {
+impl AiSession {
+    /// Ordner zum Fortsetzen. Claude braucht den Startordner, weil die
+    /// Session dort abgelegt ist. Codex setzt im zuletzt benutzten
+    /// Arbeitsordner fort, demselben, dem die Karte zugeordnet ist.
+    pub fn resume_dir(&self) -> &str {
+        match Provider::from_key(&self.id) {
+            Provider::Codex => self.work_dirs.first().unwrap_or(&self.cwd),
+            Provider::Claude => &self.cwd,
+        }
+    }
+
     /// Arbeitsordner für die Zuordnung (`work_dirs`, sonst der Startordner).
     fn dirs(&self) -> &[String] {
         if self.work_dirs.is_empty() {
@@ -314,18 +399,23 @@ impl ClaudeSession {
 
 /// Findet zu einem Ordner das Repo mit dem längsten passenden Pfad (ganze
 /// Pfadkomponenten).
-struct RepoMatcher {
-    keys: Vec<String>,
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RepoMatcher {
+    keys: Vec<(String, String)>,
 }
 
 impl RepoMatcher {
-    fn new(repos: &[RepoInfo]) -> Self {
+    pub(crate) fn new(repos: &[RepoInfo]) -> Self {
         Self {
             keys: repos
                 .iter()
-                .map(|r| path_key(&r.path.to_string_lossy()))
+                .map(|r| (path_key(&r.path.to_string_lossy()), r.name.clone()))
                 .collect(),
         }
+    }
+
+    pub(crate) fn name_for(&self, dir: &str) -> Option<&str> {
+        self.repo_for(dir).map(|i| self.keys[i].1.as_str())
     }
 
     /// Index in `repos`
@@ -334,8 +424,13 @@ impl RepoMatcher {
         self.keys
             .iter()
             .enumerate()
-            .filter(|(_, k)| key == **k || key.starts_with(&format!("{k}/")))
-            .max_by_key(|(_, k)| k.len())
+            .filter(|(_, (k, _))| {
+                key == *k
+                    || key
+                        .strip_prefix(k)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+            .max_by_key(|(_, (k, _))| k.len())
             .map(|(i, _)| i)
     }
 }
@@ -373,34 +468,65 @@ pub(crate) fn work_dirs_in(bytes: &[u8]) -> Vec<String> {
 /// Ordnet jede Session dem Repo/Worktree zu: der zuletzt benutzte
 /// Arbeitsordner (`work_dirs`), der in einem Repo liegt und noch existiert;
 /// je Ordner gewinnt der längste passende Repo-Pfad (ganze
-/// Pfadkomponenten). Sessions ohne Treffer oder ohne Startordner (`exists`,
-/// nötig für `--resume`) fallen weg. Neueste zuerst.
+/// Pfadkomponenten). Nur Claude braucht zum Fortsetzen zwingend den
+/// ursprünglichen Startordner. Neueste zuerst.
 pub fn assign_to_repos(
-    sessions: Vec<ClaudeSession>,
+    sessions: Vec<AiSession>,
     repos: &[RepoInfo],
     exists: impl Fn(&str) -> bool,
 ) -> Vec<SessionEntry> {
     let matcher = RepoMatcher::new(repos);
-    let mut entries = Vec::new();
-    for session in sessions {
-        let best = session
-            .dirs()
-            .iter()
-            .find_map(|d| matcher.repo_for(d).filter(|_| exists(d)));
-        let Some(i) = best else { continue };
-        if !exists(&session.cwd) {
-            continue;
-        }
-        let repo = &repos[i];
-        entries.push(SessionEntry {
-            session,
-            repo_path: repo.path.clone(),
-            repo_name: repo.name.clone(),
-            is_worktree: repo.is_linked_worktree,
-        });
-    }
+    let mut entries: Vec<_> = sessions
+        .into_iter()
+        .filter_map(|s| assign_session(s, repos, &matcher, &exists))
+        .collect();
     entries.sort_by_key(|e| std::cmp::Reverse(e.session.last_activity));
     entries
+}
+
+fn assign_session(
+    mut session: AiSession,
+    repos: &[RepoInfo],
+    matcher: &RepoMatcher,
+    exists: impl Fn(&str) -> bool,
+) -> Option<SessionEntry> {
+    let codex = Provider::from_key(&session.id) == Provider::Codex;
+    let best = session
+        .dirs()
+        .iter()
+        .find_map(|d| matcher.repo_for(d).filter(|_| exists(d)).map(|i| (i, d)));
+    let (i, dir) = if let Some(found) = best {
+        found
+    } else if codex && !session.work_dirs.is_empty() {
+        // Nur bei einem gelöschten Worktree auf den Startordner
+        // zurückfallen. Ein vorhandenes fremdes Repo bleibt außen vor.
+        let i = matcher.repo_for(&session.cwd)?;
+        if exists(&session.work_dirs[0]) || !exists(&session.cwd) {
+            return None;
+        }
+        session.work_dirs.clear();
+        (i, &session.cwd)
+    } else {
+        return None;
+    };
+    let repo = &repos[i];
+    // Codex protokolliert den Branch nur für den Startordner.
+    let moved = codex && dir != &session.cwd && matcher.repo_for(&session.cwd) != Some(i);
+    if dir != &session.cwd && !exists(&session.cwd) {
+        if !codex {
+            return None;
+        }
+        session.cwd = dir.clone();
+    }
+    if moved {
+        session.git_branch = (!repo.branch.is_empty()).then(|| repo.branch.clone());
+    }
+    Some(SessionEntry {
+        session,
+        repo_path: repo.path.clone(),
+        repo_name: repo.name.clone(),
+        is_worktree: repo.is_linked_worktree,
+    })
 }
 
 /// Zuordnungsziele: die gescannten Repos plus ihre Worktrees, die nicht
@@ -441,7 +567,7 @@ pub fn scan_sessions(
     cache: &mut SessionCache,
 ) -> SessionScan {
     let mut seen = HashSet::new();
-    let mut sessions = Vec::new();
+    let mut candidates = Vec::new();
     let targets = session_targets(repos);
     let matcher = RepoMatcher::new(&targets);
     let project_dirs = std::fs::read_dir(projects_dir)
@@ -463,11 +589,7 @@ pub fn scan_sessions(
             if !meta.is_file() {
                 continue;
             }
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_secs() as i64);
+            let mtime = meta.modified().ok();
             let len = meta.len();
             let fresh = cache
                 .entries
@@ -500,13 +622,48 @@ pub fn scan_sessions(
                     session.work_dirs = full.clone();
                 }
             }
-            sessions.push(session);
+            candidates.push((session, mtime, path));
         }
     }
     cache.entries.retain(|p, _| seen.contains(p));
-    let all = sessions.iter().map(|s| (s.id.clone(), s.clone())).collect();
-    let entries = assign_to_repos(sessions, &targets, |p| Path::new(p).exists());
-    SessionScan { entries, all }
+    // Kopierte Projektverläufe können dieselbe ID enthalten. Für Karte,
+    // Live-Titel und Journal dieselbe neueste Datei wählen, bei Gleichstand
+    // entscheidet der Pfad unabhängig von der Verzeichnisreihenfolge.
+    candidates.sort_unstable_by(|(a, ta, pa), (b, tb, pb)| {
+        a.id.cmp(&b.id)
+            .then_with(|| tb.cmp(ta))
+            .then_with(|| pa.cmp(pb))
+    });
+    let mut entries = Vec::new();
+    let mut all = HashMap::new();
+    let mut logs = HashMap::new();
+    for copies in candidates.chunk_by(|a, b| a.0.id == b.0.id) {
+        // Für offene Sessions ohne Repo bleibt die neueste Kopie verfügbar.
+        let mut selected = &copies[0];
+        for candidate in copies {
+            if let Some(entry) = assign_session(candidate.0.clone(), &targets, &matcher, |p| {
+                Path::new(p).is_dir()
+            }) {
+                selected = candidate;
+                entries.push(entry);
+                break;
+            }
+        }
+        let (session, _, path) = selected;
+        logs.insert(
+            session.id.clone(),
+            vec![crate::work_week::LogPart::whole(path.clone(), None)],
+        );
+        all.insert(session.id.clone(), session.clone());
+    }
+    entries.sort_by_key(|e| std::cmp::Reverse(e.session.last_activity));
+    SessionScan {
+        entries,
+        all,
+        matcher,
+        logs,
+        ..Default::default()
+    }
 }
 
 /// Alle Wörter von `query` kommen (ohne Groß-/Kleinschreibung) in einem der
@@ -526,6 +683,7 @@ pub fn session_matches_search(entry: &SessionEntry, query: &str) -> bool {
     let path = entry.repo_path.to_string_lossy();
     matches_words(
         &[
+            Provider::from_key(&s.id).label(),
             &s.title,
             s.last_prompt.as_deref().unwrap_or(""),
             &entry.repo_name,
@@ -536,29 +694,30 @@ pub fn session_matches_search(entry: &SessionEntry, query: &str) -> bool {
     )
 }
 
-/// Profil zum Fortsetzen: das Claude-Profil (sonst `claude`) mit
-/// `--resume <id>` am Ende der Argumente bzw. des Befehls-Templates.
-pub fn resume_profile(claude: Option<&AgentProfile>, session_id: &str) -> AgentProfile {
-    let mut p = new_session_profile(claude);
+/// Roh-ID ohne Anbieterpräfix an das passende Terminal-Profil übergeben.
+pub fn resume_profile(profile: Option<&AgentProfile>, key: &str) -> AgentProfile {
+    let provider = Provider::from_key(key);
+    let mut p = new_session_profile(profile, provider);
+    let (verb, id) = match key.strip_prefix("codex:") {
+        Some(id) => ("resume", id),
+        None => ("--resume", key),
+    };
     match &mut p.command {
-        Some(cmd) if p.args.is_empty() => {
-            cmd.push_str(" --resume ");
-            cmd.push_str(session_id);
-        }
-        _ => p
-            .args
-            .extend(["--resume".to_string(), session_id.to_string()]),
+        Some(cmd) if p.args.is_empty() => cmd.push_str(&format!(" {verb} {id}")),
+        _ => p.args.extend([verb.to_string(), id.to_string()]),
     }
     p
 }
 
-/// Profil für eine neue Session: das Claude-Profil (sonst `claude`),
-/// immer im Terminal.
-pub fn new_session_profile(claude: Option<&AgentProfile>) -> AgentProfile {
-    let mut p = claude.cloned().unwrap_or_else(|| AgentProfile {
-        id: "claude".to_string(),
-        display_name: "Claude Code".to_string(),
-        program: "claude".to_string(),
+pub fn new_session_profile(profile: Option<&AgentProfile>, provider: Provider) -> AgentProfile {
+    let mut p = profile.cloned().unwrap_or_else(|| AgentProfile {
+        id: provider.agent_id().to_string(),
+        display_name: match provider {
+            Provider::Claude => "Claude Code",
+            Provider::Codex => "Codex (OpenAI)",
+        }
+        .into(),
+        program: provider.agent_id().to_string(),
         args: Vec::new(),
         command: None,
         launch_mode: AgentLaunchMode::Terminal,
@@ -582,7 +741,7 @@ mod tests {
         line(json!({"type":"user","cwd":cwd,"message":{"role":"user","content":text}}))
     }
 
-    fn parse(text: &str) -> Option<ClaudeSession> {
+    fn parse(text: &str) -> Option<AiSession> {
         parse_session_bytes("abc", text.as_bytes(), b"", 100)
     }
 
@@ -598,6 +757,20 @@ mod tests {
             path_key_with("/code/App", false),
             path_key_with("/code/app", false)
         );
+    }
+
+    #[test]
+    fn verbatim_paths_match_drive_and_unc_targets() {
+        for (raw, normal) in [
+            (r"\\?\C:\Dev\App", r"C:\Dev\App"),
+            (r"\\?\UNC\srv\share\App", r"\\srv\share\App"),
+            (r"\\?\Volume{1}\App", r"\\?\Volume{1}\App"),
+        ] {
+            assert_eq!(native_path(raw), normal);
+            assert_eq!(path_key_with(raw, true), path_key_with(normal, true));
+            let targets = [repo(normal, "App", false)];
+            assert_eq!(RepoMatcher::new(&targets).name_for(raw), Some("App"));
+        }
     }
 
     #[test]
@@ -727,8 +900,9 @@ mod tests {
         r
     }
 
-    fn session(id: &str, cwd: &str, t: i64) -> ClaudeSession {
-        ClaudeSession {
+    fn session(id: &str, cwd: &str, t: i64) -> AiSession {
+        AiSession {
+            rollout: None,
             id: id.to_string(),
             cwd: cwd.to_string(),
             title: format!("Titel {id}"),
@@ -866,6 +1040,36 @@ mod tests {
     }
 
     #[test]
+    fn codex_resumes_in_the_assigned_worktree_claude_in_launch_dir() {
+        let repos = [
+            repo("C:\\Code\\app", "app", false),
+            repo("C:\\Code\\worktrees\\app-SW-1", "app-SW-1", true),
+        ];
+        for (id, want) in [
+            (
+                "codex:019b1122-aabb-7ccd-8eff-000011112222",
+                "C:\\Code\\worktrees\\app-SW-1",
+            ),
+            ("claude-id", "C:\\Code\\app"),
+        ] {
+            let mut s = session(id, "C:\\Code\\app", 1);
+            s.work_dirs = vec!["C:\\Code\\worktrees\\app-SW-1".to_string()];
+            let entries = assign_to_repos(vec![s], &repos, all);
+            assert_eq!(entries[0].repo_name, "app-SW-1");
+            assert_eq!(entries[0].session.resume_dir(), want, "{id}");
+        }
+        // Gelöschter Worktree: Codex fällt auf den Startordner zurück
+        let mut s = session(
+            "codex:019b1122-aabb-7ccd-8eff-000011112222",
+            "C:\\Code\\app",
+            1,
+        );
+        s.work_dirs = vec!["C:\\Code\\worktrees\\app-SW-1".to_string()];
+        let entries = assign_to_repos(vec![s], &repos, |p| !p.ends_with("SW-1"));
+        assert_eq!(entries[0].session.resume_dir(), "C:\\Code\\app");
+    }
+
+    #[test]
     fn assign_skips_missing_work_dirs_and_needs_launch_dir() {
         let mut s = session("a", "C:\\Code\\worktrees", 1);
         s.work_dirs = vec![
@@ -969,6 +1173,37 @@ mod tests {
         assert_eq!(scan.entries.len(), 1);
         assert_eq!(scan.all.len(), 2);
         assert_eq!(scan.all["s2"].title, "Frage");
+    }
+
+    #[test]
+    fn scan_skips_newer_unusable_copies() {
+        use std::{fs, time::SystemTime};
+        let projects = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let repos = [repo(&work.path().to_string_lossy(), "work", false)];
+        let mut cache = SessionCache::default();
+        write_session(projects.path(), "valid/s1.jsonl", work.path());
+        let valid = projects.path().join("valid/s1.jsonl");
+        File::options()
+            .write(true)
+            .open(&valid)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        write_session(projects.path(), "other/s1.jsonl", projects.path());
+        let other = projects.path().join("other/s1.jsonl");
+        for text in [
+            user(&projects.path().to_string_lossy(), "Outside"),
+            user(&work.path().join("deleted").to_string_lossy(), "Deleted")
+                + &user(&work.path().to_string_lossy(), "Back"),
+        ] {
+            fs::write(&other, text).unwrap();
+            let scan = scan_sessions(projects.path(), &repos, &mut cache);
+            assert_eq!(scan.entries.len(), 1);
+            assert_eq!(scan.entries[0].session.title, "Frage");
+            assert_eq!(scan.all["s1"].title, "Frage");
+            assert_eq!(scan.preview_path("s1"), Some(valid.as_path()));
+        }
     }
 
     #[test]
@@ -1084,12 +1319,15 @@ mod tests {
 
     #[test]
     fn new_session_profile_keeps_args_without_resume() {
-        let p = new_session_profile(Some(&profile(&["--model", "opus"], None)));
+        let p = new_session_profile(Some(&profile(&["--model", "opus"], None)), Provider::Claude);
         assert_eq!(p.args, ["--model", "opus"]);
         assert_eq!(p.launch_mode, AgentLaunchMode::Terminal);
-        let t = new_session_profile(Some(&profile(&[], Some("claude --verbose"))));
+        let t = new_session_profile(
+            Some(&profile(&[], Some("claude --verbose"))),
+            Provider::Claude,
+        );
         assert_eq!(t.command.as_deref(), Some("claude --verbose"));
-        let d = new_session_profile(None);
+        let d = new_session_profile(None, Provider::Claude);
         assert_eq!(d.program, "claude");
         assert!(d.args.is_empty());
     }

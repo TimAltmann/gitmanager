@@ -295,6 +295,21 @@ fn is_dirty_ignored_ignored() {
 }
 
 #[test]
+fn dirty_at_checks_the_actual_worktree_and_its_subfolders() {
+    let dir = tempdir().unwrap();
+    let (main, linked) = repo_with_feat_worktree(dir.path());
+    let subdir = linked.join("src");
+    fs::create_dir(&subdir).unwrap();
+    assert_eq!(dirty_at(&subdir), Some(false));
+    fs::write(linked.join("new.txt"), "new").unwrap();
+    assert_eq!(dirty_at(&subdir), Some(true));
+    git_cmd(&linked, &["add", "new.txt"]);
+    assert_eq!(dirty_at(&linked), Some(true));
+    assert_eq!(dirty_at(&main), Some(false));
+    assert_eq!(dirty_at(dir.path()), None);
+}
+
+#[test]
 fn is_dirty_recurse_and_bare() {
     let dir = tempdir().unwrap();
     let repo = init_repo_with_commit(dir.path(), "main");

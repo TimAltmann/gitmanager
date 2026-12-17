@@ -9,6 +9,8 @@ mod claude_preview;
 mod claude_sessions;
 mod claude_toast_art;
 mod cleanup;
+mod codex_live;
+mod codex_sessions;
 mod config;
 mod config_parser;
 #[cfg(target_os = "windows")]
@@ -24,6 +26,7 @@ mod tray;
 mod tray_service;
 mod ui;
 mod updater;
+mod work_week;
 
 use app::MyApp;
 

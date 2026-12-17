@@ -1,5 +1,5 @@
-use crate::claude_live::LiveStatus;
-use crate::claude_sessions::matches_words;
+use crate::claude_live::LiveSession;
+use crate::claude_sessions::{matches_words, Provider};
 use crate::config::AppConfig;
 use crate::git::RepoInfo;
 use crate::gitlab::badge::MrBadge;
@@ -11,7 +11,7 @@ use egui::{Color32, RichText, Ui, Vec2};
 use std::collections::HashMap;
 
 use crate::ui::icons::{
-    ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_CLAUDE, ICON_GIT_BRANCH, ICON_GIT_COMMIT, ICON_PLUS,
+    agent_image, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_GIT_BRANCH, ICON_GIT_COMMIT, ICON_PLUS,
     ICON_REFRESH, ICON_SEARCH, ICON_TRASH,
 };
 
@@ -108,16 +108,17 @@ pub struct RepoListActions {
     /// „Neuer Worktree“: `Some(None)` aus der Werkzeugleiste (Repo im Dialog
     /// wählen), `Some(Some(base))` von der Karte des Repos `base`.
     pub new_worktree: Option<Option<PathBuf>>,
-    /// „Neue Claude Session“ aus der Werkzeugleiste
-    pub new_claude_session: bool,
+    /// Anbieter für eine neue Session aus der Werkzeugleiste
+    pub new_session: Option<Provider>,
     /// Stern der Karte: Favorit umschalten
     pub toggle_favorite: Option<PathBuf>,
     /// ↓-Chip: Fast-Forward-Pull
     pub pull: Option<PathBuf>,
     /// MR-Chip: (host_key, id) in der MR-Ansicht hervorheben
     pub open_mr: Option<(String, String)>,
-    /// Claude-Chip: Terminal der Session in diesem Ordner fokussieren
-    pub focus_claude: Option<PathBuf>,
+    /// Session-Chip: Claude per PID, Codex per Session-ID fokussieren.
+    pub focus_claude: Option<u32>,
+    pub focus_codex: Option<String>,
     /// `⋯`: Pfad bzw. Branch-Namen in die Zwischenablage
     pub copy_text: Option<String>,
     /// `⋯`: Remote im Browser öffnen
@@ -128,12 +129,18 @@ pub struct RepoListActions {
     pub cleanup: bool,
 }
 
+#[derive(Default)]
+pub struct RepoSessions<'a> {
+    pub claude: Option<&'a LiveSession>,
+    pub codex: Option<&'a LiveSession>,
+}
+
 /// Zusatzdaten für die Karten (statt weiterer Einzelparameter).
 pub struct RepoListContext<'a> {
     /// Offener MR je ausgechecktem Ordner
     pub mrs: &'a HashMap<PathBuf, MrBadge>,
-    /// Live-Status laufender Claude Sessions je Repo-Ordner
-    pub claude: &'a HashMap<PathBuf, LiveStatus>,
+    /// Offene Sessions je normalisiertem Repo-Pfad.
+    pub sessions: &'a HashMap<String, RepoSessions<'a>>,
     /// Ordner, in dem gerade ein Pull läuft (Spinner im ↓-Chip)
     pub pulling: Option<&'a Path>,
     /// Ordner, dessen Branch gerade gewechselt wird (Spinner am Branch)
@@ -146,15 +153,15 @@ pub struct RepoListContext<'a> {
 
 #[cfg(test)]
 impl RepoListContext<'static> {
-    /// Ohne MRs, Claude Sessions und Pull.
+    /// Ohne MRs, AI Sessions und Pull.
     pub fn empty() -> Self {
         static MRS: std::sync::LazyLock<HashMap<PathBuf, MrBadge>> =
             std::sync::LazyLock::new(HashMap::new);
-        static CLAUDE: std::sync::LazyLock<HashMap<PathBuf, LiveStatus>> =
+        static SESSIONS: std::sync::LazyLock<HashMap<String, RepoSessions>> =
             std::sync::LazyLock::new(HashMap::new);
         Self {
             mrs: &MRS,
-            claude: &CLAUDE,
+            sessions: &SESSIONS,
             pulling: None,
             switching: None,
             now: 0,
@@ -317,7 +324,7 @@ pub fn show_repo_list(
         });
 }
 
-/// Werkzeugleiste über der Liste: Suche (Strg+F) und „Neuer Worktree“.
+/// Suche, neue Sessions, Bereinigung und Worktrees.
 fn show_list_toolbar(
     ui: &mut Ui,
     config: &AppConfig,
@@ -355,16 +362,22 @@ fn show_list_toolbar(
             {
                 actions.cleanup = true;
             }
-            let claude = egui::Button::image_and_text(
-                egui::Image::new(ICON_CLAUDE).fit_to_exact_size(Vec2::splat(14.0)),
-                tr(lang, "claude_new_button"),
-            );
-            if ui
-                .add(claude)
-                .on_hover_text(tr(lang, "claude_new_tooltip"))
-                .clicked()
-            {
-                actions.new_claude_session = true;
+            // Rechts-nach-links, damit Codex direkt rechts von Claude steht.
+            for provider in [Provider::Codex, Provider::Claude] {
+                let Some(profile) = provider.active_profile(config) else {
+                    continue;
+                };
+                let button = egui::Button::image_and_text(
+                    agent_image(profile, 14.0),
+                    tr_fmt(lang, "new_session_label", &[provider.label()]),
+                );
+                if ui
+                    .add(button)
+                    .on_hover_text(tr_fmt(lang, "new_session_tooltip", &[provider.label()]))
+                    .clicked()
+                {
+                    actions.new_session = Some(provider);
+                }
             }
         });
     });
@@ -1461,23 +1474,29 @@ mod tests {
         assert!(behind_de.contains("Fast-Forward"));
     }
 
-    /// „Neue Claude Session“ in der Werkzeugleiste setzt die Aktion.
     #[test]
-    fn toolbar_new_claude_session_button_sets_action() {
+    fn toolbar_shows_only_selected_session_providers() {
+        use Provider::{Claude, Codex};
+        check_session_buttons(&[], None);
+        check_session_buttons(&["gemini"], None);
+        check_session_buttons(&["claude"], Some(Claude));
+        check_session_buttons(&["codex"], Some(Codex));
+        check_session_buttons(&["claude", "codex"], Some(Codex));
+        check_session_buttons(&["codex", "claude"], Some(Claude));
+    }
+
+    fn check_session_buttons(ids: &[&str], target: Option<Provider>) {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let mut config = AppConfig::default();
         config.roots.clear();
         config.language = crate::i18n::Language::De;
-        let mut repos = vec![RepoInfo::new(
-            PathBuf::from("/tmp/gm-claude-btn/repo"),
-            "main".into(),
-            false,
-            false,
-        )];
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 600.0));
+        config.active_agent_ids = ids.iter().map(|id| id.to_string()).collect();
+        config.active_agent_id = config.active_agent_ids.first().cloned();
+        let screen =
+            egui::Rect::from_min_size(egui::Pos2::ZERO, crate::app::MIN_WINDOW_SIZE.into());
         let mut center = None;
-        let mut clicked = false;
+        let mut clicked = None;
         for frame in 0..3 {
             let mut events = Vec::new();
             if let (Some(pos), 1) = (center, frame) {
@@ -1498,32 +1517,39 @@ mod tests {
             };
             let output = ctx.run_ui(raw, |ui| {
                 let mut actions = RepoListActions::default();
-                show_repo_list(
-                    ui,
-                    &mut repos,
-                    &config,
-                    &mut actions,
-                    None,
-                    &mut String::new(),
-                    &RepoListContext::empty(),
-                );
-                clicked |= actions.new_claude_session;
+                show_list_toolbar(ui, &config, &mut actions, &mut "query".into());
+                clicked = clicked.or(actions.new_session);
             });
             let update = output
                 .platform_output
                 .accesskit_update
                 .as_ref()
                 .expect("AccessKit");
-            center = update
-                .nodes
-                .iter()
-                .find(|(_, n)| n.label().is_some_and(|l| l.contains("Neue Claude Session")))
-                .and_then(|(_, n)| n.bounds())
-                .map(|b| egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32));
+            for provider in [Provider::Claude, Provider::Codex] {
+                let label = format!("Neue {} Session", provider.label());
+                let bounds = update
+                    .nodes
+                    .iter()
+                    .find(|(_, n)| n.label().is_some_and(|l| l.contains(&label)))
+                    .and_then(|(_, n)| n.bounds());
+                assert_eq!(
+                    bounds.is_some(),
+                    ids.contains(&provider.agent_id()),
+                    "{label}"
+                );
+                if let Some(b) = bounds {
+                    assert!(b.x0 >= 0. && b.x1 <= screen.right() as f64, "{label}");
+                    if target == Some(provider) {
+                        center = Some(egui::pos2(
+                            ((b.x0 + b.x1) / 2.0) as f32,
+                            ((b.y0 + b.y1) / 2.0) as f32,
+                        ));
+                    }
+                }
+            }
             output.drop_without_applying_deltas();
         }
-        assert!(center.is_some(), "Button sichtbar");
-        assert!(clicked, "Klick setzt new_claude_session");
+        assert_eq!(clicked, target);
     }
 
     /// „In Repo-Liste zeigen“ (K1): die hervorgehobene Karte wird einmal in
@@ -1892,10 +1918,10 @@ mod tests {
         let label = mr_chip_text(&badge);
         let mut mrs = std::collections::HashMap::new();
         mrs.insert(repos[0].path.clone(), badge);
-        let claude = std::collections::HashMap::new();
+        let sessions = std::collections::HashMap::new();
         let cx = RepoListContext {
             mrs: &mrs,
-            claude: &claude,
+            sessions: &sessions,
             pulling: None,
             switching: None,
             now: 0,
@@ -1910,25 +1936,44 @@ mod tests {
     }
 
     #[test]
-    fn claude_chip_click_sets_focus_claude() {
+    fn ready_chips_focus_claude_by_pid_and_codex_by_session_id() {
         use crate::claude_live::LiveStatus;
         let config = card_config();
         let mut repos = one_repo();
-        let mrs = std::collections::HashMap::new();
-        let mut claude = std::collections::HashMap::new();
-        claude.insert(repos[0].path.clone(), LiveStatus::Waiting);
-        let cx = RepoListContext {
-            mrs: &mrs,
-            claude: &claude,
-            pulling: None,
-            switching: None,
-            now: 0,
-            fetching: false,
+        let claude = LiveSession {
+            pid: 123,
+            session_id: "s1".into(),
+            cwd: "/tmp/gm-card/app".into(),
+            status: LiveStatus::Idle,
+            status_since_ms: 0,
+            name: None,
+            proc_start: None,
         };
-        let (all, _) = drive(&mut repos, &config, &cx, &["Claude waiting"]);
-        assert!(all
-            .iter()
-            .any(|a| a.focus_claude.as_deref() == Some(Path::new("/tmp/gm-card/app"))));
+        let codex = LiveSession {
+            pid: 0,
+            session_id: "codex:test".into(),
+            ..claude.clone()
+        };
+        let sessions = HashMap::from([(
+            claude.cwd.clone(),
+            RepoSessions {
+                claude: Some(&claude),
+                codex: Some(&codex),
+            },
+        )]);
+        let cx = RepoListContext {
+            sessions: &sessions,
+            ..RepoListContext::empty()
+        };
+        let (all, _) = drive(&mut repos, &config, &cx, &["Claude ready", "Codex ready"]);
+        let focus = crate::claude_live::TERMINAL_FOCUS;
+        assert_eq!(all.iter().any(|a| a.focus_claude == Some(123)), focus);
+        assert_eq!(
+            all.iter()
+                .any(|a| a.focus_codex.as_deref() == Some("codex:test")),
+            focus
+        );
+        assert!(all.iter().all(|a| a.focus_claude != Some(0)));
     }
 
     #[test]

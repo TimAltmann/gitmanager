@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="de">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GitManager · AI Sessions – Drei UI-Entwürfe</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#17191c;color:#eee;font:14px/1.45 "Segoe UI",system-ui,sans-serif}
+main{max-width:1320px;margin:auto;padding:26px 3vw}
+header,.flex,nav,.tools,.row,.pair,footer,.tag,aside button{display:flex;align-items:center;gap:10px}
+header,footer,.tools,nav{flex-wrap:wrap}
+h1{font-size:21px;font-weight:600;margin:0 auto 0 0}
+small{display:block;color:#9ebbd0;font-size:11px;text-transform:uppercase;letter-spacing:1.6px}
+button,input{color:inherit;font:inherit;border:1px solid #525457;border-radius:6px;background:#393939;padding:4px 10px}
+button{cursor:pointer;white-space:nowrap}
+button:hover{background:#505256}
+button:focus-visible,input:focus{outline:2px solid #81ceff}
+header button{background:#24272b;padding:8px 13px}
+header .on{background:#d1ebfd;color:#142738;border-color:#d1ebfd}
+p{color:#c3c9d0;margin:13px 0 20px}
+.window{border:1px solid #565656;border-radius:9px;overflow:hidden;background:#363636;font-size:13px;box-shadow:0 12px 30px #0003}
+nav{padding:10px 14px;border-bottom:1px solid #666;color:#bbb;gap:16px}
+strong{font-size:17px;font-weight:500;color:white}
+.pair{border:1px solid #515151;border-radius:8px;padding:3px;background:#2c2c2c;gap:2px}
+.pair>*{border:0;background:none;border-radius:5px;padding:3px 8px}
+.pair .on{background:#00688e;color:white}
+.push{margin-left:auto}
+.tools{padding:12px}
+input{flex:1;min-width:215px;background:#292929;padding:6px 11px}
+input::placeholder{color:#aaa}
+#list{padding:0 12px 12px;min-height:435px}
+details{margin:0 0 10px}
+summary{cursor:pointer;font-weight:600;padding:6px 3px 9px}
+.count{background:#494949;color:#ddd;font-size:11px;border-radius:12px;padding:1px 7px;margin-left:5px;font-weight:400}
+article,.panel,aside{background:#2c2c2c;border:1px solid #4b4b4b;border-radius:8px;overflow:hidden}
+article+article{margin-top:5px}
+article:hover{border-color:#686868}
+.row{padding:9px 12px 9px 7px}
+.star,.title,.more{border:0;background:transparent;padding:2px 4px}
+.star{font-size:19px;color:#aaa}
+.gold{color:#ffcc62}
+.tag{gap:6px;font-weight:500;width:78px}
+svg{width:17px;height:17px;fill:currentColor}
+.cl{color:#ffad8b}.cx{color:#82d8c6}
+.body{flex:1;min-width:0}
+.title{display:block;max-width:100%;text-align:left;font-size:14px;font-weight:500;color:#fff}
+.meta,.title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.meta{color:#b4b4b4;font:12px/1.7 Consolas,monospace;padding-left:4px}
+.status{color:#bfbfbf;font-size:12px;text-align:right;margin-right:6px}
+.wait{color:#ffbf59}.busy{color:#82c7ff}
+.action{min-width:100px;background:#3c3c3c}
+.show{background:#005e80;border-color:#187895}
+.preview{margin:0 14px 0 39px;padding:11px 0;border-top:1px solid #494949;color:#ccc;line-height:1.8}
+.preview b{display:inline-block;width:68px;font-weight:500;color:#fff}
+.cols,.repos{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.panel,aside{padding:10px}
+.panel article{background:#323232}
+.panel>.flex{padding:2px 3px 10px;border-bottom:1px solid #505050;margin-bottom:6px}
+.compact .row{flex-wrap:wrap;gap:5px}
+.compact .body{flex-basis:calc(100% - 70px)}
+.compact .status{margin-left:34px;margin-right:auto}
+.repos{grid-template-columns:220px minmax(0,1fr)}
+aside{align-self:start}
+aside button{width:100%;background:none;border:0;padding:9px 8px}
+aside .on{background:#174d64}
+aside .count{margin-left:auto}
+aside small{padding:6px 8px 10px;color:#bbb}
+footer{padding:7px 13px;color:#bfbfbf;border-top:1px solid #606060;font-size:12px}
+.empty{padding:25px;text-align:center;color:#bbb}
+#toast{position:fixed;bottom:25px;left:50%;transform:translateX(-50%);background:#d1ebfd;color:#142738;border-radius:8px;padding:12px 20px;box-shadow:0 2px 15px #0006}
+@media(max-width:980px){.cols{grid-template-columns:100%}.repos{grid-template-columns:180px minmax(0,1fr)}.row{flex-wrap:wrap;gap:5px}.body{flex-basis:calc(100% - 165px)}.status{margin-left:34px;margin-right:auto}.extra{display:none}}
+@media(max-width:680px){main{padding:12px 5px}h1{width:100%}header{gap:4px}header button{padding:6px;font-size:12px}.repos{grid-template-columns:100%}aside{display:flex;overflow:auto}aside small{display:none}aside button{width:auto}.tag{width:auto}.row .tag{font-size:0}.status,.compact .status{margin-left:3px}.action{min-width:auto}.window{font-size:12px}.pair>*{padding:4px}.tools{gap:5px}.body{flex-basis:calc(100% - 100px)}.preview{margin-left:10px}}
+</style>
+<main>
+<header>
+<h1><small>UI-Entwurf · GitManager</small>AI Sessions</h1>
+<button onclick="selectMode(0)">A · Gemeinsame Liste</button>
+<button onclick="selectMode(1)">B · Zwei Spalten</button>
+<button onclick="selectMode(2)">C · Nach Repository</button>
+</header>
+<p id="note"></p>
+<div class="window">
+<nav><strong>GitManager</strong><div class="pair"><span>Repositories  10</span><span>Merge Requests  2</span><span class="on">AI Sessions</span></div>
+<span class="extra">Profil   .NET ▾</span><span class="extra" title="Vorauswahl für neue Sessions">AI   Claude Code ▾</span><span class="push extra">↻  Aktualisieren　　 ⚙ Einstellungen</span></nav>
+<div class="tools">
+<input type="search" aria-label="Sessions durchsuchen" placeholder="Titel, Repository, Branch oder Anbieter suchen …" id="query" oninput="draw()">
+<div id="providers" class="pair"></div>
+<button id="stars" onclick="onlyStars=!onlyStars;draw()">☆ Favoriten</button>
+</div>
+<div id="list"></div>
+<footer><span id="hits"></span><span class="push">„Offen“ nur bei bestätigtem Live-Status · Zeitangaben im Verlauf zeigen die letzte Aktivität.</span></footer>
+</div>
+<p>Teste Suche, Anbieterfilter und Sterne. Ein Klick auf den Titel öffnet die Vorschau. Die Varianten teilen sich dieselben Beispieldaten. „Anzeigen“ und „Fortsetzen“ simulieren die Aktion beim jeweiligen Anbieter.</p>
+<div role="status" id="toast" hidden></div>
+</main>
+<script>
+var names=['Claude','Codex'], icons=['<svg role="img" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><title>Claude</title><path d="m4.7144 15.9555 4.7174-2.6471.079-.2307-.079-.1275h-.2307l-.7893-.0486-2.6956-.0729-2.3375-.0971-2.2646-.1214-.5707-.1215-.5343-.7042.0546-.3522.4797-.3218.686.0608 1.5179.1032 2.2767.1578 1.6514.0972 2.4468.255h.3886l.0546-.1579-.1336-.0971-.1032-.0972L6.973 9.8356l-2.55-1.6879-1.3356-.9714-.7225-.4918-.3643-.4614-.1578-1.0078.6557-.7225.8803.0607.2246.0607.8925.686 1.9064 1.4754 2.4893 1.8336.3643.3035.1457-.1032.0182-.0728-.164-.2733-1.3539-2.4467-1.445-2.4893-.6435-1.032-.17-.6194c-.0607-.255-.1032-.4674-.1032-.7285L6.287.1335 6.6997 0l.9957.1336.419.3642.6192 1.4147 1.0018 2.2282 1.5543 3.0296.4553.8985.2429.8318.091.255h.1579v-.1457l.1275-1.706.2368-2.0947.2307-2.6957.0789-.7589.3764-.9107.7468-.4918.5828.2793.4797.686-.0668.4433-.2853 1.8517-.5586 2.9021-.3643 1.9429h.2125l.2429-.2429.9835-1.3053 1.6514-2.0643.7286-.8196.85-.9046.5464-.4311h1.0321l.759 1.1293-.34 1.1657-1.0625 1.3478-.8804 1.1414-1.2628 1.7-.7893 1.36.0729.1093.1882-.0183 2.8535-.607 1.5421-.2794 1.8396-.3157.8318.3886.091.3946-.3278.8075-1.967.4857-2.3072.4614-3.4364.8136-.0425.0304.0486.0607 1.5482.1457.6618.0364h1.621l3.0175.2247.7892.522.4736.6376-.079.4857-1.2142.6193-1.6393-.3886-3.825-.9107-1.3113-.3279h-.1822v.1093l1.0929 1.0686 2.0035 1.8092 2.5075 2.3314.1275.5768-.3218.4554-.34-.0486-2.2039-1.6575-.85-.7468-1.9246-1.621h-.1275v.17l.4432.6496 2.3436 3.5214.1214 1.0807-.17.3521-.6071.2125-.6679-.1214-1.3721-1.9246L14.38 17.959l-1.1414-1.9428-.1397.079-.674 7.2552-.3156.3703-.7286.2793-.6071-.4614-.3218-.7468.3218-1.4753.3886-1.9246.3157-1.53.2853-1.9004.17-.6314-.0121-.0425-.1397.0182-1.4328 1.9672-2.1796 2.9446-1.7243 1.8456-.4128.164-.7164-.3704.0667-.6618.4008-.5889 2.386-3.0357 1.4389-1.882.929-1.0868-.0062-.1579h-.0546l-6.3385 4.1164-1.1293.1457-.4857-.4554.0608-.7467.2307-.2429 1.9064-1.3114Z"/></svg>','<svg role="img" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><title>OpenAI</title><path d="M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z"/></svg>'];
+var notes=[
+'Empfehlung für den Alltag. Offene Sessions stehen oben, darunter folgen Favoriten und die zuletzt aktiven Sessions beider Anbieter. Ideal, wenn du dich an die Aufgabe erinnerst, aber den Anbieter vergessen hast.',
+'Für parallele Arbeit mit beiden Anbietern. Jede Spalte hat ihre eigene Reihenfolge. Auf schmalen Fenstern stehen die Anbieter untereinander.',
+'Für den Wechsel zwischen Projekten. Wähle links ein Repository und vergleiche die Aufgaben von Claude und Codex anhand der Branches. Offene Sessions anderer Projekte bleiben über „Alle Projekte“ erreichbar.'
+];
+var data=[
+[0,'Freigabe für die Datenbankmigration','shop-backend','feature/refunds','Wartet auf Eingabe',1,'Prüfe die Migration für Teilrückzahlungen.','Darf ich die Migration in der lokalen Testdatenbank ausführen?'],
+[0,'Tests für die Branch-Suche','gitmanager','fix/branch-search','Arbeitet · 2 min',2,'Teste die Suche mit Umlauten.','Ich prüfe die Filterung der lokalen Branches.'],
+[1,'Fehler beim Öffnen eines Worktrees','gitmanager','fix/worktree','vor 3 min',0,'Warum öffnet sich die IDE im falschen Ordner?','Der Aufruf verwendet den Pfad des Hauptverzeichnisses. Ich habe dafür einen Regressionstest ergänzt.'],
+[0,'Webhook erneut zustellen','payment-service','fix/retry','vor 12 min',0,'Prüfe die Wiederholungen bei einem Timeout.','Der Test deckt jetzt drei fehlgeschlagene Versuche ab.'],
+[1,'Teilrückzahlungen im Checkout','shop-backend','feature/refunds','vor 28 min',0,'Ergänze Tests für zwei Teilrückzahlungen.','Beide Buchungen werden jetzt gegen den Restbetrag geprüft.'],
+[1,'Status im Tray aktualisieren','gitmanager','main','vor 1 Std.',0,'Aktualisiere das Symbol nach einem Fetch.','Das Symbol wird nach Abschluss des Fetch neu gezeichnet.'],
+[0,'Preis-Cache pro Region','shop-backend','perf/cache','gestern',0,'Vergleiche die Cache-Schlüssel.','Die Region fehlt bei der zweiten Abfrage im Schlüssel.'],
+[1,'Protokolle für fehlgeschlagene Zahlungen','payment-service','main','gestern',0,'Finde die Ursache für doppelte Meldungen.','Zwei Stellen protokollieren dieselbe Antwort.']
+];
+var mode=0,provider=-1,repo='',onlyStars=false,fav={2:true},expanded={},timer;
+function el(id){return document.getElementById(id)}
+function selectMode(i){mode=i;repo='';el('note').textContent=notes[i];
+var buttons=document.querySelectorAll('header button');
+for(var j=0;j<buttons.length;j++)buttons[j].className=i===j?'on':'';
+draw()}
+function tag(p){return '<span class="tag '+(p?'cx':'cl')+'">'+icons[p]+names[p]+'</span>'}
+function toggle(i){expanded[i]=!expanded[i];draw()}
+function simulate(i){
+var s=data[i],t=el('toast');
+t.textContent='Simulation · '+names[s[0]]+' · '+s[2]+' · '+(s[5]?'Terminal in den Vordergrund holen':'„'+s[1]+'“ fortsetzen');
+t.hidden=false;clearTimeout(timer);timer=setTimeout(function(){t.hidden=true},3500)}
+function card(i,compact){
+var s=data[i],live=s[5],click=' onclick="toggle('+i+')"';
+return '<article><div class="row"><button aria-label="Favorit" aria-pressed="'+!!fav[i]+'" class="star '+(fav[i]?'gold':'')+'" onclick="fav['+i+']=!fav['+i+'];draw()">'+(fav[i]?'★':'☆')+'</button>'+
+(compact?'':tag(s[0]))+'<div class="body"><button class="title" aria-expanded="'+!!expanded[i]+'"'+click+'>'+s[1]+'</button><div class="meta">'+s[2]+'　⑂ '+s[3]+'</div></div>'+
+'<span class="status '+(live===1?'wait':live?'busy':'')+'">'+(live?'●  ':'')+s[4]+'</span><button class="action '+(live?'show':'')+'" onclick="simulate('+i+')">'+(live?'Anzeigen':'Fortsetzen')+'</button><button aria-label="Vorschau" class="more"'+click+'>'+(expanded[i]?'▴':'▾')+'</button></div>'+
+(expanded[i]?'<div class="preview"><b>Du</b>'+s[6]+'<br><b>'+names[s[0]]+'</b>'+s[7]+'</div>':'')+'</article>'}
+function count(n){return '<span class="count">'+n+'</span>'}
+function groups(ids,compact){
+if(!ids.length)return '<div class="empty">Keine passenden Sessions</div>';
+return ['Offen','Verlauf'].map(function(title,k){
+var rows=ids.filter(function(i){return k?!data[i][5]:data[i][5]});
+if(k)rows.sort(function(a,b){return Number(!!fav[b])-Number(!!fav[a])||a-b});
+return rows.length?'<details open><summary>'+title+count(rows.length)+'</summary>'+rows.map(function(i){return card(i,compact)}).join('')+'</details>':''
+}).join('')}
+function draw(){
+var words=el('query').value.toLowerCase().split(/\s+/);
+var ids=data.map(function(s,i){return i}).filter(function(i){
+var s=data[i],hay=(names[s[0]]+' '+s.slice(1,4).join(' ')).toLowerCase();
+return (!onlyStars||fav[i])&&words.every(function(w){return hay.indexOf(w)>=0})});
+function by(p){return ids.filter(function(i){return p<0||data[i][0]===p})}
+el('providers').innerHTML=['Alle','Claude','Codex'].map(function(n,j){
+var p=j-1;return '<button class="'+(p===provider?'on':'')+'" onclick="provider='+p+';draw()">'+n+'  '+by(p).length+'</button>'}).join('');
+el('stars').className=onlyStars?'gold':'';
+el('stars').textContent=(onlyStars?'★':'☆')+' Favoriten';
+ids=by(provider);
+var html='';
+if(mode===1&&provider<0){
+html='<div class="cols compact">'+names.map(function(n,p){
+var list=by(p);return '<section class="panel"><div class="flex">'+tag(p)+count(list.length)+'</div>'+groups(list,true)+'</section>'}).join('')+'</div>';
+}else if(mode===2){
+function project(r){return ids.filter(function(i){return !r||data[i][2]===r})}
+html='<div class="repos"><aside><small>Repository</small>'+['','gitmanager','shop-backend','payment-service'].map(function(r){
+return '<button class="'+(repo===r?'on':'')+'" onclick="repo=&quot;'+r+'&quot;;draw()">'+(r||'Alle Projekte')+count(project(r).length)+'</button>'}).join('')+'</aside>';
+if(!repo)html+='<div>'+['gitmanager','shop-backend','payment-service'].map(function(r){var a=project(r);
+a.sort(function(i,j){
+var live=Number(!!data[j][5])-Number(!!data[i][5]);
+return live||(data[i][5]?0:Number(!!fav[j])-Number(!!fav[i]))||i-j});
+return a.length?'<details open><summary>'+r+count(a.length)+'</summary>'+a.map(function(i){return card(i,false)}).join('')+'</details>':''}).join('')+(ids.length?'':groups([]))+'</div>';
+else{ids=project(repo);html+='<div>'+groups(ids)+'</div>'}
+html+='</div>';
+}else html=groups(ids);
+el('list').innerHTML=html;el('hits').textContent=ids.length+' von '+data.length+' Sessions'}
+selectMode(0)
+</script>
+</html>

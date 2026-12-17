@@ -1,4 +1,4 @@
-//! „Neue Claude Session“: wählbare Ordner (gefundene Repos und Worktrees,
+//! Neue Claude- und Codex-Sessions: wählbare Ordner (gefundene Repos und Worktrees,
 //! optional der Standard-Ordner aus den Einstellungen), Vorauswahl und
 //! Suche.
 

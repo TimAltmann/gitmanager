@@ -209,12 +209,24 @@ pub fn is_dirty(repo: &Repository) -> bool {
 /// Anzahl geänderter Einträge mit denselben Optionen wie [`is_dirty`]
 /// (untracked Ordner als ein Eintrag); Fehler → 0.
 fn dirty_count(repo: &Repository) -> usize {
+    try_dirty_count(repo).unwrap_or_default()
+}
+
+/// Auch Sessions in Unterordnern und verknüpften Worktrees berücksichtigen.
+/// Bei einem Lesefehler oder außerhalb eines Repos keinen sauberen Stand melden.
+pub fn dirty_at(path: &Path) -> Option<bool> {
+    let repo = Repository::discover(path).ok()?;
+    repo.workdir()?;
+    try_dirty_count(&repo).map(|count| count > 0)
+}
+
+fn try_dirty_count(repo: &Repository) -> Option<usize> {
     let mut opts = StatusOptions::new();
     opts.include_untracked(true)
         .recurse_untracked_dirs(false)
         .include_ignored(false)
         .include_unmodified(false);
-    repo.statuses(Some(&mut opts)).map_or(0, |s| s.len())
+    repo.statuses(Some(&mut opts)).ok().map(|s| s.len())
 }
 
 /// `user.email` aus der globalen git-Konfiguration (kleingeschrieben).
@@ -603,7 +615,7 @@ fn canonical_key_path(path: &Path) -> PathBuf {
 
 /// Entfernt ein `\\?\`- bzw. `\\?\UNC\`-Präfix (nur Laufwerks- und UNC-Pfade;
 /// `Volume{…}` bleibt verbatim). Reine Textlogik, daher plattformunabhängig.
-fn strip_verbatim(path: &Path) -> PathBuf {
+pub(crate) fn strip_verbatim(path: &Path) -> PathBuf {
     if let Some(rest) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
         if let Some(unc) = rest.strip_prefix(r"UNC\") {
             return PathBuf::from(format!(r"\\{unc}"));

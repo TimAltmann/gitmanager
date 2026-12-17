@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::claude_sessions::{claude_config_dir, display_cwd, matches_words, SessionScan};
+use crate::claude_sessions::{
+    claude_config_dir, display_cwd, matches_words, AiSession, SessionScan,
+};
 
 /// Zustand einer laufenden Instanz.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -23,6 +25,8 @@ pub enum LiveStatus {
     Shell,
     /// Fertig, wartet auf den nächsten Prompt
     Idle,
+    /// Bestätigte Sperre ohne eindeutiges Ereignis.
+    Open,
 }
 
 impl LiveStatus {
@@ -36,32 +40,22 @@ impl LiveStatus {
         }
     }
 
-    /// Vorrang am Claude-Chip der Repo-Karte: „wartet“ vor „arbeitet“;
-    /// `Idle` (0) zählt nicht.
-    pub fn badge_priority(self) -> u8 {
-        match self {
-            Self::Waiting => 2,
-            Self::Busy | Self::Shell => 1,
-            Self::Idle => 0,
-        }
-    }
-
     /// Reihenfolge in der Liste: wartet, arbeitet, fertig
     pub fn rank(self) -> u8 {
         match self {
             Self::Waiting => 0,
             Self::Busy | Self::Shell => 1,
-            Self::Idle => 2,
+            Self::Idle | Self::Open => 2,
         }
     }
 
     /// Animiert dargestellt (alles außer „fertig“)
     pub fn animated(self) -> bool {
-        self != Self::Idle
+        !matches!(self, Self::Idle | Self::Open)
     }
 }
 
-/// Eine laufende Claude-Code-Instanz.
+/// Eine offene Session. PID 0 bedeutet, dass kein Terminal zugeordnet ist.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveSession {
     pub pid: u32,
@@ -75,6 +69,21 @@ pub struct LiveSession {
     pub name: Option<String>,
     /// Prozess-Startzeit wie von Claude notiert (Windows: FILETIME)
     pub proc_start: Option<String>,
+}
+
+impl LiveSession {
+    // Bis zum nächsten Scan kann das zugeordnete Repo noch der alte
+    // Worktree sein. Bei Claude bleibt cwd dagegen immer der Startordner.
+    fn moved_since_scan(&self, session: &AiSession) -> bool {
+        session.rollout.is_some() && session.work_dirs.first().unwrap_or(&session.cwd) != &self.cwd
+    }
+
+    pub fn repo_dir<'a>(&'a self, scan: &'a SessionScan) -> &'a Path {
+        scan.entries
+            .iter()
+            .find(|e| e.session.id == self.session_id && !self.moved_since_scan(&e.session))
+            .map_or_else(|| Path::new(&self.cwd), |e| e.repo_path.as_path())
+    }
 }
 
 /// `<Claude-Ordner>/sessions`.
@@ -254,6 +263,32 @@ impl<T: Copy, S: FnMut(usize, T)> Drop for Restore<T, S> {
     }
 }
 
+/// Nur der vom Restart Manager für genau diese Datei gemeldete Prozess
+/// kommt infrage. Die Startzeit schützt vor wiederverwendeten PIDs.
+#[cfg(any(windows, test))]
+fn codex_pid(owner: (u32, u64), processes: &[(u32, u64)]) -> Option<u32> {
+    processes.contains(&owner).then_some(owner.0)
+}
+
+#[cfg(windows)]
+pub(crate) fn codex_window(lock: &Path) -> Option<isize> {
+    win::codex_window(lock)
+}
+
+#[cfg(windows)]
+pub(crate) fn focus_codex_window(hwnd: isize) -> bool {
+    win::focus_window(hwnd)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn focus_codex_window(_hwnd: isize) -> bool {
+    false
+}
+
+/// Kann GitManager das Terminal einer Session nach vorn holen? Bisher nur
+/// unter Windows; sonst bietet die Oberfläche den Klick gar nicht erst an.
+pub const TERMINAL_FOCUS: bool = cfg!(windows);
+
 /// Holt das Terminal-Fenster der Instanz `pid` in den Vordergrund.
 #[cfg(windows)]
 pub fn focus_session_window(pid: u32) -> bool {
@@ -278,8 +313,18 @@ pub struct OpenSession {
     /// Ordner, dessen Profil die IDE-Buttons liefert (Basis-Klon bei einem
     /// Worktree außerhalb der Suchpfade); `None` = `repo_path` bzw. `cwd`
     pub profile_path: Option<PathBuf>,
+    /// Lokale Änderungen im Arbeitsverzeichnis, sobald geprüft.
+    pub dirty: Option<bool>,
     pub branch: Option<String>,
     pub last_prompt: Option<String>,
+}
+
+impl OpenSession {
+    pub fn work_dir(&self) -> &Path {
+        self.repo_path
+            .as_deref()
+            .unwrap_or_else(|| Path::new(&self.live.cwd))
+    }
 }
 
 fn folder_name(cwd: &str) -> String {
@@ -295,8 +340,12 @@ fn folder_name(cwd: &str) -> String {
 pub fn build_open(live: &[LiveSession], scan: &SessionScan) -> Vec<OpenSession> {
     live.iter()
         .map(|l| {
-            let session = scan.all.get(&l.session_id);
             let entry = scan.entries.iter().find(|e| e.session.id == l.session_id);
+            let session = entry
+                .map(|e| &e.session)
+                .or_else(|| scan.all.get(&l.session_id));
+            let moved = session.is_some_and(|s| l.moved_since_scan(s));
+            let entry = entry.filter(|_| !moved);
             let folder = folder_name(&l.cwd);
             OpenSession {
                 title: session
@@ -306,7 +355,10 @@ pub fn build_open(live: &[LiveSession], scan: &SessionScan) -> Vec<OpenSession> 
                 place: entry.map_or(folder, |e| e.repo_name.clone()),
                 repo_path: entry.map(|e| e.repo_path.clone()),
                 profile_path: None,
-                branch: session.and_then(|s| s.git_branch.clone()),
+                dirty: None,
+                branch: session
+                    .filter(|_| !moved)
+                    .and_then(|s| s.git_branch.clone()),
                 last_prompt: session.and_then(|s| s.last_prompt.clone()),
                 live: l.clone(),
             }
@@ -318,6 +370,7 @@ pub fn build_open(live: &[LiveSession], scan: &SessionScan) -> Vec<OpenSession> 
 pub fn open_matches_search(o: &OpenSession, query: &str) -> bool {
     matches_words(
         &[
+            crate::claude_sessions::Provider::from_key(&o.live.session_id).label(),
             &o.title,
             &o.place,
             &o.live.cwd,
@@ -359,12 +412,18 @@ mod win {
     };
 
     pub(super) fn process_alive(pid: u32, proc_start: Option<&str>) -> bool {
+        process_start(pid)
+            .is_some_and(|time| time.is_none_or(|created| proc_start_matches(proc_start, created)))
+    }
+
+    /// Äußeres None: nicht aktiv. Inneres None: Startzeit nicht verfügbar.
+    fn process_start(pid: u32) -> Option<Option<u64>> {
         // SAFETY: Handle wird geprüft und immer geschlossen; Ausgabeparameter
         // sind lokale, initialisierte Werte.
         unsafe {
             let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if handle.is_null() {
-                return false;
+                return None;
             }
             let mut code = 0u32;
             let running = GetExitCodeProcess(handle, &mut code) != 0 && code == STILL_ACTIVE as u32;
@@ -377,36 +436,110 @@ mod win {
                 GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) != 0;
             CloseHandle(handle);
             if !running {
-                return false;
+                return None;
             }
             if !have_times {
-                return true;
+                return Some(None);
             }
             let created =
                 (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
-            proc_start_matches(proc_start, created)
+            Some(Some(created))
         }
     }
 
-    fn parent_map() -> HashMap<u32, u32> {
-        let mut parents = HashMap::new();
+    fn for_each_process(mut visit: impl FnMut(&PROCESSENTRY32W)) {
         // SAFETY: Snapshot-Handle wird geprüft und geschlossen; `dwSize` ist
         // wie verlangt gesetzt.
         unsafe {
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snap == INVALID_HANDLE_VALUE {
-                return parents;
+                return;
             }
             let mut entry: PROCESSENTRY32W = std::mem::zeroed();
             entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
             let mut ok = Process32FirstW(snap, &mut entry);
             while ok != 0 {
-                parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+                visit(&entry);
                 ok = Process32NextW(snap, &mut entry);
             }
             CloseHandle(snap);
         }
+    }
+
+    fn parent_map() -> HashMap<u32, u32> {
+        let mut parents = HashMap::new();
+        for_each_process(|entry| {
+            parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+        });
         parents
+    }
+
+    /// Ausschließlich abfragen. Bei mehreren Benutzern der Datei reicht
+    /// der Platz für einen Eintrag absichtlich nicht und die Abfrage scheitert.
+    fn sole_file_user(path: &std::path::Path) -> Option<(u32, u64)> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::System::RestartManager::{
+            RmEndSession, RmGetList, RmRegisterResources, RmStartSession, CCH_RM_SESSION_KEY,
+            RM_PROCESS_INFO,
+        };
+
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut key = [0u16; CCH_RM_SESSION_KEY as usize + 1];
+        let mut handle = 0;
+        // SAFETY: Pfad und Schlüssel sind ausreichend große, nullterminierte
+        // Puffer. Die Sitzung wird auf allen Pfaden wieder geschlossen.
+        unsafe {
+            if RmStartSession(&mut handle, 0, key.as_mut_ptr()) != ERROR_SUCCESS {
+                return None;
+            }
+            let mut info: RM_PROCESS_INFO = std::mem::zeroed();
+            let (mut needed, mut count, mut reasons) = (0, 1, 0);
+            let unique = RmRegisterResources(
+                handle,
+                1,
+                &wide.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+            ) == ERROR_SUCCESS
+                && RmGetList(handle, &mut needed, &mut count, &mut info, &mut reasons)
+                    == ERROR_SUCCESS
+                && count == 1
+                && reasons == 0;
+            RmEndSession(handle);
+            let start = info.Process.ProcessStartTime;
+            unique.then_some((
+                info.Process.dwProcessId,
+                (u64::from(start.dwHighDateTime) << 32) | u64::from(start.dwLowDateTime),
+            ))
+        }
+    }
+
+    pub(super) fn codex_window(lock: &std::path::Path) -> Option<isize> {
+        let owner = sole_file_user(lock)?;
+        let mut processes = Vec::new();
+        for_each_process(|entry| {
+            let end = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            if end == 9
+                && String::from_utf16_lossy(&entry.szExeFile[..end])
+                    .eq_ignore_ascii_case("codex.exe")
+            {
+                let pid = entry.th32ProcessID;
+                if let Some(Some(start)) = process_start(pid) {
+                    processes.push((pid, start));
+                }
+            }
+        });
+        // Kein Rückgriff auf das Fenster eines Elternprozesses (z.B. Editor).
+        let hwnd = console_window_of(super::codex_pid(owner, &processes)?)?;
+        // Auch während der Fenstersuche kann die Session neu geöffnet werden.
+        (sole_file_user(lock)? == owner).then_some(hwnd)
     }
 
     unsafe extern "system" fn collect_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -473,9 +606,10 @@ mod win {
     pub(super) fn focus(pid: u32) -> bool {
         let found = console_window_of(pid)
             .or_else(|| pick_window(&parent_chain(pid, &parent_map()), &top_windows()));
-        let Some(hwnd) = found else {
-            return false;
-        };
+        found.is_some_and(focus_window)
+    }
+
+    pub(super) fn focus_window(hwnd: isize) -> bool {
         let hwnd = hwnd as HWND;
         // SAFETY: `hwnd` stammt aus EnumWindows/GetConsoleWindow.
         unsafe {
@@ -490,7 +624,7 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::claude_sessions::{ClaudeSession, SessionEntry, SessionScan};
+    use crate::claude_sessions::{AiSession, SessionEntry, SessionScan};
     use serde_json::json;
     use std::path::PathBuf;
 
@@ -499,6 +633,15 @@ mod tests {
             "status":status,"statusUpdatedAt":since,"updatedAt":since,
             "name":"repo2-a3","procStart":"134387037640181301"})
         .to_string()
+    }
+
+    #[test]
+    fn codex_focus_requires_the_current_file_user_even_after_resume() {
+        let original_neighbor = (1, 95_000_000);
+        let resumed = (3, 900_000_000);
+        assert_eq!(codex_pid(resumed, &[original_neighbor]), None);
+        assert_eq!(codex_pid(resumed, &[(3, 900_000_001)]), None);
+        assert_eq!(codex_pid(resumed, &[original_neighbor, resumed]), Some(3));
     }
 
     #[test]
@@ -640,8 +783,9 @@ mod tests {
         assert_eq!(parent_chain(1, &looped), [1, 2]);
     }
 
-    fn session(id: &str, cwd: &str, title: &str) -> ClaudeSession {
-        ClaudeSession {
+    fn session(id: &str, cwd: &str, title: &str) -> AiSession {
+        AiSession {
+            rollout: None,
             id: id.to_string(),
             cwd: cwd.to_string(),
             title: title.to_string(),
@@ -676,6 +820,7 @@ mod tests {
                 is_worktree: false,
             }],
             all: HashMap::from([("a".into(), in_repo), ("b".into(), outside)]),
+            ..Default::default()
         };
         let open = build_open(
             &[

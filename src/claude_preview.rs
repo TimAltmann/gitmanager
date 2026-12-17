@@ -2,6 +2,7 @@
 //! Werkzeugaufrufe) vom Ende der JSONL-Datei.
 
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -9,11 +10,11 @@ use std::path::{Path, PathBuf};
 /// Bytes vom Dateiende für die Vorschau
 const PREVIEW_BYTES: u64 = 256 * 1024;
 /// Zeichen je Eintrag
-const MAX_CHARS: usize = 320;
+pub(crate) const MAX_CHARS: usize = 320;
 /// Einträge in der Vorschau
 pub const PREVIEW_ITEMS: usize = 8;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PreviewRole {
     User,
     Assistant,
@@ -25,6 +26,13 @@ pub enum PreviewRole {
 pub struct PreviewItem {
     pub role: PreviewRole,
     pub text: String,
+}
+
+/// Eine Vorschau aus mehreren Rollouts behält die jüngsten Einträge.
+pub(crate) fn prepend_history(items: &mut Vec<PreviewItem>, history: &[PreviewItem]) {
+    let remaining = PREVIEW_ITEMS.saturating_sub(items.len());
+    let skip = history.len().saturating_sub(remaining);
+    items.splice(0..0, history[skip..].iter().cloned());
 }
 
 /// Session-Datei `<projects>/<ordner>/<id>.jsonl` suchen.
@@ -39,13 +47,139 @@ pub fn find_session_file(projects: &Path, id: &str) -> Option<PathBuf> {
 
 /// Die letzten `max` Einträge der Datei.
 pub fn read_preview(path: &Path, max: usize) -> std::io::Result<Vec<PreviewItem>> {
+    read_preview_until(path, max, u64::MAX)
+}
+
+/// Die Grenze eines Codex-Reverts bezieht sich auf den entpackten Inhalt.
+pub(crate) fn read_preview_until(
+    path: &Path,
+    max: usize,
+    end: u64,
+) -> std::io::Result<Vec<PreviewItem>> {
     let mut file = File::open(path)?;
-    let len = file.metadata()?.len();
+    if crate::codex_sessions::is_compressed(path) {
+        let (tail, cut) =
+            crate::codex_sessions::stream_tail(zstd::Decoder::new(file)?.take(end), PREVIEW_BYTES)?;
+        return Ok(parse_preview(&tail, cut, max));
+    }
+    let len = file.metadata()?.len().min(end);
     let start = len.saturating_sub(PREVIEW_BYTES);
     file.seek(SeekFrom::Start(start))?;
     let mut buf = Vec::new();
-    file.take(PREVIEW_BYTES).read_to_end(&mut buf)?;
+    file.take(len - start).read_to_end(&mut buf)?;
     Ok(parse_preview(&buf, start > 0, max))
+}
+
+#[derive(Clone, Copy)]
+enum CodexSource {
+    Event,
+    Completed,
+    Response,
+}
+
+/// Dieselbe Textauswahl für Vorschau und Session-Titel.
+fn codex_message(v: &Value) -> Option<(PreviewRole, CodexSource, &Value)> {
+    use CodexSource::*;
+    use PreviewRole::*;
+    let p = &v["payload"];
+    Some(match (v["type"].as_str()?, p["type"].as_str()?) {
+        ("event_msg", "user_message") => (User, Event, &p["message"]),
+        ("event_msg", "agent_message") => (Assistant, Event, &p["message"]),
+        ("event_msg", "item_completed") => {
+            let item = &p["item"];
+            let role = match item["type"].as_str()? {
+                "UserMessage" => User,
+                "AgentMessage" => Assistant,
+                _ => return None,
+            };
+            (role, Completed, &item["content"])
+        }
+        ("response_item", "message") => {
+            let role = match p["role"].as_str()? {
+                "user" => User,
+                "assistant" => Assistant,
+                _ => return None,
+            };
+            (role, Response, &p["content"])
+        }
+        _ => return None,
+    })
+}
+
+fn codex_media_marker(text: &str) -> bool {
+    matches!(text, "<image>" | "</image>" | "<audio>" | "</audio>")
+        || ((text.starts_with("<image name=") || text.starts_with("<audio name="))
+            && text.ends_with('>'))
+}
+
+fn codex_texts(role: PreviewRole, content: &Value) -> impl Iterator<Item = &str> {
+    let parts = content
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part.as_str().or_else(|| part["text"].as_str()));
+    content
+        .as_str()
+        .into_iter()
+        .chain(parts)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .filter(move |text| {
+            role != PreviewRole::User
+                || !(codex_media_marker(text)
+                    || [
+                        "<environment_context>",
+                        "<permissions instructions>",
+                        "<turn_aborted>",
+                        "<subagent_notification>",
+                        "# AGENTS.md instructions",
+                        "<collaboration_mode>",
+                        "<skill>",
+                    ]
+                    .iter()
+                    .any(|prefix| text.starts_with(prefix)))
+        })
+}
+
+pub(crate) fn is_codex_prompt(v: &Value) -> bool {
+    codex_message(v).is_some_and(|(role, _, content)| {
+        role == PreviewRole::User && codex_texts(role, content).next().is_some()
+    })
+}
+
+/// Pro Turn zählt die höchste Anzahl je Quelle. Die erste Darstellung
+/// bestimmt die Position, auch bei dazwischenliegenden Tools. Vor dem
+/// Kürzen vergleichen, damit unterschiedliche Enden zählen.
+#[derive(Default)]
+pub(crate) struct CodexMessages {
+    counts: HashMap<(PreviewRole, String), [usize; 3]>,
+}
+
+impl CodexMessages {
+    pub(crate) fn visit(&mut self, v: &Value, mut emit: impl FnMut(PreviewRole, &str)) {
+        let p = &v["payload"];
+        match (v["type"].as_str(), p["type"].as_str()) {
+            (Some("event_msg"), Some("turn_started" | "task_started")) => self.counts.clear(),
+            (Some("response_item"), Some("function_call" | "custom_tool_call")) => {
+                if let Some(name) = p["name"].as_str() {
+                    emit(PreviewRole::Tool, name);
+                }
+            }
+            _ => {
+                let Some((role, source, content)) = codex_message(v) else {
+                    return;
+                };
+                for text in codex_texts(role, content) {
+                    let counts = self.counts.entry((role, text.to_owned())).or_default();
+                    let index = source as usize;
+                    if counts.iter().all(|n| *n <= counts[index]) {
+                        emit(role, text);
+                    }
+                    counts[index] += 1;
+                }
+            }
+        }
+    }
 }
 
 /// Wertet JSONL aus; bei `cut` ist die erste Zeile angeschnitten und
@@ -53,6 +187,7 @@ pub fn read_preview(path: &Path, max: usize) -> std::io::Result<Vec<PreviewItem>
 pub fn parse_preview(bytes: &[u8], cut: bool, max: usize) -> Vec<PreviewItem> {
     let text = String::from_utf8_lossy(bytes);
     let mut items = Vec::new();
+    let mut codex = CodexMessages::default();
     for raw in text.split('\n').skip(usize::from(cut)) {
         let Ok(v) = serde_json::from_str::<Value>(raw.trim()) else {
             continue;
@@ -62,6 +197,9 @@ pub fn parse_preview(bytes: &[u8], cut: bool, max: usize) -> Vec<PreviewItem> {
             continue;
         }
         match v.get("type").and_then(Value::as_str) {
+            Some("event_msg" | "response_item") => {
+                codex.visit(&v, |role, text| items.push(item(role, text)))
+            }
             Some("user") => {
                 if let Some(t) = user_text(&v) {
                     items.push(item(PreviewRole::User, &t));
