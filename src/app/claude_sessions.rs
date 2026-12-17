@@ -162,6 +162,8 @@ struct LivePoll {
 pub(super) struct ClaudeViewState {
     pub(super) scan: SessionScan,
     pub(super) scanning: bool,
+    /// Laufende Verzeichnisprüfung vor dem ersten automatischen Scan.
+    dir_probe: Option<Receiver<bool>>,
     /// Session-Scan für die Repo-Karten oder die Session-Ansicht gestartet.
     pub(super) scanned_once: bool,
     /// Zählt gestartete Scans; ein Ergebnis gilt nur für den neuesten
@@ -219,6 +221,7 @@ impl ClaudeViewState {
         Self {
             scan: SessionScan::default(),
             scanning: false,
+            dir_probe: None,
             scanned_once: false,
             scan_generation: 0,
             last_scan_start: None,
@@ -300,8 +303,7 @@ impl ClaudeViewState {
     }
 }
 
-/// Gibt es Claude- oder Codex-Sessions auf diesem Rechner? Zwei `stat`
-/// nach einem Repo-Scan, nicht pro Frame.
+/// Nur im Worker prüfen, da beide Ordner auf Netzlaufwerken liegen können.
 fn ai_dirs_exist() -> bool {
     claude_projects_dir().is_some()
         || codex_sessions::codex_home().is_some_and(|home| home.join("sessions").is_dir())
@@ -336,6 +338,7 @@ impl MyApp {
     /// Initialer Scan für Repo-Karten und AI Sessions.
     pub(super) fn ensure_claude_scan(&mut self) {
         if !self.claude.scanned_once {
+            self.claude.dir_probe = None;
             self.claude.scanned_once = true;
             self.claude.live_backoff_until = None;
             self.start_claude_scan();
@@ -347,8 +350,14 @@ impl MyApp {
     pub(super) fn claude_after_scan(&mut self) {
         if self.claude.scanned_once {
             self.start_claude_scan();
-        } else if !self.repos.is_empty() && ai_dirs_exist() {
-            self.ensure_claude_scan();
+        } else if !self.repos.is_empty() && self.claude.dir_probe.is_none() {
+            let (tx, rx) = mpsc::channel();
+            self.claude.dir_probe = Some(rx);
+            let ctx = self.ctx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(ai_dirs_exist());
+                ctx.request_repaint();
+            });
         }
     }
 
@@ -495,6 +504,13 @@ impl MyApp {
 
     /// Holt fertige Scans und Live-Stände ab und startet fällige Abfragen.
     pub(super) fn poll_claude(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = self.claude.dir_probe.take() {
+            match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => self.claude.dir_probe = Some(rx),
+                Ok(true) if !self.repos.is_empty() => self.ensure_claude_scan(),
+                _ => {}
+            }
+        }
         if let Some(rx) = self.claude.focus_rx.take() {
             match rx.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => self.claude.focus_rx = Some(rx),
@@ -1093,22 +1109,58 @@ mod tests {
     }
 
     #[test]
-    fn first_repo_starts_session_scan_without_opening_ai_sessions() {
+    fn first_repo_waits_for_session_dirs_before_automatic_scan() {
         let ctx = egui::Context::default();
         let mut app = test_app();
+        app.config.claude_notify = false;
         app.scan_tx.send(ScanResult::Repos(vec![])).unwrap();
         app.poll_scan(&ctx);
+        assert!(app.claude.dir_probe.is_none());
         assert_eq!(app.claude.scan_generation, 0);
 
-        app.config.claude_notify = false;
         let repo = crate::git::RepoInfo::new("/repo".into(), "main".into(), false, false);
-        app.scan_tx.send(ScanResult::Repos(vec![repo])).unwrap();
-        app.poll_scan(&ctx);
+        for found in [false, true] {
+            app.scan_tx
+                .send(ScanResult::Repos(vec![repo.clone()]))
+                .unwrap();
+            app.poll_scan(&ctx);
+            // Antwort des Workers unabhängig vom lokalen Benutzerprofil steuern.
+            let (tx, rx) = mpsc::channel();
+            assert!(app.claude.dir_probe.replace(rx).is_some());
+            app.poll_claude(&ctx);
+            assert_eq!(app.claude.scan_generation, 0);
+            assert!(!app.live_poll_due(Instant::now()));
+
+            tx.send(found).unwrap();
+            app.poll_claude(&ctx);
+            assert!(app.claude.dir_probe.is_none());
+            assert_eq!(app.claude.scanned_once, found);
+            assert_eq!(app.claude.live_inflight, found);
+        }
         assert_eq!(app.claude.scan_generation, 1);
-        assert!(app.live_poll_due(Instant::now()));
         app.scan_tx.send(ScanResult::Repos(vec![])).unwrap();
         app.poll_scan(&ctx);
         assert_eq!(app.claude.scan_generation, 2);
+    }
+
+    #[test]
+    fn opening_sessions_during_dir_probe_starts_only_one_scan() {
+        let mut app = test_app();
+        app.repos.push(crate::git::RepoInfo::new(
+            "/repo".into(),
+            "main".into(),
+            false,
+            false,
+        ));
+        let (tx, rx) = mpsc::channel();
+        app.claude.dir_probe = Some(rx);
+        app.claude_after_scan();
+        tx.send(true).unwrap();
+        app.set_main_view(MainView::ClaudeSessions);
+        assert_eq!(app.claude.scan_generation, 1);
+        assert!(app.claude.dir_probe.is_none());
+        app.poll_claude(&egui::Context::default());
+        assert_eq!(app.claude.scan_generation, 1);
     }
 
     #[test]
