@@ -41,10 +41,54 @@ const LIVE_DIR_MISSING_BACKOFF: Duration = Duration::from_secs(60);
 /// Aufgeklappte Vorschau höchstens so oft auf Änderungen prüfen
 const PREVIEW_CHECK: Duration = Duration::from_secs(1);
 
+/// Eine laufende Prüfung je Arbeitsverzeichnis, unabhängig vom Live-Poll.
+/// Die Anzeige der Session bleibt auch bei langsamen Repos reaktionsfähig.
+#[derive(Default)]
+struct GitProbe {
+    dirty: Option<bool>,
+    checked: Option<Instant>,
+    pending: Option<Receiver<Option<bool>>>,
+}
+
+impl GitProbe {
+    fn poll(&mut self, path: &Path, now: Instant, ctx: &egui::Context) -> Option<bool> {
+        const INTERVAL: Duration = Duration::from_secs(3);
+        if let Some(rx) = &self.pending {
+            match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return self.dirty,
+                result => self.dirty = result.ok().flatten(),
+            }
+            self.pending = None;
+            self.checked = Some(now);
+            ctx.request_repaint_after(INTERVAL);
+        }
+        if self
+            .checked
+            .is_none_or(|last| now.duration_since(last) >= INTERVAL)
+        {
+            let (tx, rx) = mpsc::channel();
+            self.pending = Some(rx);
+            let path = path.to_owned();
+            let ctx = ctx.clone();
+            rayon::spawn(move || {
+                let dirty = std::panic::catch_unwind(|| crate::git::dirty_at(&path))
+                    .ok()
+                    .flatten();
+                let _ = tx.send(dirty);
+                ctx.request_repaint();
+            });
+        }
+        self.dirty
+    }
+}
+
+// Windows kann die Schreibzeit bis zum Schließen des Handles beibehalten.
+type PreviewStamp = (std::time::SystemTime, u64);
+
 /// Stand einer geladenen Vorschau.
 pub(super) struct PreviewMeta {
     file: Option<PathBuf>,
-    mtime: Option<std::time::SystemTime>,
+    stamp: Option<PreviewStamp>,
     /// Letzte Prüfung (`None`: noch nie)
     checked: Option<Instant>,
     /// Nummer der laufenden Prüfung im Hintergrund. Ein Ergebnis mit anderer
@@ -57,29 +101,31 @@ pub(super) struct PreviewMeta {
 struct PreviewUpdate {
     id: String,
     file: Option<PathBuf>,
-    mtime: Option<std::time::SystemTime>,
+    stamp: Option<PreviewStamp>,
     items: Option<Vec<PreviewItem>>,
 }
 
 /// Sucht die Session-Datei (falls noch unbekannt) und liest die Vorschau nur,
-/// wenn sich die Datei seit `old_mtime` geändert hat. Läuft im Hintergrund:
+/// wenn sich die Datei seit `old_stamp` geändert hat. Läuft im Hintergrund:
 /// Ordnersuche und JSON-Parsen bremsen sonst die Oberfläche.
 fn check_preview(
     id: String,
     file: Option<PathBuf>,
-    old_mtime: Option<std::time::SystemTime>,
+    old_stamp: Option<PreviewStamp>,
     have_items: bool,
 ) -> PreviewUpdate {
     let Some(path) = &file else {
         return PreviewUpdate {
             id,
             file,
-            mtime: None,
+            stamp: None,
             items: Some(Vec::new()),
         };
     };
-    let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-    let items = if mtime.is_some() && mtime == old_mtime && have_items {
+    let stamp = std::fs::metadata(path)
+        .and_then(|m| Ok((m.modified()?, m.len())))
+        .ok();
+    let items = if stamp.is_some() && stamp == old_stamp && have_items {
         None
     } else {
         Some(read_preview(path, PREVIEW_ITEMS).unwrap_or_default())
@@ -87,7 +133,7 @@ fn check_preview(
     PreviewUpdate {
         id,
         file,
-        mtime,
+        stamp,
         items,
     }
 }
@@ -121,6 +167,10 @@ pub(super) struct ClaudeViewState {
     /// Offene Sessions haben sich geändert, der Neu-Scan steht noch aus
     /// (lief gerade einer oder war gedrosselt)
     rescan_pending: bool,
+    codex_retry_interval: Duration,
+    /// Nur das Ergebnis des letzten Klicks darf den Fokus ändern.
+    focus_rx: Option<Receiver<Option<isize>>>,
+    git_probes: HashMap<PathBuf, GitProbe>,
     pub(super) search: String,
     filters: SessionFilters,
     cache: Arc<Mutex<(SessionCache, CodexCache)>>,
@@ -167,6 +217,9 @@ impl ClaudeViewState {
             scan_generation: 0,
             last_scan_start: None,
             rescan_pending: false,
+            codex_retry_interval: RESCAN_ON_LIVE_CHANGE,
+            focus_rx: None,
+            git_probes: HashMap::new(),
             search: String::new(),
             filters: SessionFilters::default(),
             cache: Arc::default(),
@@ -358,6 +411,7 @@ impl MyApp {
         let snapshot = poll.codex.unwrap_or_default();
         if snapshot.changed(&self.claude.codex) {
             self.claude.rescan_pending = true;
+            self.claude.codex_retry_interval = RESCAN_ON_LIVE_CHANGE;
         }
         self.claude.codex = Arc::new(snapshot);
         self.apply_live_result(poll.claude);
@@ -388,20 +442,34 @@ impl MyApp {
         if self.config.claude_notify && !notices.is_empty() {
             self.queue_notices(&notices);
         }
-        if !self.claude.scanned_once {
+        if !self.claude.scanned_once || self.claude.scanning {
             return;
         }
-        let throttled = self
+        let elapsed = self
             .claude
             .last_scan_start
-            .is_some_and(|t| t.elapsed() < RESCAN_ON_LIVE_CHANGE);
-        if self.claude.rescan_pending && !self.claude.scanning && !throttled {
+            .map_or(Duration::MAX, |t| t.elapsed());
+        if self.claude.rescan_pending && elapsed >= RESCAN_ON_LIVE_CHANGE {
+            self.start_claude_scan();
+        } else if self.claude.codex.needs_discovery() && elapsed >= self.claude.codex_retry_interval
+        {
+            // Auch Subagenten und fremde Repos halten Sperren. Solange sich
+            // die Sperren nicht ändern, zunehmend seltener nachsehen.
+            self.claude.codex_retry_interval =
+                (self.claude.codex_retry_interval * 2).min(Duration::from_secs(60));
             self.start_claude_scan();
         }
     }
 
     /// Holt fertige Scans und Live-Stände ab und startet fällige Abfragen.
     pub(super) fn poll_claude(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = self.claude.focus_rx.take() {
+            match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => self.claude.focus_rx = Some(rx),
+                Ok(Some(hwnd)) if crate::claude_live::focus_codex_window(hwnd) => {}
+                _ => self.set_status(tr(self.config.language, "claude_focus_failed")),
+            }
+        }
         while let Ok((generation, scan)) = self.claude.rx.try_recv() {
             if generation == self.claude.scan_generation {
                 self.apply_claude_result(scan);
@@ -515,7 +583,7 @@ impl MyApp {
             };
             meta.inflight = None;
             meta.file = u.file;
-            meta.mtime = u.mtime;
+            meta.stamp = u.stamp;
             if let Some(items) = u.items {
                 claude.previews.insert(u.id, items);
             }
@@ -526,7 +594,7 @@ impl MyApp {
                 .entry(id.clone())
                 .or_insert(PreviewMeta {
                     file: None,
-                    mtime: None,
+                    stamp: None,
                     checked: None,
                     inflight: None,
                 });
@@ -549,7 +617,7 @@ impl MyApp {
                     .find(|e| e.session.id == *id)
                     .and_then(|e| e.session.rollout.clone()),
             };
-            let mtime = if meta.file == file { meta.mtime } else { None };
+            let stamp = if meta.file == file { meta.stamp } else { None };
             let id = id.clone();
             let have_items = claude.previews.contains_key(&id);
             let tx = claude.preview_tx.clone();
@@ -562,7 +630,7 @@ impl MyApp {
                         None
                     }
                 });
-                let update = check_preview(id, file, mtime, have_items);
+                let update = check_preview(id, file, stamp, have_items);
                 let _ = tx.send((seq, update));
                 ctx.request_repaint();
             });
@@ -570,18 +638,23 @@ impl MyApp {
     }
 
     pub(super) fn show_claude_view(&mut self, ui: &mut Ui) {
-        self.refresh_previews(Instant::now(), &ui.ctx().clone());
+        let now = Instant::now();
+        self.refresh_previews(now, ui.ctx());
         let mut actions = ClaudeSessionActions::default();
         let mut live = self.claude.live.clone();
         live.extend_from_slice(&self.claude.codex.live);
         crate::claude_live::sort_live(&mut live);
         let mut open = build_open(&live, &self.claude.scan);
+        let probes = &mut self.claude.git_probes;
+        probes.retain(|dir, _| open.iter().any(|o| o.work_dir() == dir));
         for o in &mut open {
-            let dir = o
-                .repo_path
-                .clone()
-                .unwrap_or_else(|| PathBuf::from(&o.live.cwd));
-            o.profile_path = Some(ide_profile_path(&self.config, &self.repos, &dir, None));
+            let dir = o.work_dir();
+            let profile = ide_profile_path(&self.config, &self.repos, dir, None);
+            o.dirty = probes
+                .entry(dir.to_owned())
+                .or_default()
+                .poll(dir, now, ui.ctx());
+            o.profile_path = Some(profile);
         }
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -639,11 +712,17 @@ impl MyApp {
             self.open_explorer(&path);
         }
         if let Some(key) = actions.focus_codex {
-            if !crate::codex_live::focus_terminal(&key) {
-                self.set_status(tr(self.config.language, "claude_focus_failed"));
-            }
+            let (tx, rx) = mpsc::channel();
+            self.claude.focus_rx = Some(rx);
+            let ctx = self.ctx.clone();
+            std::thread::spawn(move || {
+                let window = crate::codex_live::terminal_window(&key);
+                let _ = tx.send(window);
+                ctx.request_repaint();
+            });
         }
         if let Some(pid) = actions.focus {
+            self.claude.focus_rx = None;
             // Im UI-Thread: nur der Vordergrund-Prozess darf den Fokus abgeben
             if !focus_session_window(pid) {
                 self.set_status(tr(self.config.language, "claude_focus_failed"));
@@ -999,6 +1078,63 @@ mod tests {
     }
 
     #[test]
+    fn codex_retries_a_lock_before_rollout_until_discovered() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("thread-writer-locks");
+        std::fs::create_dir(&dir).unwrap();
+        let id = "019b1122-aabb-7ccd-8eff-000011112222";
+        let lock = std::fs::File::create(dir.join(format!("{id}.lock"))).unwrap();
+        lock.lock().unwrap();
+        let mut app = test_app();
+        app.claude.scanned_once = true;
+        let poll = |app: &mut MyApp| {
+            let codex = app.claude.codex.poll(home.path(), &app.claude.targets);
+            app.apply_live_poll(LivePoll {
+                claude: None,
+                codex,
+            });
+        };
+        poll(&mut app);
+        assert_eq!(app.claude.scan_generation, 1);
+        app.apply_claude_result(SessionScan::default());
+        poll(&mut app);
+        assert_eq!(app.claude.scan_generation, 1);
+        app.claude.last_scan_start = Some(Instant::now() - RESCAN_ON_LIVE_CHANGE);
+        poll(&mut app);
+        assert_eq!(app.claude.scan_generation, 2);
+        app.apply_claude_result(SessionScan::default());
+        app.claude.last_scan_start = Some(Instant::now() - RESCAN_ON_LIVE_CHANGE);
+        poll(&mut app);
+        assert_eq!(
+            app.claude.scan_generation, 2,
+            "längere Pause nach Fehlversuch"
+        );
+
+        let path = home.path().join("rollout.jsonl");
+        std::fs::write(
+            &path,
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n",
+        )
+        .unwrap();
+        let mut found = entry(&format!("codex:{id}"));
+        found.session.rollout = Some(path);
+        app.claude.last_scan_start = None;
+        poll(&mut app);
+        assert_eq!(app.claude.scan_generation, 3);
+        app.apply_claude_result(SessionScan {
+            entries: vec![found],
+            ..Default::default()
+        });
+        app.claude.last_scan_start = None;
+        poll(&mut app);
+        assert_eq!(app.claude.codex.live[0].status, LiveStatus::Busy);
+        assert_eq!(
+            app.claude.scan_generation, 3,
+            "gefunden, kein weiterer Scan"
+        );
+    }
+
+    #[test]
     fn codex_live_polling_works_without_claude_and_does_not_notify_as_claude() {
         let mut app = test_app();
         app.claude.scanned_once = true;
@@ -1051,9 +1187,72 @@ mod tests {
         let first = check_preview("s1".into(), find_session_file(&dir, "s1"), None, false);
         assert_eq!(first.file.as_deref(), Some(file.as_path()));
         assert!(first.items.is_some(), "erstes Lesen");
-        let again = check_preview("s1".into(), first.file.clone(), first.mtime, true);
+        let again = check_preview("s1".into(), first.file.clone(), first.stamp, true);
         assert!(again.items.is_none(), "unverändert → nicht neu lesen");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_probe_refreshes_clean_dirty_and_clean_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        git2::Repository::init(path).unwrap();
+        let ctx = egui::Context::default();
+        let mut probe = GitProbe::default();
+        let start = Instant::now();
+        let mut settle = |now| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let result = probe.poll(path, now, &ctx);
+                if probe.pending.is_none() {
+                    return result;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        assert_eq!(settle(start), Some(false));
+        let file = path.join("change.txt");
+        std::fs::write(&file, "change").unwrap();
+        assert_eq!(settle(start), Some(false), "Stand bleibt kurz im Cache");
+        assert_eq!(settle(start + Duration::from_secs(3)), Some(true));
+        std::fs::remove_file(file).unwrap();
+        assert_eq!(settle(start + Duration::from_secs(6)), Some(false));
+    }
+
+    #[test]
+    fn codex_preview_reloads_on_growth_with_unchanged_mtime() {
+        use std::io::Write;
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let id = "codex:thread".to_string();
+        let first = check_preview(id.clone(), Some(file.path().to_owned()), None, false);
+        writeln!(file, "{}", serde_json::json!({"type":"event_msg","payload":{"type":"agent_message","message":"New"}})).unwrap();
+        file.as_file().set_modified(first.stamp.unwrap().0).unwrap();
+        let next = check_preview(id, first.file, first.stamp, true);
+        assert_eq!(first.stamp.unwrap().0, next.stamp.unwrap().0);
+        assert_eq!(next.items.unwrap()[0].text, "New");
+    }
+
+    #[test]
+    fn codex_focus_failure_is_delivered_by_worker() {
+        let mut app = test_app();
+        app.config.claude_notify = false;
+        app.apply_claude_actions(ClaudeSessionActions {
+            focus_codex: Some("codex:invalid".into()),
+            ..Default::default()
+        });
+        assert!(app.status_message.is_none());
+        assert!(app.claude.focus_rx.is_some());
+        let start = Instant::now();
+        while app.claude.focus_rx.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            app.poll_claude(&egui::Context::default());
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            app.status_message,
+            Some(tr(app.config.language, "claude_focus_failed"))
+        );
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! Werkzeugaufrufe) vom Ende der JSONL-Datei.
 
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -13,7 +14,7 @@ const MAX_CHARS: usize = 320;
 /// Einträge in der Vorschau
 pub const PREVIEW_ITEMS: usize = 8;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PreviewRole {
     User,
     Assistant,
@@ -40,6 +41,11 @@ pub fn find_session_file(projects: &Path, id: &str) -> Option<PathBuf> {
 /// Die letzten `max` Einträge der Datei.
 pub fn read_preview(path: &Path, max: usize) -> std::io::Result<Vec<PreviewItem>> {
     let mut file = File::open(path)?;
+    if crate::codex_sessions::is_compressed(path) {
+        let (tail, cut) =
+            crate::codex_sessions::stream_tail(zstd::Decoder::new(file)?, PREVIEW_BYTES)?;
+        return Ok(parse_preview(&tail, cut, max));
+    }
     let len = file.metadata()?.len();
     let start = len.saturating_sub(PREVIEW_BYTES);
     file.seek(SeekFrom::Start(start))?;
@@ -48,12 +54,48 @@ pub fn read_preview(path: &Path, max: usize) -> std::io::Result<Vec<PreviewItem>
     Ok(parse_preview(&buf, start > 0, max))
 }
 
+/// Pro Turn jede Event/Response-Paarung einmal zählen. Der erste
+/// Eintrag bestimmt die Position, auch bei dazwischenliegenden Tools.
+/// Vor dem Kürzen vergleichen, damit unterschiedliche Enden zählen.
+#[derive(Default)]
+struct CodexMessages {
+    unmatched: HashMap<(PreviewRole, String), i32>,
+}
+
+impl CodexMessages {
+    fn push(&mut self, items: &mut Vec<PreviewItem>, role: PreviewRole, text: &str, event: bool) {
+        let text = text.trim();
+        if text.is_empty()
+            || (role == PreviewRole::User
+                && [
+                    "<environment_context>",
+                    "<permissions instructions>",
+                    "<turn_aborted>",
+                    "# AGENTS.md instructions",
+                    "<collaboration_mode>",
+                    "<skill>",
+                ]
+                .iter()
+                .any(|prefix| text.starts_with(prefix)))
+        {
+            return;
+        }
+        // Positiv: noch offene Events, negativ: noch offene Responses.
+        let balance = self.unmatched.entry((role, text.to_owned())).or_default();
+        let delta = if event { 1 } else { -1 };
+        if *balance == 0 || balance.signum() == delta {
+            items.push(item(role, text));
+        }
+        *balance += delta;
+    }
+}
+
 /// Wertet JSONL aus; bei `cut` ist die erste Zeile angeschnitten und
 /// wird verworfen.
 pub fn parse_preview(bytes: &[u8], cut: bool, max: usize) -> Vec<PreviewItem> {
     let text = String::from_utf8_lossy(bytes);
     let mut items = Vec::new();
-    let mut events = Vec::new();
+    let mut codex = CodexMessages::default();
     for raw in text.split('\n').skip(usize::from(cut)) {
         let Ok(v) = serde_json::from_str::<Value>(raw.trim()) else {
             continue;
@@ -66,12 +108,17 @@ pub fn parse_preview(bytes: &[u8], cut: bool, max: usize) -> Vec<PreviewItem> {
             // Codex kann dieselbe Nachricht als Event und Response speichern.
             Some("event_msg") => {
                 let p = &v["payload"];
-                if let Some(t) = p["message"].as_str().filter(|s| !s.trim().is_empty()) {
-                    match p["type"].as_str() {
-                        Some("user_message") => events.push(item(PreviewRole::User, t)),
-                        Some("agent_message") => events.push(item(PreviewRole::Assistant, t)),
-                        _ => {}
+                let role = match p["type"].as_str() {
+                    Some("turn_started" | "task_started") => {
+                        codex.unmatched.clear();
+                        continue;
                     }
+                    Some("user_message") => PreviewRole::User,
+                    Some("agent_message") => PreviewRole::Assistant,
+                    _ => continue,
+                };
+                if let Some(t) = p["message"].as_str() {
+                    codex.push(&mut items, role, t, true);
                 }
             }
             Some("response_item") => {
@@ -84,26 +131,8 @@ pub fn parse_preview(bytes: &[u8], cut: bool, max: usize) -> Vec<PreviewItem> {
                             _ => continue,
                         };
                         for part in p["content"].as_array().into_iter().flatten() {
-                            if let Some(t) = part["text"]
-                                .as_str()
-                                .map(str::trim)
-                                .filter(|t| !t.is_empty())
-                            {
-                                if role == PreviewRole::User
-                                    && [
-                                        "<environment_context>",
-                                        "<permissions instructions>",
-                                        "<turn_aborted>",
-                                        "# AGENTS.md instructions",
-                                        "<collaboration_mode>",
-                                        "<skill>",
-                                    ]
-                                    .iter()
-                                    .any(|prefix| t.starts_with(prefix))
-                                {
-                                    continue;
-                                }
-                                items.push(item(role, t));
+                            if let Some(t) = part["text"].as_str() {
+                                codex.push(&mut items, role, t, false);
                             }
                         }
                     }
@@ -140,9 +169,6 @@ pub fn parse_preview(bytes: &[u8], cut: bool, max: usize) -> Vec<PreviewItem> {
             }
             _ => {}
         }
-    }
-    if !events.is_empty() && !items.iter().any(|i| i.role == PreviewRole::User) {
-        items = events;
     }
     let skip = items.len().saturating_sub(max);
     items.split_off(skip)

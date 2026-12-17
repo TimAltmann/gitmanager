@@ -24,6 +24,8 @@ GitManager itself is licensed under the **MIT License** (see `LICENSE`). All lis
 | `openssl-sys` / `vendored-openssl` (transitive) | — | Apache-2.0 | Vendored OpenSSL, only when `vendored-openssl` feature is enabled |
 | `serde` | 1.0 | MIT OR Apache-2.0 | Serialization |
 | `serde_json` | 1.0 | MIT OR Apache-2.0 | JSON |
+| `zstd` | 0.13 | BSD-3-Clause | Compressed Codex rollouts |
+| `libc` | 0.2 | MIT OR Apache-2.0 | Linux device numbers for lock inspection |
 | `directories` | 6.0 | MIT OR Apache-2.0 | Platform config dirs (`%APPDATA%` et al.) |
 | `rfd` | 0.15 | MIT OR Apache-2.0 | Native file dialogs |
 | `walkdir` | 2.5 | MIT OR Unlicense | Directory walking |
@@ -34,6 +36,76 @@ GitManager itself is licensed under the **MIT License** (see `LICENSE`). All lis
 | `tempfile` (dev) | 3.15 | MIT OR Apache-2.0 | Tests |
 
 For a complete transitive closure, see `Cargo.lock` and run `cargo tree`.
+
+## Zstandard notices
+
+### Rust bindings (`zstd`, `zstd-safe`, `zstd-sys`)
+
+```text
+BSD 3-Clause License
+
+Copyright (c) 2026, Alexandre Bury
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+### Zstandard and generated bindings
+
+```text
+BSD License
+
+For Zstandard software
+
+Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+ * Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+ * Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+ * Neither the name Facebook, nor Meta, nor the names of its contributors may
+   be used to endorse or promote products derived from this software without
+   specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
 
 ## Icon Assets (`assets/icons/`)
 
@@ -62,7 +134,7 @@ Trademark guidelines:
 ## Summary
 
 - **Project license:** MIT — permissive, no attribution beyond preserving `LICENSE`.
-- **Dependencies:** All use MIT/Apache-2.0/CC0/Unlicense/Zlib, except `libgit2` which uses GPL-2.0 **with linking exception** — compatible with MIT for this use case.
+- **Dependencies:** All use MIT/Apache-2.0/CC0/Unlicense/Zlib/BSD, except `libgit2` which uses GPL-2.0 **with linking exception** — compatible with MIT for this use case.
 - **Fonts:** `egui` uses built-in `Hack`/`Noto` fonts under their respective permissive licenses (MIT/OFL).
 - **No GPL copyleft is triggered** for end users of the prebuilt `gitmanager.exe`. If you modify `libgit2` itself, consult its `COPYING` file.
 

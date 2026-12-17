@@ -16,9 +16,9 @@ use crate::config::{AgentLaunchMode, AgentProfile};
 use crate::git::RepoInfo;
 
 /// Bytes vom Dateianfang (bis zum ersten `cwd` und zur ersten Frage)
-const HEAD_BYTES: u64 = 256 * 1024;
+pub(crate) const HEAD_BYTES: u64 = 256 * 1024;
 /// Bytes vom Dateiende (neuester Titel und letzter Prompt)
-const TAIL_BYTES: u64 = 64 * 1024;
+pub(crate) const TAIL_BYTES: u64 = 64 * 1024;
 
 /// Claude behält die bisherigen IDs für Favoriten und Live-Zuordnung.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,20 +144,23 @@ pub fn native_path(raw: &str) -> String {
 /// Unterhaltung (kein Titel, keine Frage, kein Prompt) oder bei Lesefehlern.
 pub fn parse_session(path: &Path) -> Option<AiSession> {
     let id = path.file_stem()?.to_string_lossy().into_owned();
-    let (head, tail, mtime) = read_session_parts(path)?;
-    parse_session_bytes(&id, &head, &tail, mtime)
-}
-
-pub(crate) fn read_session_parts(path: &Path) -> Option<(Vec<u8>, Vec<u8>, i64)> {
-    let mut file = File::open(path).ok()?;
+    let file = File::open(path).ok()?;
     let meta = file.metadata().ok()?;
-    let len = meta.len();
     let mtime = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_secs() as i64);
 
+    let (head, tail) = read_session_parts(file, meta.len())?;
+    parse_session_bytes(&id, &head, &tail, mtime)
+}
+
+/// Ab der aktuellen Position noch `len` Bytes.
+pub(crate) fn read_session_parts(
+    mut file: impl Read + Seek,
+    len: u64,
+) -> Option<(Vec<u8>, Vec<u8>)> {
     // Passt die Datei in Kopf + Ende, ganz lesen: sonst ginge die Zeile an
     // der Grenze verloren (im Kopf angeschnitten, im Ende verworfen)
     let head_bytes = if len <= HEAD_BYTES + TAIL_BYTES {
@@ -170,10 +173,11 @@ pub(crate) fn read_session_parts(path: &Path) -> Option<(Vec<u8>, Vec<u8>, i64)>
     let mut tail = Vec::new();
     if len > head_bytes {
         let n = TAIL_BYTES.min(len - head_bytes);
-        file.seek(SeekFrom::Start(len - n)).ok()?;
+        file.seek(SeekFrom::Current((len - head_bytes - n) as i64))
+            .ok()?;
         file.take(n).read_to_end(&mut tail).ok()?;
     }
-    Some((head, tail, mtime))
+    Some((head, tail))
 }
 
 /// Text einer Nutzer-Nachricht (String oder Liste von Text-Blöcken).

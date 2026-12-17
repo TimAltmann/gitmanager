@@ -275,8 +275,13 @@ pub(crate) fn codex_window(created: u64) -> Option<isize> {
 }
 
 #[cfg(windows)]
-pub(crate) fn focus_codex_window(created: u64) -> bool {
-    codex_window(created).is_some_and(win::focus_window)
+pub(crate) fn focus_codex_window(hwnd: isize) -> bool {
+    win::focus_window(hwnd)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn focus_codex_window(_hwnd: isize) -> bool {
+    false
 }
 
 /// Holt das Terminal-Fenster der Instanz `pid` in den Vordergrund.
@@ -303,8 +308,18 @@ pub struct OpenSession {
     /// Ordner, dessen Profil die IDE-Buttons liefert (Basis-Klon bei einem
     /// Worktree außerhalb der Suchpfade); `None` = `repo_path` bzw. `cwd`
     pub profile_path: Option<PathBuf>,
+    /// Lokale Änderungen im Arbeitsverzeichnis, sobald geprüft.
+    pub dirty: Option<bool>,
     pub branch: Option<String>,
     pub last_prompt: Option<String>,
+}
+
+impl OpenSession {
+    pub fn work_dir(&self) -> &Path {
+        self.repo_path
+            .as_deref()
+            .unwrap_or_else(|| Path::new(&self.live.cwd))
+    }
 }
 
 fn folder_name(cwd: &str) -> String {
@@ -333,6 +348,7 @@ pub fn build_open(live: &[LiveSession], scan: &SessionScan) -> Vec<OpenSession> 
                 place: entry.map_or(folder, |e| e.repo_name.clone()),
                 repo_path: entry.map(|e| e.repo_path.clone()),
                 profile_path: None,
+                dirty: None,
                 branch: session.and_then(|s| s.git_branch.clone()),
                 last_prompt: session.and_then(|s| s.last_prompt.clone()),
                 live: l.clone(),

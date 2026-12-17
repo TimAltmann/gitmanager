@@ -22,8 +22,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::ui::icons::{
-    agent_icon_for, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_FOLDER, ICON_GIT_BRANCH, ICON_STAR,
-    ICON_STAR_FILL, ICON_TERMINAL,
+    agent_icon_for, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_FOLDER, ICON_GIT_BRANCH,
+    ICON_GIT_COMMIT, ICON_STAR, ICON_STAR_FILL, ICON_TERMINAL,
 };
 
 /// Was der Nutzer in der Ansicht ausgelöst hat.
@@ -662,6 +662,28 @@ fn status_line(ui: &mut Ui, o: &OpenSession, lang: Language, now_ms: i64) {
                 );
             }
         }
+        if let Some(dirty) = o.dirty {
+            let (label, tooltip, color) = if dirty {
+                ("ai_git_dirty", "dirty_tooltip", ui.visuals().warn_fg_color)
+            } else {
+                (
+                    "ai_git_clean",
+                    "clean_tooltip",
+                    crate::ui::claude_anim::COLOR_IDLE,
+                )
+            };
+            ui.add_space(4.0);
+            ui.add(
+                egui::Image::new(ICON_GIT_COMMIT)
+                    .fit_to_exact_size(Vec2::splat(14.0))
+                    .tint(color),
+            )
+            .on_hover_text(tr(lang, tooltip));
+            ui.add(
+                egui::Label::new(RichText::new(tr(lang, label)).size(11.5).color(color)).truncate(),
+            )
+            .on_hover_text(tr(lang, tooltip));
+        }
     });
 }
 
@@ -682,7 +704,7 @@ fn open_buttons(
 ) {
     let lang = config.language;
     let cwd = PathBuf::from(&o.live.cwd);
-    let repo = o.repo_path.clone().unwrap_or_else(|| cwd.clone());
+    let repo = o.work_dir().to_owned();
     let profile = config.get_effective_profile_for_repo(o.profile_path.as_ref().unwrap_or(&repo));
     let tint = ui.visuals().text_color();
     let icon = |src: egui::ImageSource<'static>| {
@@ -1004,6 +1026,7 @@ mod tests {
             place: "repo".to_string(),
             repo_path: None,
             profile_path: None,
+            dirty: None,
             branch: None,
             last_prompt: None,
         }
@@ -1311,6 +1334,27 @@ mod tests {
         let (actions, _) = click_label(&tr(config.language, "claude_preview_show"), draw);
         assert_eq!(actions.toggle_preview.as_deref(), Some("a1"));
         assert_eq!(actions.focus, None);
+    }
+
+    #[test]
+    fn status_line_shows_git_changes_only_when_known() {
+        for (id, status) in [("a", LiveStatus::Idle), ("codex:b", LiveStatus::Busy)] {
+            let mut session = open(1, id, "Titel", status);
+            for dirty in [None, Some(true), Some(false)] {
+                session.dirty = dirty;
+                let (_, labels) = click_label("Titel", |ui, actions| {
+                    show_open_card(ui, &session, &de_config(), 0, Preview::Collapsed, actions)
+                });
+                assert_eq!(
+                    labels.iter().any(|label| label == "Offene Änderungen"),
+                    dirty == Some(true)
+                );
+                assert_eq!(
+                    labels.iter().any(|label| label == "Keine Änderungen"),
+                    dirty == Some(false)
+                );
+            }
+        }
     }
 
     #[test]

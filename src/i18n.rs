@@ -110,6 +110,8 @@ const TEXTS: &[(&str, &str, &str)] = &[
     ("claude_status", "{} open · {} sessions", "{} offen · {} Sessions"),
     ("claude_open_section", "Open ({})", "Offen ({})"),
     ("claude_all_section", "History ({})", "Verlauf ({})"),
+    ("ai_git_dirty", "Uncommitted changes", "Offene Änderungen"),
+    ("ai_git_clean", "No changes", "Keine Änderungen"),
     ("ai_all", "All", "Alle"),
     ("ai_favorites", "Favorites", "Favoriten"),
     ("ai_filtered_empty", "No sessions match these filters.", "Keine Sessions für diese Filter."),

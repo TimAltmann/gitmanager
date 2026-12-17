@@ -38,6 +38,11 @@ image = { version = "0.25", default-features = false, features = ["png", "ico", 
 ureq = { version = "2.9", features = ["json", "tls"] }
 semver = "1.0"
 resvg = "0.45"
+zstd = { version = "0.13", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "windows")'.dependencies]
 tray-icon = "0.24"
 winreg = "0.52"

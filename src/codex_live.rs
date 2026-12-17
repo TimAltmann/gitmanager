@@ -2,7 +2,7 @@
 //! Die leeren Dateien können nach dem Schließen bestehen bleiben.
 use crate::claude_live::{LiveSession, LiveStatus};
 use crate::claude_sessions::SessionScan;
-use crate::codex_sessions::valid_id;
+use crate::codex_sessions::{is_compressed, valid_id};
 use crate::gitlab::time::parse_rfc3339;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -17,10 +17,45 @@ fn locked(mut file: File) -> bool {
     matches!(file.read(&mut [0]), Err(e) if e.raw_os_error() == Some(33))
 }
 
-#[cfg(not(windows))]
+// flock und POSIX-Recordsperren sind unter Linux unabhängig. F_GETLK
+// sieht den Writer daher nicht. Ein Snapshot für den ganzen Poll vermeidet,
+// dass eine eigene Sperre den nicht blockierenden Codex-Start verhindert.
+#[cfg(target_os = "linux")]
+fn writer_locks(table: &str) -> HashSet<&str> {
+    table
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            fields.next()?; // Nummer
+            if fields.next()? != "FLOCK"
+                || fields.next()? != "ADVISORY"
+                || fields.next()? != "WRITE"
+            {
+                return None;
+            }
+            fields.next()?; // PID
+            fields.next() // Gerät und Inode
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn writer_held(entry: &std::fs::DirEntry, locks: &HashSet<&str>) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    entry.metadata().is_ok_and(|m| {
+        let key = format!(
+            "{:02x}:{:02x}:{}",
+            libc::major(m.dev()),
+            libc::minor(m.dev()),
+            m.ino()
+        );
+        locks.contains(key.as_str())
+    })
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn locked(file: File) -> bool {
-    // POSIX-Lesezugriffe beachten die advisory locks nicht. Der kurzzeitige
-    // Shared-Lock wird beim Schließen des Handles wieder freigegeben.
+    // Rückfall auf Plattformen ohne abfragbare flock-Tabelle.
     matches!(
         file.try_lock_shared(),
         Err(std::fs::TryLockError::WouldBlock)
@@ -28,7 +63,7 @@ fn locked(file: File) -> bool {
 }
 
 #[cfg(windows)]
-pub(crate) fn lock_creation(key: &str) -> Option<u64> {
+pub fn terminal_window(key: &str) -> Option<isize> {
     use std::os::windows::fs::MetadataExt;
     let id = key.strip_prefix("codex:").filter(|id| valid_id(id))?;
     let path = crate::codex_sessions::codex_home()?
@@ -36,17 +71,14 @@ pub(crate) fn lock_creation(key: &str) -> Option<u64> {
         .join(format!("{id}.lock"));
     let file = File::open(path).ok()?;
     let created = file.metadata().ok()?.creation_time();
-    locked(file).then_some(created)
-}
-
-#[cfg(windows)]
-pub fn focus_terminal(key: &str) -> bool {
-    lock_creation(key).is_some_and(crate::claude_live::focus_codex_window)
+    locked(file)
+        .then_some(created)
+        .and_then(crate::claude_live::codex_window)
 }
 
 #[cfg(not(windows))]
-pub fn focus_terminal(_key: &str) -> bool {
-    false
+pub fn terminal_window(_key: &str) -> Option<isize> {
+    None
 }
 
 #[derive(Default)]
@@ -149,12 +181,20 @@ impl Snapshot {
         self.held != previous.held
     }
 
+    // Die Sperre kann vor dem ersten Prompt oder vor dem Entpacken
+    // eines fortgesetzten Rollouts erscheinen.
+    pub fn needs_discovery(&self) -> bool {
+        self.held.len() > self.cursors.len()
+    }
+
     pub fn poll(&self, home: &Path, targets: &Targets) -> Option<Self> {
         let mut next = Self::default();
-        for entry in std::fs::read_dir(home.join("thread-writer-locks"))
-            .ok()?
-            .flatten()
-        {
+        let entries = std::fs::read_dir(home.join("thread-writer-locks")).ok()?;
+        #[cfg(target_os = "linux")]
+        let table = std::fs::read_to_string("/proc/locks").ok()?;
+        #[cfg(target_os = "linux")]
+        let locks = writer_locks(&table);
+        for entry in entries.flatten() {
             let path = entry.path();
             let Some(id) = path
                 .file_name()
@@ -163,10 +203,14 @@ impl Snapshot {
             else {
                 continue;
             };
-            if !valid_id(id)
-                || !entry.file_type().is_ok_and(|t| t.is_file())
-                || !File::open(&path).is_ok_and(locked)
-            {
+            if !valid_id(id) || !entry.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
+            #[cfg(target_os = "linux")]
+            let held = writer_held(&entry, &locks);
+            #[cfg(not(target_os = "linux"))]
+            let held = File::open(&path).is_ok_and(locked);
+            if !held {
                 continue;
             }
             let key = format!("codex:{id}");
@@ -176,7 +220,8 @@ impl Snapshot {
                 continue;
             };
             let mut cursor = self.cursors.get(&key).cloned().unwrap_or_default();
-            if cursor.update(rollout).is_err() {
+            let resolved = !is_compressed(rollout) && cursor.update(rollout).is_ok();
+            if !resolved {
                 cursor = Cursor::default();
             }
             next.live.push(LiveSession {
@@ -190,7 +235,9 @@ impl Snapshot {
                 name: None,
                 proc_start: None,
             });
-            next.cursors.insert(key, cursor);
+            if resolved {
+                next.cursors.insert(key, cursor);
+            }
         }
         Some(next)
     }
@@ -203,6 +250,18 @@ mod tests {
     use std::io::Write;
 
     const ID: &str = "019b1122-aabb-7ccd-8eff-000011112222";
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lock_table_ignores_readers_waiters_and_posix_locks() {
+        let locks = writer_locks(
+            "1: FLOCK  ADVISORY  READ 1 08:02:100 0 EOF
+2: POSIX ADVISORY WRITE 2 08:02:200 0 EOF
+3: FLOCK ADVISORY WRITE 3 08:02:300 0 EOF
+4: -> FLOCK ADVISORY WRITE 4 08:02:400 0 EOF",
+        );
+        assert_eq!(locks, HashSet::from(["08:02:300"]));
+    }
 
     #[test]
     fn only_a_held_lock_opens_a_known_session() {

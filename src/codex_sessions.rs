@@ -3,12 +3,13 @@
 use crate::claude_preview::{parse_preview, PreviewRole};
 use crate::claude_sessions::{
     assign_to_repos, native_path, read_session_parts, session_targets, AiSession, SessionScan,
+    HEAD_BYTES, TAIL_BYTES,
 };
 use crate::git::RepoInfo;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -57,12 +58,74 @@ pub(crate) fn valid_id(id: &str) -> bool {
         })
 }
 
-fn parse(path: &Path) -> Option<AiSession> {
-    let (head, tail, last_activity) = read_session_parts(path)?;
-    let v = head
-        .split(|&b| b == b'\n')
-        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-        .find(|v| v["type"] == "session_meta")?;
+pub(crate) fn is_compressed(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.as_encoded_bytes().ends_with(b".jsonl.zst"))
+}
+
+/// Bei zstd ist kein Sprung ans Dateiende möglich. Nur die letzten
+/// `limit` Bytes behalten und melden, ob der Anfang abgeschnitten wurde.
+pub(crate) fn stream_tail(mut reader: impl Read, limit: u64) -> io::Result<(Vec<u8>, bool)> {
+    let mut tail = Vec::new();
+    let mut cut = false;
+    loop {
+        let n = reader.by_ref().take(limit).read_to_end(&mut tail)?;
+        if tail.len() > limit as usize {
+            tail.drain(..tail.len() - limit as usize);
+            cut = true;
+        }
+        if n == 0 || n < limit as usize {
+            return Ok((tail, cut));
+        }
+    }
+}
+
+/// Nur der Beginn der Metadaten muss im Kopf liegen. Insbesondere die
+/// Werkzeugdefinitionen können die Zeile weit über HEAD_BYTES verlängern.
+fn read_meta(reader: &mut impl BufRead) -> Option<(Value, u64)> {
+    let mut bytes = 0;
+    let mut line = Vec::new();
+    while bytes < HEAD_BYTES {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line).ok()?;
+        if n == 0 {
+            break;
+        }
+        bytes += n as u64;
+        if let Ok(v) = serde_json::from_slice::<Value>(&line) {
+            if v["type"] == "session_meta" {
+                return Some((v, bytes));
+            }
+        }
+    }
+    None
+}
+
+fn parse(path: &Path, modified: SystemTime, len: u64) -> Option<AiSession> {
+    let file = File::open(path).ok()?;
+    let (v, head, tail) = if is_compressed(path) {
+        let mut reader = BufReader::new(zstd::Decoder::new(file).ok()?);
+        let (v, _) = read_meta(&mut reader)?;
+        let mut head = Vec::new();
+        reader
+            .by_ref()
+            .take(HEAD_BYTES)
+            .read_to_end(&mut head)
+            .ok()?;
+        let (mut tail, cut) = stream_tail(reader, TAIL_BYTES).ok()?;
+        if !cut {
+            head.append(&mut tail);
+        }
+        (v, head, tail)
+    } else {
+        let mut reader = BufReader::new(file);
+        let (v, offset) = read_meta(&mut reader)?;
+        let (head, tail) = read_session_parts(reader, len.saturating_sub(offset))?;
+        (v, head, tail)
+    };
+    let last_activity = modified
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
     let meta = &v["payload"];
     if meta["source"].get("subagent").is_some()
         || meta["source"] == "subagent"
@@ -113,7 +176,9 @@ pub fn merge(home: &Path, repos: &[RepoInfo], cache: &mut CodexCache, scan: &mut
         .flatten()
     {
         let path = file.path();
-        if !file.file_type().is_file() || path.extension().is_none_or(|s| s != "jsonl") {
+        if !file.file_type().is_file()
+            || !(path.extension().is_some_and(|s| s == "jsonl") || is_compressed(path))
+        {
             continue;
         }
         let Ok(meta) = file.metadata() else { continue };
@@ -127,7 +192,7 @@ pub fn merge(home: &Path, repos: &[RepoInfo], cache: &mut CodexCache, scan: &mut
             .unwrap_or_else(|| Cached {
                 modified,
                 len,
-                session: parse(path),
+                session: parse(path, modified, len),
             });
         let session = entry.session.clone();
         cache.0.insert(path.to_owned(), entry);
@@ -141,9 +206,17 @@ pub fn merge(home: &Path, repos: &[RepoInfo], cache: &mut CodexCache, scan: &mut
         if s.last_prompt.as_ref() == Some(&s.title) {
             s.last_prompt = None;
         }
+        // Während der Umstellung können beide Dateien existieren.
+        // Der Writer kann nur die unkomprimierte Datei fortschreiben.
+        let priority = |session: &AiSession| {
+            (
+                !session.rollout.as_deref().is_some_and(is_compressed),
+                session.last_activity,
+            )
+        };
         if sessions
             .get(&s.id)
-            .is_none_or(|prev| prev.last_activity < s.last_activity)
+            .is_none_or(|prev| priority(prev) < priority(&s))
         {
             sessions.insert(s.id.clone(), s);
         }
@@ -237,6 +310,130 @@ mod tests {
     }
 
     #[test]
+    fn large_meta_is_independent_of_prompt_sample_and_index() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("sessions");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("rollout.jsonl");
+        let repos = [RepoInfo::new(
+            home.path().to_owned(),
+            "main".into(),
+            false,
+            false,
+        )];
+        let meta = json!({"type":"session_meta","payload":{
+            "id":ID, "cwd":home.path(), "dynamic_tools":[{"description":"x".repeat(400_000)}]
+        }});
+        fs::write(
+            &path,
+            format!("{meta}\n{}", message("user", "First prompt")),
+        )
+        .unwrap();
+        let mut scan = SessionScan::default();
+        let mut cache = CodexCache::default();
+        merge(home.path(), &repos, &mut cache, &mut scan);
+        assert_eq!(scan.entries[0].session.title, "First prompt");
+
+        fs::write(&path, format!("{meta}\n")).unwrap();
+        fs::write(
+            home.path().join("session_index.jsonl"),
+            json!({"id":ID,"thread_name":"Indexed"}).to_string(),
+        )
+        .unwrap();
+        let mut scan = SessionScan::default();
+        merge(home.path(), &repos, &mut cache, &mut scan);
+        assert_eq!(scan.entries[0].session.title, "Indexed");
+    }
+
+    #[test]
+    fn compressed_history_and_preview_survive_representation_changes() {
+        use crate::claude_preview::read_preview;
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("sessions");
+        fs::create_dir(&dir).unwrap();
+        let plain = dir.join("rollout.jsonl");
+        let compressed = dir.join("rollout.jsonl.zst");
+        let repos = [RepoInfo::new(
+            home.path().to_owned(),
+            "main".into(),
+            false,
+            false,
+        )];
+        let raw = [
+            json!({"type":"session_meta","payload":{"id":ID,"cwd":home.path()}}).to_string(),
+            message("user", "First"),
+            message("developer", &"x".repeat(700_000)),
+            message("user", "Last"),
+            message("assistant", "Done"),
+        ]
+        .join("\n");
+        fs::write(&plain, &raw).unwrap();
+        let mut cache = CodexCache::default();
+        let mut check = |expected: &Path| {
+            let mut scan = SessionScan::default();
+            merge(home.path(), &repos, &mut cache, &mut scan);
+            assert_eq!(scan.entries.len(), 1);
+            let session = &scan.entries[0].session;
+            assert_eq!(session.id, format!("codex:{ID}"));
+            assert_eq!(session.title, "First");
+            assert_eq!(session.last_prompt.as_deref(), Some("Last"));
+            assert_eq!(session.rollout.as_deref(), Some(expected));
+            let preview = read_preview(expected, 8).unwrap();
+            assert_eq!(
+                preview.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(),
+                ["Last", "Done"]
+            );
+        };
+        check(&plain);
+        fs::write(&compressed, zstd::encode_all(raw.as_bytes(), 1).unwrap()).unwrap();
+        check(&plain);
+        fs::remove_file(&plain).unwrap();
+        check(&compressed);
+        fs::write(&plain, raw).unwrap();
+        check(&plain);
+    }
+
+    #[test]
+    fn preview_pairs_messages_without_losing_tools_or_event_only_text() {
+        let event = |text: &str| {
+            json!({"type":"event_msg","payload":{"type":"agent_message","message":text}})
+                .to_string()
+        };
+        let tool =
+            json!({"type":"response_item","payload":{"type":"function_call","name":"read_file"}})
+                .to_string();
+        let raw = [
+            event("Working"),
+            tool.clone(),
+            tool,
+            message("assistant", "Working"),
+            message("assistant", "Done"),
+            event("Done"),
+        ]
+        .join("\n");
+        let items = parse_preview(raw.as_bytes(), false, 8);
+        assert_eq!(
+            items.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(),
+            ["Working", "read_file", "read_file", "Done"]
+        );
+        let raw = [
+            message("user", "Start"),
+            event("Repeat"),
+            event("Repeat"),
+            message("assistant", "Repeat"),
+            json!({"type":"event_msg","payload":{"type":"task_started"}}).to_string(),
+            message("assistant", "Repeat"),
+            event("Only event"),
+        ]
+        .join("\n");
+        let items = parse_preview(raw.as_bytes(), false, 8);
+        assert_eq!(
+            items.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(),
+            ["Start", "Repeat", "Repeat", "Repeat", "Only event"]
+        );
+    }
+
+    #[test]
     fn codex_omits_subagents_and_invalid_ids() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("test.jsonl");
@@ -246,7 +443,8 @@ mod tests {
         ] {
             let meta = json!({"type":"session_meta","payload":{"cwd":temp.path(),"id":id,"source":source}});
             fs::write(&path, format!("{meta}\n{}", message("user", "prompt"))).unwrap();
-            assert!(parse(&path).is_none());
+            let file = fs::metadata(&path).unwrap();
+            assert!(parse(&path, file.modified().unwrap(), file.len()).is_none());
         }
     }
 
