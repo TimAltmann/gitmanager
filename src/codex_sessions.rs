@@ -1,12 +1,14 @@
 //! Lokale Codex-Rollouts. Der optionale Namensindex enthält keine
 //! Projektpfade. Der letzte turn_context bestimmt den Arbeitsordner.
-use crate::claude_preview::{CodexMessages, PreviewRole};
+use crate::claude_preview::{
+    prepend_history, read_preview_until, CodexMessages, PreviewItem, PreviewRole, PREVIEW_ITEMS,
+};
 use crate::claude_sessions::{
     assign_to_repos, native_path, session_targets, AiSession, SessionScan, HEAD_BYTES, TAIL_BYTES,
 };
 use crate::git::RepoInfo;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -25,7 +27,22 @@ pub struct CodexCache(HashMap<PathBuf, Cached>);
 struct Cached {
     modified: SystemTime,
     len: u64,
-    session: Option<AiSession>,
+    rollout: Option<Rollout>,
+    // Ein unveränderlicher Rollout kann an mehreren Stellen geteilt sein.
+    prefixes: HashMap<u64, (Rollout, Vec<PreviewItem>)>,
+}
+
+#[derive(Clone)]
+struct Rollout {
+    session: AiSession,
+    base: Option<HistoryBase>,
+}
+
+#[derive(Clone, serde::Deserialize)]
+struct HistoryBase {
+    // Trotz des Feldnamens ist dies die Rollout-ID aus dem Dateinamen.
+    thread_id: String,
+    end_byte_offset: u64,
 }
 
 fn titles(home: &Path) -> HashMap<String, String> {
@@ -98,7 +115,7 @@ fn read_meta(
     reader: &mut impl BufRead,
     path: &Path,
     modified: SystemTime,
-) -> io::Result<Option<AiSession>> {
+) -> io::Result<Option<Rollout>> {
     let mut bytes = 0;
     let mut line = Vec::new();
     while bytes < HEAD_BYTES {
@@ -110,7 +127,11 @@ fn read_meta(
         bytes += n as u64;
         if let Ok(v) = serde_json::from_slice::<Value>(&line) {
             if v["type"] == "session_meta" {
-                return Ok(from_meta(&v["payload"], path, modified));
+                let meta = &v["payload"];
+                return Ok(from_meta(meta, path, modified).map(|session| Rollout {
+                    session,
+                    base: serde_json::from_value(meta["history_base"].clone()).ok(),
+                }));
             }
         }
     }
@@ -223,21 +244,23 @@ fn read_turns(
     }
 }
 
-fn parse(path: &Path, modified: SystemTime, len: u64) -> io::Result<Option<AiSession>> {
+// len zählt JSONL-Bytes, auch bei komprimierten Vorfahren.
+fn parse(path: &Path, modified: SystemTime, len: u64) -> io::Result<Option<Rollout>> {
     let file = File::open(path)?;
     if is_compressed(path) {
-        let mut reader = BufReader::new(zstd::Decoder::new(file)?);
-        let Some(mut session) = read_meta(&mut reader, path, modified)? else {
+        let mut reader = BufReader::new(zstd::Decoder::new(file)?.take(len));
+        let Some(mut rollout) = read_meta(&mut reader, path, modified)? else {
             return Ok(None);
         };
-        read_turns(reader, &mut session, false)?;
-        return Ok(Some(session));
+        read_turns(reader, &mut rollout.session, false)?;
+        return Ok(Some(rollout));
     }
 
     let mut reader = BufReader::new(file);
-    let Some(mut session) = read_meta(&mut reader, path, modified)? else {
+    let Some(mut rollout) = read_meta(&mut reader.by_ref().take(len), path, modified)? else {
         return Ok(None);
     };
+    let session = &mut rollout.session;
     let start = reader.stream_position()?;
     // Bei langen Rollouts das Fenster am Ende vergrößern, bis es den
     // letzten Turn enthält. Dann vorne nur bis zur ersten Frage lesen.
@@ -248,7 +271,7 @@ fn parse(path: &Path, modified: SystemTime, len: u64) -> io::Result<Option<AiSes
         reader.seek(SeekFrom::Start(len - window))?;
         let mut tail = reader.by_ref().take(window);
         tail.skip_until(b'\n')?;
-        read_turns(tail, &mut session, false)?;
+        read_turns(tail, session, false)?;
         session.title.clear();
         if session.last_prompt.is_some() && !session.work_dirs.is_empty() {
             have_last_turn = true;
@@ -257,8 +280,62 @@ fn parse(path: &Path, modified: SystemTime, len: u64) -> io::Result<Option<AiSes
         window = window.saturating_mul(4);
     }
     reader.seek(SeekFrom::Start(start))?;
-    read_turns(reader.take(remaining), &mut session, have_last_turn)?;
-    Ok(Some(session))
+    read_turns(reader.take(remaining), session, have_last_turn)?;
+    Ok(Some(rollout))
+}
+
+impl Cached {
+    fn prefix(&mut self, path: &Path, end: u64) -> Option<&(Rollout, Vec<PreviewItem>)> {
+        use std::collections::hash_map::Entry;
+        Some(match self.prefixes.entry(end) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                let rollout = parse(path, self.modified, end).ok()??;
+                let items = read_preview_until(path, PREVIEW_ITEMS, end).ok()?;
+                e.insert((rollout, items))
+            }
+        })
+    }
+}
+
+/// Die Kette rückwärts verfolgen. Der älteste Prompt liefert den Titel,
+/// der jüngste Prompt und turn_context haben jeweils Vorrang.
+fn inherit(
+    rollout: &mut Rollout,
+    versions: &HashMap<String, PathBuf>,
+    cache: &mut CodexCache,
+) -> Vec<PreviewItem> {
+    let mut preview = Vec::new();
+    let mut seen = HashSet::new();
+    let session = &mut rollout.session;
+    while let Some(base) = rollout.base.take() {
+        let Some(path) = versions.get(&base.thread_id) else {
+            break;
+        };
+        if session.rollout.as_ref() == Some(path) || !seen.insert(path) {
+            break;
+        }
+        let Some((prefix, items)) = cache
+            .0
+            .get_mut(path)
+            .and_then(|source| source.prefix(path, base.end_byte_offset))
+        else {
+            break;
+        };
+        let prior = &prefix.session;
+        if !prior.title.is_empty() {
+            session.title.clone_from(&prior.title);
+        }
+        if session.last_prompt.is_none() {
+            session.last_prompt.clone_from(&prior.last_prompt);
+        }
+        if session.work_dirs.is_empty() {
+            session.work_dirs.clone_from(&prior.work_dirs);
+        }
+        prepend_history(&mut preview, items);
+        rollout.base.clone_from(&prefix.base);
+    }
+    preview
 }
 
 /// Dateien und Titel unabhängig cachen: Umbenennen ändert nur den Index.
@@ -290,36 +367,49 @@ pub fn merge(home: &Path, repos: &[RepoInfo], cache: &mut CodexCache, scan: &mut
         } else {
             // Lesefehler beim nächsten Scan auch bei gleichem Zeitstempel
             // und gleicher Größe erneut versuchen.
-            let Ok(session) = parse(path, modified, len) else {
+            let decoded_len = if is_compressed(path) { u64::MAX } else { len };
+            let Ok(rollout) = parse(path, modified, decoded_len) else {
                 continue;
             };
             Cached {
                 modified,
                 len,
-                session,
+                rollout,
+                prefixes: HashMap::new(),
             }
         };
         cache.0.insert(path.to_owned(), entry);
     }
 
     let mut latest = HashMap::new();
+    let mut versions = HashMap::new();
     for (path, entry) in &cache.0 {
-        let Some(s) = &entry.session else { continue };
+        let Some(rollout) = &entry.rollout else {
+            continue;
+        };
+        let version = rollout_version(path);
+        if let Some((_, id)) = version {
+            if !is_compressed(path) || !versions.contains_key(id) {
+                versions.insert(id.to_owned(), path.clone());
+            }
+        }
         // Erst die Version wählen, nur innerhalb derselben Version die
         // vom Writer fortschreibbare, unkomprimierte Datei bevorzugen.
-        let priority = (
-            rollout_version(path),
-            !is_compressed(path),
-            entry.modified,
-            path,
-        );
-        if latest.get(&s.id).is_none_or(|(prev, _)| priority > *prev) {
-            latest.insert(&s.id, (priority, s));
+        let priority = (version, !is_compressed(path), entry.modified, path);
+        let id = &rollout.session.id;
+        if latest.get(id).is_none_or(|(prev, _)| priority > *prev) {
+            latest.insert(id, (priority, rollout));
         }
     }
+    let latest: Vec<_> = latest.into_values().map(|(_, r)| r.clone()).collect();
     let mut sessions = Vec::with_capacity(latest.len());
-    for (_, session) in latest.into_values() {
-        let mut s = session.clone();
+    for mut rollout in latest {
+        if rollout.base.is_some() {
+            let history = inherit(&mut rollout, &versions, cache);
+            scan.codex_history
+                .insert(rollout.session.id.clone(), history);
+        }
+        let mut s = rollout.session;
         if let Some(title) = titles.get(&s.id) {
             s.title.clone_from(title);
         }
@@ -488,6 +578,57 @@ mod tests {
     }
 
     #[test]
+    fn deleted_last_worktree_falls_back_to_start_for_resume_and_live_updates() {
+        use crate::codex_live::{Snapshot, Targets};
+        use std::io::Write;
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("sessions");
+        let locks = home.path().join("thread-writer-locks");
+        let repo = home.path().join("main");
+        let wt = home.path().join("wt");
+        for path in [&dir, &locks, &repo, &wt] {
+            fs::create_dir(path).unwrap();
+        }
+        let lock = File::create(locks.join(format!("{ID}.lock"))).unwrap();
+        lock.lock().unwrap();
+        let mut file = File::create(dir.join("rollout.jsonl")).unwrap();
+        let meta = json!({"type":"session_meta","payload":{"id":ID,"cwd":repo}});
+        let turn = json!({"type":"turn_context","payload":{"cwd":wt}});
+        writeln!(file, "{meta}\n{turn}\n{}", message("user", "First")).unwrap();
+        let repos = [RepoInfo::new(repo.clone(), "main".into(), false, false)];
+        let mut cache = CodexCache::default();
+        let mut scan = || {
+            let mut scan = SessionScan::default();
+            merge(home.path(), &repos, &mut cache, &mut scan);
+            scan
+        };
+        // Ein existierender Ordner außerhalb der konfigurierten Repos bleibt außen vor.
+        assert!(scan().entries.is_empty());
+        fs::remove_dir(&wt).unwrap();
+        let found = scan();
+        assert_eq!(found.entries[0].repo_path, repo);
+        assert_eq!(Path::new(&found.entries[0].session.cwd), repo);
+        let targets = Targets::from_scan(&found);
+        let poll = |s: &Snapshot| s.poll(home.path(), &targets).unwrap();
+        let opened = poll(&Snapshot::default());
+        assert_eq!(Path::new(&opened.live[0].cwd), repo);
+        assert!(!opened.needs_discovery());
+
+        writeln!(file, "{}", message("user", "Follow-up")).unwrap();
+        let updated = poll(&opened);
+        assert!(updated.changed(&opened));
+        assert!(!poll(&updated).changed(&updated));
+        let notification = "<subagent_notification>{}</subagent_notification>";
+        writeln!(file, "{}", message("user", notification)).unwrap();
+        assert!(!poll(&updated).changed(&updated));
+        let refreshed = scan();
+        let entry = &refreshed.entries[0];
+        assert_eq!(entry.session.last_prompt.as_deref(), Some("Follow-up"));
+        assert!(session_matches_search(entry, "Follow-up"));
+        assert!(!session_matches_search(entry, "subagent_notification"));
+    }
+
+    #[test]
     fn revert_selects_by_filename_time_then_rollout_id_before_compression() {
         let home = tempfile::tempdir().unwrap();
         let dir = home.path().join("sessions");
@@ -562,7 +703,8 @@ mod tests {
         fs::write(&path, &raw).unwrap();
         let session = parse(&path, SystemTime::now(), raw.len() as u64)
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .session;
         assert_eq!(session.title, "First");
         assert_eq!(session.last_prompt.as_deref(), Some("<image> erklären"));
         let preview = parse_preview(raw.as_bytes(), false, 10);
@@ -629,9 +771,17 @@ mod tests {
                 meta.to_string(),
                 message("developer", "internal"),
                 message("user", "<environment_context>test"),
+                message(
+                    "user",
+                    "<subagent_notification>internal</subagent_notification>",
+                ),
                 message("user", "First question"),
                 message("assistant", "answer"),
                 message("user", "Next question"),
+                message(
+                    "user",
+                    "<subagent_notification>internal</subagent_notification>",
+                ),
                 "{".into(),
             ]
             .join("\n"),
@@ -648,6 +798,11 @@ mod tests {
         assert!(session_matches_search(entry, "Codex fix next"));
         assert_eq!(entry.session.title, "First question");
         assert_eq!(entry.session.rollout.as_ref(), Some(&path));
+        let preview = parse_preview(&fs::read(&path).unwrap(), false, 8);
+        assert_eq!(
+            preview.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(),
+            ["First question", "answer", "Next question"]
+        );
         assert_eq!(entry.session.id, format!("codex:{ID}"));
         let mut other = entry.clone();
         other.session.id = ID.into();

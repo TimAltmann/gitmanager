@@ -11,7 +11,9 @@ use crate::claude_new::{new_session_targets, preselect};
 use crate::claude_notify::{
     show_notification, snippet_of, transitions, NotifyKind, Toast, ToastClick,
 };
-use crate::claude_preview::{find_session_file, read_preview, PreviewItem, PREVIEW_ITEMS};
+use crate::claude_preview::{
+    find_session_file, prepend_history, read_preview, PreviewItem, PREVIEW_ITEMS,
+};
 use crate::claude_sessions::{
     claude_projects_dir, new_session_profile, resume_profile, scan_sessions, Provider,
     SessionCache, SessionScan,
@@ -346,6 +348,21 @@ impl MyApp {
     }
 
     pub(super) fn apply_claude_result(&mut self, scan: SessionScan) {
+        // Bei einem Revert auch ausstehende Vorschauen der alten Version
+        // verwerfen. Ein nachträglich gefundener Vorfahr ändert den Zeitstempel
+        // der aktuellen Datei nicht.
+        for id in &self.claude.expanded {
+            if Provider::from_key(id) != Provider::Codex {
+                continue;
+            }
+            let old = &self.claude.scan;
+            if old.rollout_path(id) != scan.rollout_path(id)
+                || old.codex_history.get(id) != scan.codex_history.get(id)
+            {
+                self.claude.preview_meta.remove(id);
+                self.claude.previews.remove(id);
+            }
+        }
         self.claude.targets = Arc::new(Targets::from_scan(&scan));
         self.claude.scan = scan;
         self.claude.live_backoff_until = None;
@@ -584,7 +601,10 @@ impl MyApp {
             meta.inflight = None;
             meta.file = u.file;
             meta.stamp = u.stamp;
-            if let Some(items) = u.items {
+            if let Some(mut items) = u.items {
+                if let Some(history) = claude.scan.codex_history.get(&u.id) {
+                    prepend_history(&mut items, history);
+                }
                 claude.previews.insert(u.id, items);
             }
         }
@@ -610,12 +630,7 @@ impl MyApp {
             meta.inflight = Some(seq);
             let file = match Provider::from_key(id) {
                 Provider::Claude => meta.file.clone(),
-                Provider::Codex => claude
-                    .scan
-                    .entries
-                    .iter()
-                    .find(|e| e.session.id == *id)
-                    .and_then(|e| e.session.rollout.clone()),
+                Provider::Codex => claude.scan.rollout_path(id).map(Path::to_owned),
             };
             let stamp = if meta.file == file { meta.stamp } else { None };
             let id = id.clone();
@@ -1223,6 +1238,116 @@ mod tests {
         assert_eq!(settle(start + Duration::from_secs(3)), Some(true));
         std::fs::remove_file(file).unwrap();
         assert_eq!(settle(start + Duration::from_secs(6)), Some(false));
+    }
+
+    #[test]
+    fn codex_revert_keeps_only_the_referenced_history_in_cards_search_and_preview() {
+        use crate::claude_sessions::session_matches_search;
+        use serde_json::json;
+        use std::fs;
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("sessions");
+        let repo = home.path().join("repo");
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(&repo).unwrap();
+        let repos = [crate::git::RepoInfo::new(
+            repo.clone(),
+            "main".into(),
+            false,
+            false,
+        )];
+        let id = "019b1122-aabb-7ccd-8eff-000011112222";
+        let second = "019b1122-aabb-7ccd-8eff-000011112223";
+        let third = "019b1122-aabb-7ccd-8eff-000011112224";
+        let key = format!("codex:{id}");
+        let name = format!("rollout-2026-12-17T10-00-00-{id}");
+        let meta = |base: serde_json::Value| {
+            json!({"type":"session_meta","payload":{
+                "id":id, "cwd":repo, "history_base":base
+            }})
+        };
+        let prompt =
+            |s: &str| json!({"type":"event_msg","payload":{"type":"user_message","message":s}});
+        let original = format!("{}\n{}\n", meta(json!(null)), prompt("Anfang ü"));
+        let discarded = format!(
+            "{}\n{}\n",
+            json!({"type":"turn_context","payload":{"cwd":home.path()}}),
+            prompt("Gelöscht")
+        );
+        fs::write(
+            dir.join(format!("{name}.jsonl.zst")),
+            zstd::encode_all(format!("{original}{discarded}").as_bytes(), 1).unwrap(),
+        )
+        .unwrap();
+        let middle = format!(
+            "{}\n{}\n",
+            meta(json!({"thread_id":id,
+            "end_byte_offset":original.len(), "end_ordinal_exclusive":2})),
+            prompt("Zweite Frage")
+        );
+        fs::write(
+            dir.join(format!("{name}_{second}.jsonl")),
+            format!("{middle}{discarded}"),
+        )
+        .unwrap();
+        let path = dir.join(format!("{name}_{third}.jsonl"));
+        let current = meta(json!({"thread_id":second,
+            "end_byte_offset":middle.len(), "end_ordinal_exclusive":4}));
+        fs::write(&path, format!("{current}\n")).unwrap();
+
+        let mut cache = CodexCache::default();
+        let mut scan = || {
+            let mut s = SessionScan::default();
+            codex_sessions::merge(home.path(), &repos, &mut cache, &mut s);
+            assert_eq!(s.entries.len(), 1);
+            let e = &s.entries[0];
+            assert_eq!(e.session.rollout.as_ref(), Some(&path));
+            assert!(!session_matches_search(e, "Gelöscht"));
+            s
+        };
+        let found = scan();
+        assert_eq!(found.entries[0].session.title, "Anfang ü");
+        assert!(session_matches_search(&found.entries[0], "Zweite Frage"));
+        fs::write(
+            home.path().join("session_index.jsonl"),
+            json!({"id":id,"thread_name":"Umbenannt"}).to_string(),
+        )
+        .unwrap();
+        let named = scan();
+        assert_eq!(named.entries[0].session.title, "Umbenannt");
+        assert_eq!(
+            named.entries[0].session.last_prompt.as_deref(),
+            Some("Zweite Frage")
+        );
+
+        let mut app = test_app();
+        app.claude.expanded.insert(key.clone());
+        let mut now = Instant::now();
+        let mut preview = |scan: SessionScan| {
+            app.apply_claude_result(scan);
+            let ctx = egui::Context::default();
+            let start = Instant::now();
+            now += PREVIEW_CHECK;
+            loop {
+                app.refresh_previews(now, &ctx);
+                if app.claude.preview_meta[&key].inflight.is_none() {
+                    return app.claude.previews[&key]
+                        .iter()
+                        .map(|p| p.text.clone())
+                        .collect::<Vec<_>>();
+                }
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        assert_eq!(preview(named), ["Anfang ü", "Zweite Frage"]);
+        fs::write(&path, format!("{current}\n{}\n", prompt("Neu"))).unwrap();
+        let updated = scan();
+        assert_eq!(
+            updated.entries[0].session.last_prompt.as_deref(),
+            Some("Neu")
+        );
+        assert_eq!(preview(updated), ["Anfang ü", "Zweite Frage", "Neu"]);
     }
 
     #[test]

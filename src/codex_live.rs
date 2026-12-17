@@ -1,6 +1,7 @@
 //! Codex hält während der Schreibsitzung eine exklusive Sperre pro Thread.
 //! Die leeren Dateien können nach dem Schließen bestehen bleiben.
 use crate::claude_live::{LiveSession, LiveStatus};
+use crate::claude_preview::is_codex_prompt;
 use crate::claude_sessions::SessionScan;
 use crate::codex_sessions::{is_compressed, turn_cwd, valid_id};
 use crate::gitlab::time::parse_rfc3339;
@@ -104,6 +105,7 @@ impl Targets {
 struct Cursor {
     path: PathBuf,
     offset: u64,
+    prompt_offset: u64,
     cwd: Option<String>,
     status: Option<LiveStatus>,
     since: i64,
@@ -114,6 +116,10 @@ impl Cursor {
     fn event(&mut self, v: &Value) {
         if let Some(cwd) = turn_cwd(v) {
             self.cwd = Some(cwd);
+            return;
+        }
+        if is_codex_prompt(v) {
+            self.prompt_offset = self.offset;
             return;
         }
         let p = &v["payload"];
@@ -149,23 +155,42 @@ impl Cursor {
     }
 
     fn update(&mut self, path: &Path) -> std::io::Result<()> {
-        // Beim ersten Öffnen nur das Ende lesen. Danach ausschließlich
-        // vollständige, neu angehängte Zeilen übernehmen.
-        const LIMIT: u64 = 8 * 1024 * 1024;
         let mut file = File::open(path)?;
         let len = file.metadata()?.len();
-        if self.path != path || self.offset > len {
-            *self = Self {
-                path: path.to_owned(),
-                offset: len.saturating_sub(LIMIT),
-                ..Self::default()
-            };
-        }
-        if self.offset == len {
+        if self.path == path && self.offset <= len {
+            if self.offset < len {
+                self.read_events(&mut file, len, false)?;
+            }
             return Ok(());
         }
+
+        // Ein Turn kann mehr als 8 MiB Werkzeugausgaben enthalten. Ohne
+        // Status das Fenster erweitern und in Zeitreihenfolge auswerten,
+        // damit auch Antworten auf frühere Rückfragen berücksichtigt werden.
+        let mut window = 8 * 1024 * 1024;
+        loop {
+            let start = len.saturating_sub(window);
+            let mut initial = Self {
+                path: path.to_owned(),
+                offset: start,
+                ..Self::default()
+            };
+            initial.read_events(&mut file, len, start > 0)?;
+            if start == 0 || initial.status.is_some() {
+                *self = initial;
+                return Ok(());
+            }
+            window = window.saturating_mul(4);
+        }
+    }
+
+    fn read_events(&mut self, file: &mut File, len: u64, cut: bool) -> std::io::Result<()> {
         file.seek(SeekFrom::Start(self.offset))?;
         let mut reader = BufReader::new(file.take(len - self.offset));
+        // Bei einem Sprung ins Dateiende die angeschnittene Zeile überspringen.
+        if cut {
+            self.offset += reader.skip_until(b'\n')? as u64;
+        }
         let mut line = Vec::new();
         loop {
             line.clear();
@@ -194,7 +219,14 @@ impl Snapshot {
     pub fn changed(&self, previous: &Self) -> bool {
         // Ein neuer turn_context kann erst nach dem Scan zur Sperre
         // erscheinen. Dann die Repo-Zuordnung ebenfalls erneuern.
-        self.held != previous.held || (self.cwd_mismatch && !previous.cwd_mismatch)
+        self.held != previous.held
+            || (self.cwd_mismatch && !previous.cwd_mismatch)
+            || self.cursors.iter().any(|(key, cursor)| {
+                cursor.prompt_offset != 0
+                    && previous.cursors.get(key).is_none_or(|old| {
+                        old.path != cursor.path || old.prompt_offset != cursor.prompt_offset
+                    })
+            })
     }
 
     // Die Sperre kann vor dem ersten Prompt oder vor dem Entpacken
@@ -240,7 +272,13 @@ impl Snapshot {
             if !resolved {
                 cursor = Cursor::default();
             }
-            let live_cwd = cursor.cwd.as_ref().unwrap_or(cwd);
+            // Den beim Scan gewählten Startordner beibehalten, wenn der
+            // protokollierte Worktree inzwischen entfernt wurde.
+            let live_cwd = cursor
+                .cwd
+                .as_ref()
+                .filter(|dir| *dir == cwd || Path::new(dir).is_dir())
+                .unwrap_or(cwd);
             next.cwd_mismatch |= live_cwd != cwd;
             next.live.push(LiveSession {
                 // Codex kann viele Threads über denselben Server bedienen.
@@ -319,7 +357,7 @@ mod tests {
         writeln!(
             file,
             "{}",
-            json!({"type":"turn_context","payload":{"cwd":"other"}})
+            json!({"type":"turn_context","payload":{"cwd":home.path()}})
         )
         .unwrap();
         let moved = poll(&complete);
@@ -329,7 +367,7 @@ mod tests {
         // der Scan, auch wenn die Sperre vorher bereits bekannt war.
         let unresolved = complete.poll(home.path(), &Targets::default()).unwrap();
         assert!(poll(&unresolved).changed(&unresolved));
-        assert_eq!(moved.live[0].cwd, "other");
+        assert_eq!(Path::new(&moved.live[0].cwd), home.path());
         assert!(!poll(&moved).changed(&moved));
         drop(lock);
         let closed = poll(&complete);
@@ -359,6 +397,32 @@ mod tests {
         assert_eq!(cursor.status, Some(LiveStatus::Idle));
         assert_eq!(cursor.cwd, None);
         assert_eq!(cursor.question, None);
+    }
+
+    #[test]
+    fn opening_during_large_turn_finds_status_even_before_the_initial_window() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let start = json!({"type":"event_msg","payload":{"type":"task_started"}});
+        let question = json!({"type":"response_item","timestamp":"2026-12-17T01:00:00Z",
+            "payload":{"type":"function_call","name":"request_user_input","call_id":"q"}});
+        let answer = json!({"type":"response_item","payload":{
+            "type":"function_call_output","call_id":"q"}});
+        let large = "x".repeat(8 * 1024 * 1024);
+        let open = |path: &Path| {
+            let mut cursor = Cursor::default();
+            cursor.update(path).unwrap();
+            cursor
+        };
+        writeln!(file, "{start}").unwrap();
+        writeln!(file, r#"{{"data":"{large}"}}"#).unwrap();
+        assert_eq!(open(file.path()).status, Some(LiveStatus::Busy));
+        writeln!(file, "{question}").unwrap();
+        writeln!(file, r#"{{"data":"{large}"}}"#).unwrap();
+        let waiting = open(file.path());
+        assert_eq!(waiting.status, Some(LiveStatus::Waiting));
+        assert!(waiting.since > 0);
+        writeln!(file, "{answer}").unwrap();
+        assert_eq!(open(file.path()).status, Some(LiveStatus::Busy));
     }
 
     #[test]

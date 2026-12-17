@@ -28,6 +28,13 @@ pub struct PreviewItem {
     pub text: String,
 }
 
+/// Eine Vorschau aus mehreren Rollouts behält die jüngsten Einträge.
+pub(crate) fn prepend_history(items: &mut Vec<PreviewItem>, history: &[PreviewItem]) {
+    let remaining = PREVIEW_ITEMS.saturating_sub(items.len());
+    let skip = history.len().saturating_sub(remaining);
+    items.splice(0..0, history[skip..].iter().cloned());
+}
+
 /// Session-Datei `<projects>/<ordner>/<id>.jsonl` suchen.
 pub fn find_session_file(projects: &Path, id: &str) -> Option<PathBuf> {
     let name = format!("{id}.jsonl");
@@ -40,17 +47,26 @@ pub fn find_session_file(projects: &Path, id: &str) -> Option<PathBuf> {
 
 /// Die letzten `max` Einträge der Datei.
 pub fn read_preview(path: &Path, max: usize) -> std::io::Result<Vec<PreviewItem>> {
+    read_preview_until(path, max, u64::MAX)
+}
+
+/// Die Grenze eines Codex-Reverts bezieht sich auf den entpackten Inhalt.
+pub(crate) fn read_preview_until(
+    path: &Path,
+    max: usize,
+    end: u64,
+) -> std::io::Result<Vec<PreviewItem>> {
     let mut file = File::open(path)?;
     if crate::codex_sessions::is_compressed(path) {
         let (tail, cut) =
-            crate::codex_sessions::stream_tail(zstd::Decoder::new(file)?, PREVIEW_BYTES)?;
+            crate::codex_sessions::stream_tail(zstd::Decoder::new(file)?.take(end), PREVIEW_BYTES)?;
         return Ok(parse_preview(&tail, cut, max));
     }
-    let len = file.metadata()?.len();
+    let len = file.metadata()?.len().min(end);
     let start = len.saturating_sub(PREVIEW_BYTES);
     file.seek(SeekFrom::Start(start))?;
     let mut buf = Vec::new();
-    file.take(PREVIEW_BYTES).read_to_end(&mut buf)?;
+    file.take(len - start).read_to_end(&mut buf)?;
     Ok(parse_preview(&buf, start > 0, max))
 }
 
@@ -115,6 +131,7 @@ fn codex_texts(role: PreviewRole, content: &Value) -> impl Iterator<Item = &str>
                         "<environment_context>",
                         "<permissions instructions>",
                         "<turn_aborted>",
+                        "<subagent_notification>",
                         "# AGENTS.md instructions",
                         "<collaboration_mode>",
                         "<skill>",
@@ -122,6 +139,12 @@ fn codex_texts(role: PreviewRole, content: &Value) -> impl Iterator<Item = &str>
                     .iter()
                     .any(|prefix| text.starts_with(prefix)))
         })
+}
+
+pub(crate) fn is_codex_prompt(v: &Value) -> bool {
+    codex_message(v).is_some_and(|(role, _, content)| {
+        role == PreviewRole::User && codex_texts(role, content).next().is_some()
+    })
 }
 
 /// Pro Turn zählt die höchste Anzahl je Quelle. Die erste Darstellung

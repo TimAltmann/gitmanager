@@ -302,6 +302,19 @@ pub struct SessionScan {
     /// Alle eingelesenen Sessions nach ID (auch außerhalb der Repos), für
     /// Titel offener Sessions
     pub all: HashMap<String, AiSession>,
+    /// Unveränderlicher Teil der Vorschau vor dem aktuellen Codex-Rollout.
+    pub codex_history: HashMap<String, Vec<crate::claude_preview::PreviewItem>>,
+}
+
+impl SessionScan {
+    pub fn rollout_path(&self, id: &str) -> Option<&Path> {
+        self.entries
+            .iter()
+            .find(|e| e.session.id == id)?
+            .session
+            .rollout
+            .as_deref()
+    }
 }
 
 /// Ergebnis je Datei, gültig solange Änderungszeit und Größe gleich sind.
@@ -424,13 +437,28 @@ pub fn assign_to_repos(
     let matcher = RepoMatcher::new(repos);
     let mut entries = Vec::new();
     for mut session in sessions {
+        let codex = Provider::from_key(&session.id) == Provider::Codex;
         let best = session
             .dirs()
             .iter()
             .find_map(|d| matcher.repo_for(d).filter(|_| exists(d)).map(|i| (i, d)));
-        let Some((i, dir)) = best else { continue };
+        let (i, dir) = if let Some(found) = best {
+            found
+        } else if codex && !session.work_dirs.is_empty() {
+            // Nur bei einem gelöschten Worktree auf den Startordner
+            // zurückfallen. Ein vorhandenes fremdes Repo bleibt außen vor.
+            let Some(i) = matcher.repo_for(&session.cwd) else {
+                continue;
+            };
+            if exists(&session.work_dirs[0]) || !exists(&session.cwd) {
+                continue;
+            }
+            session.work_dirs.clear();
+            (i, &session.cwd)
+        } else {
+            continue;
+        };
         let repo = &repos[i];
-        let codex = Provider::from_key(&session.id) == Provider::Codex;
         // Codex protokolliert den Branch nur für den Startordner.
         let moved = codex && dir != &session.cwd && matcher.repo_for(&session.cwd) != Some(i);
         if dir != &session.cwd && !exists(&session.cwd) {
@@ -556,7 +584,11 @@ pub fn scan_sessions(
     cache.entries.retain(|p, _| seen.contains(p));
     let all = sessions.iter().map(|s| (s.id.clone(), s.clone())).collect();
     let entries = assign_to_repos(sessions, &targets, |p| Path::new(p).exists());
-    SessionScan { entries, all }
+    SessionScan {
+        entries,
+        all,
+        ..Default::default()
+    }
 }
 
 /// Alle Wörter von `query` kommen (ohne Groß-/Kleinschreibung) in einem der

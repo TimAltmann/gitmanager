@@ -813,6 +813,7 @@ mod tests {
                 is_worktree: false,
             }],
             all: HashMap::from([("a".into(), in_repo), ("b".into(), outside)]),
+            ..Default::default()
         };
         let open = build_open(
             &[
