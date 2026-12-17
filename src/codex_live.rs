@@ -136,12 +136,14 @@ pub struct Targets(HashMap<String, (PathBuf, String)>);
 impl Targets {
     pub fn from_scan(scan: &SessionScan) -> Self {
         Self(
-            scan.entries
-                .iter()
-                .filter_map(|entry| {
-                    let s = &entry.session;
-                    let cwd = s.work_dirs.first().unwrap_or(&s.cwd);
-                    Some((s.id.clone(), (s.rollout.clone()?, cwd.clone())))
+            scan.all
+                .values()
+                // Die Repo-Zuordnung hat Vorrang, falls ein gelöschter
+                // Worktree durch den Startordner ersetzt wurde.
+                .chain(scan.entries.iter().map(|entry| &entry.session))
+                .filter_map(|s| {
+                    let path = s.rollout.as_ref()?;
+                    Some((s.id.clone(), (path.clone(), s.resume_dir().into())))
                 })
                 .collect(),
         )
@@ -282,8 +284,8 @@ impl Snapshot {
     // Die Sperre kann vor dem ersten Prompt oder vor dem Entpacken
     // eines fortgesetzten Rollouts erscheinen.
     /// Was ein weiterer Scan klären soll: abweichender Arbeitsordner und
-    /// gesperrte Threads ohne lesbaren Rollout (z. B. Subagenten, fremde
-    /// Repos, gepackte Rollouts). `None`, wenn nichts offen ist.
+    /// gesperrte Threads ohne lesbaren Rollout (z. B. Subagenten,
+    /// gepackte Rollouts). `None`, wenn nichts offen ist.
     pub fn discovery_key(&self) -> Option<(bool, Vec<String>)> {
         let mut open: Vec<String> = self
             .held
@@ -331,7 +333,7 @@ impl Snapshot {
             }
             let key = format!("codex:{id}");
             next.held.insert(key.clone());
-            // Nur interaktive Sessions in den konfigurierten Repos.
+            // Nur interaktive Sessions mit bekanntem Rollout.
             let Some((rollout, cwd)) = targets.0.get(&key) else {
                 continue;
             };

@@ -265,8 +265,7 @@ impl ClaudeViewState {
             .map(|e| e.session.id.as_str())
             .collect();
         let extra = self
-            .live
-            .iter()
+            .live_sessions()
             .filter(|l| !in_repos.contains(l.session_id.as_str()))
             .count();
         self.scan.entries.len() + extra
@@ -1167,11 +1166,15 @@ mod tests {
     fn session_count_adds_open_sessions_outside_repos() {
         let mut app = test_app();
         app.apply_claude_result(SessionScan {
-            entries: vec![entry("a"), entry("b")],
+            entries: vec![entry("a"), entry("codex:b")],
             ..SessionScan::default()
         });
         app.claude.live = vec![live("a", LiveStatus::Busy), live("x", LiveStatus::Waiting)];
-        assert_eq!(app.claude.session_count(), 3);
+        Arc::get_mut(&mut app.claude.codex).unwrap().live = vec![
+            live("codex:b", LiveStatus::Busy),
+            live("codex:y", LiveStatus::Idle),
+        ];
+        assert_eq!(app.claude.session_count(), 4);
         assert_eq!(app.claude.waiting_count(), 1);
     }
 

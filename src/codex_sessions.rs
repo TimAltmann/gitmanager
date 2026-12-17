@@ -450,6 +450,8 @@ pub fn merge(home: &Path, repos: &[RepoInfo], cache: &mut CodexCache, scan: &mut
             logs.push(LogPart::whole(path.clone(), s.git_branch.clone()));
             scan.logs.insert(s.id.clone(), logs);
         }
+        // Auch außerhalb eines Repos können interaktive Sessions offen sein.
+        scan.all.insert(s.id.clone(), s.clone());
         sessions.push(s);
     }
     let targets = session_targets(repos);
@@ -577,6 +579,56 @@ mod tests {
     }
 
     #[test]
+    fn open_session_in_worktree_parent_is_visible_only_while_locked() {
+        use crate::claude_live::{build_open, LiveStatus};
+        use crate::codex_live::{Snapshot, Targets};
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("sessions");
+        let locks = home.path().join("thread-writer-locks");
+        let parent = home.path().join("worktrees");
+        let wt = parent.join("app-SW-123");
+        for path in [&dir, &locks, &wt] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let lock = File::create(locks.join(format!("{ID}.lock"))).unwrap();
+        let path = dir.join("rollout.jsonl");
+        let meta = json!({"type":"session_meta","payload":{
+            "id":ID,"cwd":parent,"source":"vscode","thread_source":"user"}});
+        let turn = json!({"type":"turn_context","payload":{"cwd":parent}});
+        let done = json!({"type":"event_msg","payload":{"type":"task_complete"}});
+        fs::write(&path, format!("{meta}\n{turn}\n{done}\n")).unwrap();
+        let title = "Erstelle Worktree für SW-123";
+        fs::write(
+            home.path().join("session_index.jsonl"),
+            json!({"id":ID,"thread_name":title}).to_string(),
+        )
+        .unwrap();
+        let repos = [RepoInfo::new(wt, "fix".into(), false, false)];
+        let mut scan = SessionScan::default();
+        merge(home.path(), &repos, &mut CodexCache::default(), &mut scan);
+        assert!(scan.entries.is_empty());
+        let targets = Targets::from_scan(&scan);
+        let poll = |s: &Snapshot| s.poll(home.path(), &targets).unwrap();
+        let before = poll(&Snapshot::default());
+        assert!(before.live.is_empty());
+        lock.lock().unwrap();
+        let opened = poll(&before);
+        let open = build_open(&opened.live, &scan);
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].title, title);
+        assert_eq!(open[0].live.status, LiveStatus::Idle);
+        assert_eq!(open[0].work_dir(), parent);
+        assert!(open[0].repo_path.is_none());
+        assert_eq!(
+            scan.preview_path(&open[0].live.session_id),
+            Some(path.as_path())
+        );
+        assert!(opened.discovery_key().is_none());
+        drop(lock);
+        assert!(poll(&opened).live.is_empty());
+    }
+
+    #[test]
     fn held_session_survives_removal_of_the_original_worktree() {
         use crate::codex_live::{Snapshot, Targets};
         let home = tempfile::tempdir().unwrap();
@@ -635,7 +687,7 @@ mod tests {
             merge(home.path(), &repos, &mut cache, &mut scan);
             scan
         };
-        // Ein existierender Ordner außerhalb der konfigurierten Repos bleibt außen vor.
+        // Ein Ordner außerhalb der konfigurierten Repos hat keinen Verlaufseintrag.
         assert!(scan().entries.is_empty());
         fs::remove_dir(&wt).unwrap();
         let found = scan();
