@@ -377,6 +377,16 @@ pub fn claude_projects_dir() -> Option<PathBuf> {
 }
 
 impl AiSession {
+    /// Ordner zum Fortsetzen. Claude braucht den Startordner, weil die
+    /// Session dort abgelegt ist. Codex setzt im zuletzt benutzten
+    /// Arbeitsordner fort, demselben, dem die Karte zugeordnet ist.
+    pub fn resume_dir(&self) -> &str {
+        match Provider::from_key(&self.id) {
+            Provider::Codex => self.work_dirs.first().unwrap_or(&self.cwd),
+            Provider::Claude => &self.cwd,
+        }
+    }
+
     /// Arbeitsordner für die Zuordnung (`work_dirs`, sonst der Startordner).
     fn dirs(&self) -> &[String] {
         if self.work_dirs.is_empty() {
@@ -1027,6 +1037,36 @@ mod tests {
             entries[0].session.cwd, "C:\\Code\\worktrees",
             "Fortsetzen weiter im Startordner"
         );
+    }
+
+    #[test]
+    fn codex_resumes_in_the_assigned_worktree_claude_in_launch_dir() {
+        let repos = [
+            repo("C:\\Code\\app", "app", false),
+            repo("C:\\Code\\worktrees\\app-SW-1", "app-SW-1", true),
+        ];
+        for (id, want) in [
+            (
+                "codex:019b1122-aabb-7ccd-8eff-000011112222",
+                "C:\\Code\\worktrees\\app-SW-1",
+            ),
+            ("claude-id", "C:\\Code\\app"),
+        ] {
+            let mut s = session(id, "C:\\Code\\app", 1);
+            s.work_dirs = vec!["C:\\Code\\worktrees\\app-SW-1".to_string()];
+            let entries = assign_to_repos(vec![s], &repos, all);
+            assert_eq!(entries[0].repo_name, "app-SW-1");
+            assert_eq!(entries[0].session.resume_dir(), want, "{id}");
+        }
+        // Gelöschter Worktree: Codex fällt auf den Startordner zurück
+        let mut s = session(
+            "codex:019b1122-aabb-7ccd-8eff-000011112222",
+            "C:\\Code\\app",
+            1,
+        );
+        s.work_dirs = vec!["C:\\Code\\worktrees\\app-SW-1".to_string()];
+        let entries = assign_to_repos(vec![s], &repos, |p| !p.ends_with("SW-1"));
+        assert_eq!(entries[0].session.resume_dir(), "C:\\Code\\app");
     }
 
     #[test]

@@ -753,7 +753,7 @@ impl MyApp {
             let profile = self.config.agents.iter().find(|a| a.id == agent_id);
             self.spawn_agent(
                 resume_profile(profile, &session.id),
-                Path::new(&session.cwd),
+                Path::new(session.resume_dir()),
             );
         }
         if let Some((base, relative)) = actions.toggle_favorite_solution {

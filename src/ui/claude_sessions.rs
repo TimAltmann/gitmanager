@@ -597,7 +597,7 @@ fn show_session_card(
                         .on_hover_text(tr_fmt(
                             lang,
                             "claude_resume_tt",
-                            &[&session.cwd, provider.label()],
+                            &[session.resume_dir(), provider.label()],
                         ))
                         .clicked();
                     preview_toggle(ui, &session.id, preview, lang, actions);
