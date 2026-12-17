@@ -356,6 +356,7 @@ impl MyApp {
         }
         self.claude.targets = Arc::new(Targets::from_scan(&scan));
         self.claude.scan = scan;
+        self.work_week.invalidate();
         self.claude.live_backoff_until = None;
         self.claude.scanning = false;
     }

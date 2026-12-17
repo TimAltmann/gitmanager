@@ -7,6 +7,7 @@ use crate::claude_sessions::{
     assign_to_repos, native_path, session_targets, AiSession, SessionScan, HEAD_BYTES, TAIL_BYTES,
 };
 use crate::git::RepoInfo;
+use crate::work_week::LogPart;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -304,6 +305,7 @@ fn inherit(
     rollout: &mut Rollout,
     versions: &HashMap<String, PathBuf>,
     cache: &mut CodexCache,
+    logs: &mut Vec<LogPart>,
 ) -> Vec<PreviewItem> {
     let mut preview = Vec::new();
     let mut seen = HashSet::new();
@@ -323,6 +325,14 @@ fn inherit(
             break;
         };
         let prior = &prefix.session;
+        // Reverts behalten die Thread-ID. Ein Fork übernimmt zwar den
+        // Kontext, die Aktivitäten gehören aber zum ursprünglichen Thread.
+        if prior.id == session.id {
+            logs.push(LogPart {
+                path: path.clone(),
+                end: Some(base.end_byte_offset),
+            });
+        }
         if !prior.title.is_empty() {
             session.title.clone_from(&prior.title);
         }
@@ -404,8 +414,9 @@ pub fn merge(home: &Path, repos: &[RepoInfo], cache: &mut CodexCache, scan: &mut
     let latest: Vec<_> = latest.into_values().map(|(_, r)| r.clone()).collect();
     let mut sessions = Vec::with_capacity(latest.len());
     for mut rollout in latest {
+        let mut logs = Vec::new();
         if rollout.base.is_some() {
-            let history = inherit(&mut rollout, &versions, cache);
+            let history = inherit(&mut rollout, &versions, cache, &mut logs);
             scan.codex_history
                 .insert(rollout.session.id.clone(), history);
         }
@@ -418,6 +429,11 @@ pub fn merge(home: &Path, repos: &[RepoInfo], cache: &mut CodexCache, scan: &mut
         }
         if s.last_prompt.as_ref() == Some(&s.title) {
             s.last_prompt = None;
+        }
+        if let Some(path) = &s.rollout {
+            logs.reverse();
+            logs.push(LogPart::whole(path.clone()));
+            scan.logs.insert(s.id.clone(), logs);
         }
         sessions.push(s);
     }

@@ -306,7 +306,7 @@ fn show_empty(ui: &mut Ui, scanning: bool, lang: Language) {
     });
 }
 
-fn provider_label(ui: &mut Ui, provider: Provider) {
+pub(super) fn provider_label(ui: &mut Ui, provider: Provider) {
     let color = match (provider, ui.visuals().dark_mode) {
         (Provider::Claude, true) => egui::Color32::from_rgb(255, 173, 139),
         (Provider::Claude, false) => egui::Color32::from_rgb(161, 65, 21),

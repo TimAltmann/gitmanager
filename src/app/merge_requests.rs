@@ -664,12 +664,12 @@ impl MyApp {
         if view == MainView::MergeRequests && self.mr_snapshot.is_none() && !self.mr_loading {
             self.start_mr_refresh();
         }
-        if view == MainView::ClaudeSessions {
+        if matches!(view, MainView::ClaudeSessions | MainView::WorkWeek) {
             self.ensure_claude_scan();
         }
     }
 
-    /// Umschalter „Repositories N | Merge Requests [Badge] | Claude Sessions N“ in der Top-Leiste.
+    /// Umschalter der vier Hauptansichten in der Top-Leiste.
     pub(super) fn view_switcher(&mut self, ui: &mut Ui) {
         let lang = self.config.language;
         let p = mr_palette(&self.config.theme, ui.visuals());
@@ -781,6 +781,14 @@ impl MyApp {
                 };
                 if response.on_hover_text(tooltip).clicked() {
                     clicked = Some(MainView::ClaudeSessions);
+                }
+                let week = Atoms::new(RichText::new(tr(lang, "view_work_week")).size(12.0));
+                if ui
+                    .add(segment(self.main_view == MainView::WorkWeek, week))
+                    .on_hover_text(tr(lang, "week_tooltip"))
+                    .clicked()
+                {
+                    clicked = Some(MainView::WorkWeek);
                 }
             });
         if let Some(view) = clicked {
@@ -2331,8 +2339,7 @@ pub(super) mod tests {
     /// Mindestfenster (920 px, nur Icons, ohne Beschriftungen), ab
     /// `TOP_BAR_CAPTIONS_WIDTH` mit Beschriftungen, 1080/1200 px und ab
     /// `TOP_BAR_COMPACT_WIDTH` (Standardfenster) mit Button-Texten, immer
-    /// mit „Claude Sessions“ als Text: in Zeile 1 überlappt in keiner der drei Ansichten etwas, alles bleibt im
-    /// Fenster.
+    /// mit den vier Ansichten. Zeile 1 bleibt ohne Überlappungen im Fenster.
     #[test]
     fn top_bar_fits_at_min_width() {
         for width in [920.0, TOP_BAR_CAPTIONS_WIDTH, 1080.0, TOP_BAR_COMPACT_WIDTH] {
@@ -2341,6 +2348,7 @@ pub(super) mod tests {
                     MainView::Repos,
                     MainView::MergeRequests,
                     MainView::ClaudeSessions,
+                    MainView::WorkWeek,
                 ] {
                     let case = format!("{width} {lang:?} {view:?}");
                     let mut app = test_app();

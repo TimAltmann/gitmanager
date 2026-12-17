@@ -24,6 +24,8 @@ GitManager itself is licensed under the **MIT License** (see `LICENSE`). All lis
 | `openssl-sys` / `vendored-openssl` (transitive) | — | Apache-2.0 | Vendored OpenSSL, only when `vendored-openssl` feature is enabled |
 | `serde` | 1.0 | MIT OR Apache-2.0 | Serialization |
 | `serde_json` | 1.0 | MIT OR Apache-2.0 | JSON |
+| `chrono` | 0.4 | MIT OR Apache-2.0 | Local dates and ISO weeks |
+| `regex` | 1 | MIT OR Apache-2.0 | Ticket matching |
 | `zstd` | 0.13 | BSD-3-Clause | Compressed Codex rollouts |
 | `libc` | 0.2 | MIT OR Apache-2.0 | Linux device numbers for lock inspection |
 | `directories` | 6.0 | MIT OR Apache-2.0 | Platform config dirs (`%APPDATA%` et al.) |

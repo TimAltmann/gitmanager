@@ -9,6 +9,7 @@ mod new_worktree;
 mod pull;
 mod remove_worktree;
 pub(crate) mod repo_badges;
+mod work_week;
 
 use crate::config::{AfterAction, AppConfig, RepoSortMode};
 use crate::git::{launch_agent, launch_ide, MrPrep, RepoInfo};
@@ -361,6 +362,7 @@ enum MainView {
     Repos,
     MergeRequests,
     ClaudeSessions,
+    WorkWeek,
 }
 
 /// Was gerade die Refs der Repos hält: höchstens ein Scan, manueller Fetch
@@ -503,7 +505,7 @@ pub struct MyApp {
     config_save_pending: bool,
     last_config_save: Option<std::time::Instant>,
     main_view: MainView,
-    /// Ansicht „Claude Sessions“
+    work_week: work_week::WeekState,
     claude: claude_sessions::ClaudeViewState,
     /// glab-Aufrufe der Sitzung (immer `GatedRunner`, E16); Tests: `FakeGlab`
     glab: Arc<dyn GlabRunner>,
@@ -674,6 +676,7 @@ impl MyApp {
             config_save_pending: false,
             last_config_save: None,
             main_view: MainView::Repos,
+            work_week: Default::default(),
             claude: claude_sessions::ClaudeViewState::new(),
             glab,
             glab_program,
@@ -2225,12 +2228,15 @@ impl MyApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    if no_captions {
+                        ui.spacing_mut().item_spacing.x = 4.;
+                    }
                     ui.label(RichText::new(tr(lang, "app_title")).size(17.0).strong());
-                    ui.add_space(12.0);
+                    ui.add_space(if no_captions { 0. } else { 6. });
                     self.view_switcher(ui);
 
                     // Profile Combo in TopBar
-                    ui.add_space(8.0);
+                    ui.add_space(2.0);
                     if !no_captions {
                         ui.label(
                             RichText::new(tr(lang, "profile_label"))
@@ -2241,7 +2247,7 @@ impl MyApp {
                     let mut new_profile = self.config.active_profile_id.clone();
                     let profile_combo = egui::ComboBox::from_id_salt("active_profile_top")
                         .selected_text(self.config.get_active_profile().display_name.clone())
-                        .width(110.0)
+                        .width(if no_captions { 66. } else { 86. })
                         .show_ui(ui, |ui| {
                             for p in &self.config.profiles {
                                 let is_active = p.id == self.config.active_profile_id;
@@ -2274,7 +2280,7 @@ impl MyApp {
                     let show_agents = !effective_collapse || self.config.agents.len() <= 1;
                     if show_agents {
                         if self.config.agents.len() > 1 {
-                            ui.add_space(8.0);
+                            ui.add_space(2.0);
                             if !no_captions {
                                 ui.label(
                                     RichText::new(tr(lang, "ai_label"))
@@ -2297,7 +2303,7 @@ impl MyApp {
                             let mut agents_changed = false;
                             let agent_combo = egui::ComboBox::from_id_salt("active_agent_top")
                                 .selected_text(current_text)
-                                .width(120.0)
+                                .width(100.)
                                 .show_ui(ui, |ui| {
                                     // M6: keine Full-Clones pro Frame — nur
                                     // (id, display_name) snapshotten (2 Strings
@@ -2350,7 +2356,7 @@ impl MyApp {
                                 self.save_config();
                             }
                         } else if let Some(agent) = self.config.get_active_agent() {
-                            ui.add_space(8.0);
+                            ui.add_space(2.0);
                             ui.label(
                                 RichText::new(format!(
                                     "{} {}",
@@ -2364,7 +2370,7 @@ impl MyApp {
                     }
 
                     // Language selector
-                    ui.add_space(6.0);
+                    ui.add_space(2.0);
                     if !no_captions {
                         ui.label(
                             RichText::new(tr(lang, "language"))
@@ -2374,8 +2380,12 @@ impl MyApp {
                     }
                     let mut new_lang = lang;
                     let lang_combo = egui::ComboBox::from_id_salt("language_top")
-                        .selected_text(lang.display_name().to_string())
-                        .width(90.0)
+                        .selected_text(if no_captions {
+                            lang.code().to_uppercase()
+                        } else {
+                            lang.display_name().to_string()
+                        })
+                        .width(if no_captions { 46. } else { 80. })
                         .show_ui(ui, |ui| {
                             for l in Language::all() {
                                 let is_active = l == lang;
@@ -2401,12 +2411,20 @@ impl MyApp {
                             .clicked()
                         {
                             self.open_settings();
+                            if self.main_view == MainView::WorkWeek {
+                                if let Some(state) = self.settings_state.as_mut() {
+                                    state.select_work_week_tab();
+                                }
+                            }
                         }
                         ui.add_space(8.0);
                         // E19: in der MR-Ansicht lädt „Aktualisieren“ die MRs neu.
                         let mr_view = self.main_view == MainView::MergeRequests;
-                        // Claude-Ansicht: „Aktualisieren“ sucht die Sessions neu
-                        let claude_view = self.main_view == MainView::ClaudeSessions;
+                        // Beide Ansichten lesen dieselben Session-Dateien.
+                        let session_view = matches!(
+                            self.main_view,
+                            MainView::ClaudeSessions | MainView::WorkWeek
+                        );
                         let checkout = matches!(self.git_busy, GitBusy::Checkout { .. });
                         let busy = if mr_view {
                             self.mr_loading
@@ -2414,13 +2432,13 @@ impl MyApp {
                                 || self.mr_more_pending > 0
                                 || self.mr_pending_refresh
                                 || checkout
-                        } else if claude_view {
+                        } else if session_view {
                             self.claude.scanning
                         } else {
                             self.git_busy.holds_refs() || self.branch_switch.is_some()
                         };
                         // Beim Auschecken kein „Scanne…“
-                        let refresh_label = if claude_view {
+                        let refresh_label = if session_view {
                             tr(lang, "refresh")
                         } else if !mr_view && self.git_busy.scans_repos() {
                             tr(lang, "scanning")
@@ -2446,7 +2464,7 @@ impl MyApp {
                         if refresh.clicked() {
                             if mr_view {
                                 self.mr_user_refresh();
-                            } else if claude_view {
+                            } else if session_view {
                                 self.start_claude_scan();
                             } else {
                                 self.start_scan();
@@ -2457,7 +2475,7 @@ impl MyApp {
                             ui.spinner();
                         }
                         // E19: Sortierung wirkt nur auf die Repo-Liste.
-                        if mr_view || claude_view {
+                        if mr_view || session_view {
                             return;
                         }
                         // Task 4: Sort-Modus als Icon-Button mit Dropdown
@@ -2588,6 +2606,12 @@ impl MyApp {
                             crate::ui::theme::mr_palette(&self.config.theme, ui.visuals()).text2
                         };
                         ui.label(RichText::new(text).size(11.0).color(color));
+                    } else if self.main_view == MainView::WorkWeek {
+                        let text = self
+                            .status_message
+                            .clone()
+                            .unwrap_or_else(|| self.work_week.status(lang));
+                        ui.add(egui::Label::new(RichText::new(text).size(11.0).weak()).truncate());
                     } else if self.main_view == MainView::ClaudeSessions {
                         let (text, color) = match &self.status_message {
                             Some(msg) => (msg.clone(), Color32::from_rgb(60, 120, 60)),
@@ -2911,6 +2935,10 @@ impl eframe::App for MyApp {
                 }
                 // Ansicht verlassen: Fokus gilt nicht mehr
                 self.mr_view.focus = None;
+                if self.main_view == MainView::WorkWeek {
+                    self.show_work_week(ui);
+                    return;
+                }
                 if self.main_view == MainView::ClaudeSessions {
                     self.show_claude_view(ui);
                     return;

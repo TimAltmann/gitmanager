@@ -26,6 +26,7 @@ mod tray;
 mod tray_service;
 mod ui;
 mod updater;
+mod work_week;
 
 use app::MyApp;
 

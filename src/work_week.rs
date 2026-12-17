@@ -1,0 +1,389 @@
+//! Tagesjournal aus den tatsächlichen Ereignissen der zugeordneten Sessions.
+//! Kein Rückschluss von Dateizeiten oder einer offenen Sperre auf Arbeitszeit.
+
+use crate::claude_sessions::{Provider, SessionScan};
+use crate::codex_sessions::is_compressed;
+use crate::gitlab::time::parse_rfc3339;
+use chrono::{DateTime, FixedOffset, Local, NaiveDate, TimeZone};
+use regex::Regex;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read};
+use std::path::PathBuf;
+use std::time::SystemTime;
+
+pub fn ticket_regex(pattern: &str) -> Result<Option<Regex>, regex::Error> {
+    if pattern.trim().is_empty() {
+        return Ok(None);
+    }
+    regex::RegexBuilder::new(pattern)
+        .size_limit(1024 * 1024)
+        .build()
+        .map(Some)
+}
+
+pub fn ticket<'a>(
+    regex: Option<&Regex>,
+    title: &'a str,
+    branch: Option<&'a str>,
+) -> Option<&'a str> {
+    let regex = regex?;
+    [Some(title), branch].into_iter().flatten().find_map(|s| {
+        regex
+            .find_iter(s)
+            .find(|m| !m.is_empty())
+            .map(|m| m.as_str())
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LogPart {
+    pub path: PathBuf,
+    /// Exklusive Bytegrenze eines geerbten Codex-Rollouts, nach dem Entpacken.
+    pub end: Option<u64>,
+}
+
+impl LogPart {
+    pub fn whole(path: PathBuf) -> Self {
+        Self { path, end: None }
+    }
+}
+
+pub struct Source {
+    id: String,
+    title: String,
+    branch: Option<String>,
+    repo: String,
+    parts: Vec<LogPart>,
+}
+
+pub fn sources(scan: &SessionScan) -> Vec<Source> {
+    scan.entries
+        .iter()
+        .filter_map(|entry| {
+            let s = &entry.session;
+            Some(Source {
+                id: s.id.clone(),
+                title: s.title.clone(),
+                branch: s.git_branch.clone(),
+                repo: entry.repo_name.clone(),
+                parts: scan.logs.get(&s.id)?.clone(),
+            })
+        })
+        .collect()
+}
+
+pub struct Entry {
+    pub id: String,
+    pub title: String,
+    pub repo: String,
+    pub branch: Option<String>,
+    pub ticket: Option<String>,
+    pub start: DateTime<FixedOffset>,
+    pub end: DateTime<FixedOffset>,
+}
+
+impl Entry {
+    pub fn same_topic(&self, other: &Self) -> bool {
+        match &self.ticket {
+            Some(id) => other.ticket.as_ref() == Some(id),
+            None => self.id == other.id,
+        }
+    }
+
+    pub fn times(&self) -> String {
+        format!(
+            "{}–{}",
+            self.start.format("%H:%M"),
+            self.end.format("%H:%M")
+        )
+    }
+}
+
+pub struct Journal {
+    pub today: NaiveDate,
+    pub days: BTreeMap<NaiveDate, Vec<Entry>>,
+    pub unreadable: usize,
+    pub invalid_pattern: bool,
+}
+
+#[derive(Clone)]
+struct Span {
+    first: DateTime<FixedOffset>,
+    last: DateTime<FixedOffset>,
+    branch: Option<String>,
+}
+
+type Days = BTreeMap<NaiveDate, Span>;
+
+fn include(days: &mut Days, next: Span) {
+    days.entry(next.first.date_naive())
+        .and_modify(|span| {
+            span.first = span.first.min(next.first);
+            if next.last >= span.last {
+                span.last = next.last;
+                if next.branch.is_some() {
+                    span.branch.clone_from(&next.branch);
+                }
+            }
+        })
+        .or_insert(next);
+}
+
+// serde überspringt Inhalte und große Werkzeugausgaben ohne Value-Baum.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Event<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    timestamp: &'a str,
+    git_branch: Option<String>,
+    #[serde(default)]
+    is_meta: bool,
+    #[serde(default)]
+    is_sidechain: bool,
+}
+
+fn activity(
+    mut reader: impl BufRead,
+    provider: Provider,
+    zone: &impl TimeZone,
+) -> io::Result<Days> {
+    let mut days = Days::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            return Ok(days);
+        }
+        let Ok(event) = serde_json::from_slice::<Event>(&line) else {
+            continue;
+        };
+        let relevant = match provider {
+            Provider::Claude => matches!(event.kind, "user" | "assistant" | "progress"),
+            Provider::Codex => matches!(event.kind, "event_msg" | "response_item" | "turn_context"),
+        };
+        if !relevant || event.is_meta || event.is_sidechain {
+            continue;
+        }
+        let Some(t) =
+            parse_rfc3339(event.timestamp).and_then(|ts| zone.timestamp_opt(ts, 0).single())
+        else {
+            continue;
+        };
+        let t = t.fixed_offset();
+        include(
+            &mut days,
+            Span {
+                first: t,
+                last: t,
+                branch: event.git_branch.filter(|s| !s.trim().is_empty()),
+            },
+        );
+    }
+}
+
+struct Cached {
+    stamp: (SystemTime, u64),
+    days: Days,
+}
+
+#[derive(Default)]
+pub struct Cache(HashMap<LogPart, Cached>);
+
+impl Cache {
+    fn read(&mut self, part: &LogPart, provider: Provider) -> io::Result<Cached> {
+        let meta = part.path.metadata()?;
+        let stamp = (meta.modified()?, meta.len());
+        if let Some(hit) = self.0.remove(part).filter(|c| c.stamp == stamp) {
+            return Ok(hit);
+        }
+        let file = File::open(&part.path)?;
+        let reader: Box<dyn Read> = if is_compressed(&part.path) {
+            Box::new(zstd::Decoder::new(file)?)
+        } else {
+            Box::new(file)
+        };
+        let days = activity(
+            BufReader::new(reader.take(part.end.unwrap_or(u64::MAX))),
+            provider,
+            &Local,
+        )?;
+        Ok(Cached { stamp, days })
+    }
+
+    /// Teure Dateizugriffe nur beim ersten Aufruf und für geänderte Dateien.
+    /// Die Kalendernavigation arbeitet danach nur noch auf dem Tagesindex.
+    pub fn build(&mut self, sources: Vec<Source>, pattern: &str) -> Journal {
+        let regex = ticket_regex(pattern);
+        let mut journal = Journal {
+            today: Local::now().date_naive(),
+            days: BTreeMap::new(),
+            unreadable: 0,
+            invalid_pattern: regex.is_err(),
+        };
+        let regex = regex.ok().flatten();
+        let mut updated = HashMap::new();
+        for source in sources {
+            let mut days = Days::new();
+            for part in source.parts {
+                let Ok(cached) = self.read(&part, Provider::from_key(&source.id)) else {
+                    journal.unreadable += 1;
+                    continue;
+                };
+                for span in cached.days.values() {
+                    include(&mut days, span.clone());
+                }
+                updated.insert(part, cached);
+            }
+            for (day, span) in days {
+                let branch = span.branch.or_else(|| source.branch.clone());
+                let ticket =
+                    ticket(regex.as_ref(), &source.title, branch.as_deref()).map(str::to_owned);
+                journal.days.entry(day).or_default().push(Entry {
+                    id: source.id.clone(),
+                    title: source.title.clone(),
+                    repo: source.repo.clone(),
+                    branch,
+                    ticket,
+                    start: span.first,
+                    end: span.last,
+                });
+            }
+        }
+        self.0 = updated;
+        for entries in journal.days.values_mut() {
+            entries.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.id.cmp(&b.id)));
+        }
+        journal
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::claude_sessions::{scan_sessions, SessionCache};
+    use crate::codex_sessions::{merge, CodexCache};
+    use crate::config::{default_ticket_regex, AppConfig};
+    use crate::git::RepoInfo;
+    use chrono::Datelike;
+    use serde_json::json;
+    use std::fs;
+
+    #[test]
+    fn ticket_matches_title_before_branch_and_empty_disables_it() {
+        let re = ticket_regex(&default_ticket_regex()).unwrap();
+        let branch = Some("fix/API-87-refresh");
+        assert_eq!(
+            ticket(re.as_ref(), "Fix APP-241 · SSO", branch),
+            Some("APP-241")
+        );
+        assert_eq!(ticket(re.as_ref(), "Refresh", branch), Some("API-87"));
+        assert_eq!(ticket(re.as_ref(), "Refresh", None), None);
+        assert!(ticket_regex("[").is_err());
+        assert!(ticket_regex(" ").unwrap().is_none());
+        let mut cfg = serde_json::to_value(AppConfig::default()).unwrap();
+        cfg.as_object_mut()
+            .unwrap()
+            .remove("work_week_ticket_regex");
+        let old: AppConfig = serde_json::from_value(cfg.clone()).unwrap();
+        assert_eq!(old.work_week_ticket_regex, default_ticket_regex());
+        cfg["work_week_ticket_regex"] = json!(r"#\d+");
+        let custom: AppConfig = serde_json::from_value(cfg).unwrap();
+        let re = ticket_regex(&custom.work_week_ticket_regex).unwrap();
+        assert_eq!(ticket(re.as_ref(), "Issue #19", branch), Some("#19"));
+    }
+
+    #[test]
+    fn local_days_ignore_metadata_and_do_not_fill_inactive_days() {
+        let raw = br#"{"type":"user","timestamp":"2026-03-01T22:55:00.500Z","gitBranch":"ABC-1"}
+{"type":"assistant","timestamp":"2026-03-01T23:10:00Z","gitBranch":"ABC-2"}
+{"type":"user","timestamp":"2026-03-02T00:02:00+01:00"}
+{"type":"assistant","timestamp":"2026-03-02T09:00:00Z","isSidechain":true}
+{"type":"user","timestamp":"2026-03-02T10:00:00Z","isMeta":true}
+{"type":"custom-title","timestamp":"2026-03-03T08:00:00Z"}
+{"type":"assistant","timestamp":"2026-03-04T08:00:00Z"}
+{"type":"assistant","timestamp":"invalid"}
+{"type":"assistant""#;
+        let days = activity(
+            &raw[..],
+            Provider::Claude,
+            &FixedOffset::east_opt(3600).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            days.keys().map(Datelike::day).collect::<Vec<_>>(),
+            [1, 2, 4]
+        );
+        let span = &days[&NaiveDate::from_ymd_opt(2026, 3, 2).unwrap()];
+        assert_eq!(span.first.format("%H:%M").to_string(), "00:02");
+        assert_eq!(span.last.format("%H:%M").to_string(), "00:10");
+        assert_eq!(span.branch.as_deref(), Some("ABC-2"));
+    }
+
+    #[test]
+    fn scan_merges_both_providers_and_only_retained_codex_activity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let projects = home.join("projects");
+        let sessions = home.join("sessions");
+        fs::create_dir_all(projects.join("repo")).unwrap();
+        fs::create_dir(&sessions).unwrap();
+        let repo = RepoInfo::new(home.into(), "main".into(), false, false);
+        let repos = [repo];
+        let time = |hour| {
+            Local
+                .with_ymd_and_hms(2026, 12, 9, hour, 0, 0)
+                .unwrap()
+                .to_rfc3339()
+        };
+        let claude = projects.join("repo/claude-id.jsonl");
+        let user = json!({"type":"user","cwd":home,"gitBranch":"feature/ABC-17",
+            "timestamp":time(9),"message":{"content":"Login"}});
+        let answer = json!({"type":"assistant","timestamp":time(10)});
+        fs::write(&claude, format!("{user}\n{answer}\n")).unwrap();
+        let id = "019b1122-aabb-7ccd-8eff-000011112222";
+        let name = format!("rollout-2026-12-09T08-00-00-{id}");
+        let meta =
+            json!({"type":"session_meta","timestamp":time(6),"payload":{"cwd":home,"id":id}});
+        let prompt = json!({"type":"event_msg","timestamp":time(8),
+            "payload":{"type":"user_message","message":"ABC-17 Tests"}});
+        let prefix = format!("{meta}\n{prompt}\n");
+        let done = |hour| json!({"type":"event_msg","timestamp":time(hour),"payload":{"type":"task_complete"}});
+        let original = format!("{prefix}{}\n", done(20));
+        fs::write(
+            sessions.join(format!("{name}.jsonl.zst")),
+            zstd::encode_all(original.as_bytes(), 1).unwrap(),
+        )
+        .unwrap();
+        let reverted = json!({"type":"session_meta","payload":{"cwd":home,"id":id,
+            "history_base":{"thread_id":id,"end_byte_offset":prefix.len()}}});
+        fs::write(
+            sessions.join(format!("{name}_019b1122-aabb-7ccd-8eff-000011112223.jsonl")),
+            format!("{reverted}\n{}\n", done(11)),
+        )
+        .unwrap();
+        let mut scan = scan_sessions(&projects, &repos, &mut SessionCache::default());
+        merge(home, &repos, &mut CodexCache::default(), &mut scan);
+        let mut cache = Cache::default();
+        let journal = cache.build(sources(&scan), &default_ticket_regex());
+        assert_eq!(journal.days.len(), 1);
+        let (day, rows) = journal.days.first_key_value().unwrap();
+        assert_eq!(day.day(), 9);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].same_topic(&rows[1]));
+        assert_eq!(rows[0].times(), "08:00–11:00");
+        assert_eq!(rows[1].times(), "09:00–10:00");
+        assert_eq!(rows[1].ticket.as_deref(), Some("ABC-17"));
+        let later = json!({"type":"assistant","timestamp":time(13)});
+        fs::write(&claude, format!("{user}\n{answer}\n{later}\n")).unwrap();
+        let journal = cache.build(sources(&scan), "");
+        assert_eq!(journal.days[day][1].times(), "09:00–13:00");
+        assert!(!journal.days[day][0].same_topic(&journal.days[day][1]));
+        fs::remove_file(claude).unwrap();
+        let journal = cache.build(sources(&scan), "[");
+        assert!(journal.invalid_pattern);
+        assert_eq!(journal.unreadable, 1);
+        assert_eq!(journal.days[day].len(), 1);
+    }
+}

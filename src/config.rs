@@ -894,6 +894,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub ai_full_paths: bool,
 
+    /// Erstes passendes Ticket im Session-Titel oder Branch. Leer deaktiviert die Suche.
+    #[serde(default = "default_ticket_regex")]
+    pub work_week_ticket_regex: String,
+
     /// Favorisierte Repos/Worktrees (Schlüssel aus `repo_state_key`); stehen
     /// oben in ihrer Liste. Ältere Versionen ignorieren das Feld.
     #[serde(default)]
@@ -1108,10 +1112,15 @@ impl Default for AppConfig {
             folder_files: Vec::new(),
             claude_notify: default_true(),
             ai_full_paths: false,
+            work_week_ticket_regex: default_ticket_regex(),
             favorite_repos: Vec::new(),
             favorite_sessions: Vec::new(),
         }
     }
+}
+
+pub fn default_ticket_regex() -> String {
+    r"\b[A-Z][A-Z0-9]+-\d+\b".into()
 }
 
 fn default_root_path() -> Option<PathBuf> {

@@ -34,6 +34,7 @@ enum SettingsTab {
     Language,
     Icons,
     TrayIcons,
+    WorkWeek,
     MergeRequests,
 }
 
@@ -48,6 +49,7 @@ fn settings_tabs(lang: Language) -> Vec<(SettingsTab, String)> {
         (SettingsTab::Language, tr(lang, "tabs_language")),
         (SettingsTab::Icons, tr(lang, "tabs_icons")),
         (SettingsTab::TrayIcons, tr(lang, "tabs_tray_icons")),
+        (SettingsTab::WorkWeek, tr(lang, "view_work_week")),
         (SettingsTab::MergeRequests, tr(lang, "tabs_merge_requests")),
     ]
 }
@@ -60,6 +62,7 @@ pub struct SettingsState {
     /// Laufende Suche von „Auto erkennen“ (Tab „Profile“)
     ide_detect: Option<IdeDetect>,
     selected_tab: SettingsTab,
+    ticket_preview: Option<TicketPreview>,
     selected_profile_idx: Option<usize>,
     selected_agent_idx: Option<usize>,
     // Temporäre Eingabefelder für neue Profile/Agents
@@ -370,6 +373,7 @@ impl SettingsState {
             auto_detect_toast: None,
             ide_detect: None,
             selected_tab: SettingsTab::General,
+            ticket_preview: None,
             selected_profile_idx: if cfg.profiles.is_empty() {
                 None
             } else {
@@ -383,6 +387,10 @@ impl SettingsState {
             prev_ide_args: Default::default(),
             mr: Default::default(),
         }
+    }
+
+    pub fn select_work_week_tab(&mut self) {
+        self.selected_tab = SettingsTab::WorkWeek;
     }
 
     /// Deep-Link aus der MR-Ansicht: Tab „Merge Requests“ direkt öffnen.
@@ -413,6 +421,58 @@ impl SettingsState {
     }
 }
 
+struct TicketPreview {
+    pattern: String,
+    compiled: Result<Option<regex::Regex>, regex::Error>,
+}
+
+fn show_work_week_tab(ui: &mut egui::Ui, state: &mut SettingsState) {
+    let lang = state.draft.language;
+    let pattern = &mut state.draft.work_week_ticket_regex;
+    ui.strong(tr(lang, "week_ticket_regex"));
+    ui.add(
+        egui::TextEdit::singleline(pattern)
+            .font(egui::TextStyle::Monospace)
+            .desired_width(f32::INFINITY),
+    );
+    ui.label(tr(lang, "week_ticket_hint"));
+    if ui.button(tr(lang, "week_restore")).clicked() {
+        *pattern = crate::config::default_ticket_regex();
+    }
+    if state
+        .ticket_preview
+        .as_ref()
+        .is_none_or(|p| p.pattern != *pattern)
+    {
+        state.ticket_preview = Some(TicketPreview {
+            pattern: pattern.clone(),
+            compiled: crate::work_week::ticket_regex(pattern),
+        });
+    }
+    ui.add_space(12.0);
+    let Some(preview) = &state.ticket_preview else {
+        return;
+    };
+    match &preview.compiled {
+        Ok(re) => {
+            let title = tr(lang, "week_example_title");
+            let branch = "fix/APP-241-token";
+            let shown =
+                crate::work_week::ticket(re.as_ref(), &title, Some(branch)).unwrap_or(&title);
+            ui.group(|ui| {
+                ui.weak(tr(lang, "week_example"));
+                ui.label(&title);
+                ui.monospace(branch);
+                ui.strong(tr_fmt(lang, "week_example_result", &[shown]));
+            });
+        }
+        Err(err) => {
+            ui.colored_label(ui.visuals().error_fg_color, tr(lang, "week_regex_invalid"));
+            ui.monospace(err.to_string());
+        }
+    }
+}
+
 pub fn show_settings_window(
     ctx: &egui::Context,
     state: &mut SettingsState,
@@ -431,7 +491,7 @@ pub fn show_settings_window(
         .default_height(560.0)
         .min_width(640.0)
         .show(ctx, |ui| {
-            // Tabs (umbrechend, seit „Merge Requests“ neun Reiter)
+            // Tabs umbrechen, wenn die Breite nicht reicht.
             let lang = state.draft.language;
             ui.horizontal_wrapped(|ui| {
                 for (tab, label) in settings_tabs(lang) {
@@ -594,6 +654,10 @@ pub fn show_settings_window(
                                             }
                                         }
                                     }
+                                    if valid && crate::work_week::ticket_regex(&state.draft.work_week_ticket_regex).is_err() {
+                                        state.error = Some(tr(lang, "week_regex_invalid"));
+                                        valid = false;
+                                    }
                                     // Merge Requests: glab-Programm ohne Shell-Metazeichen
                                     if valid
                                         && !merge_requests::valid_glab_program(
@@ -636,6 +700,7 @@ pub fn show_settings_window(
                         SettingsTab::Language => show_language_tab(ui, state),
                         SettingsTab::Icons => show_icons_tab(ui, state),
                         SettingsTab::TrayIcons => show_tray_icons_tab(ui, state),
+                        SettingsTab::WorkWeek => show_work_week_tab(ui, state),
                         SettingsTab::MergeRequests => {
                             merge_requests::show_merge_requests_tab(ui, state, mr_input, mr_out)
                         }
@@ -1088,7 +1153,8 @@ mod tests {
     #[test]
     fn settings_tabs_include_merge_requests() {
         let tabs = settings_tabs(Language::De);
-        assert_eq!(tabs.len(), 9);
+        assert_eq!(tabs.len(), 10);
+        assert!(tabs.contains(&(SettingsTab::WorkWeek, "Arbeitswoche".to_string())));
         assert_eq!(
             tabs.last(),
             Some(&(SettingsTab::MergeRequests, "Merge Requests".to_string()))

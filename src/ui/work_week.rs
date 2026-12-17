@@ -1,0 +1,639 @@
+//! Arbeitswoche: Wochenstreifen, Tagesjournal und weitere Zeiten für das gewählte Ticket.
+use crate::claude_sessions::Provider;
+use crate::config::AppConfig;
+use crate::i18n::{count_text, tr, tr_fmt, Language};
+use crate::ui::icons::{ICON_CHEVRON_DOWN, ICON_GIT_BRANCH};
+use crate::ui::theme::{mr_palette, MrPalette};
+use crate::ui::widgets::icon_image;
+use crate::work_week::{Entry, Journal};
+use chrono::{Datelike, Days, NaiveDate, Timelike};
+use egui::{
+    pos2, vec2, Align2, Color32, FontId, Rect, RichText, Sense, Stroke, Ui, WidgetInfo, WidgetType,
+};
+use std::collections::HashSet;
+
+pub struct View {
+    journal: Journal,
+    selected: NaiveDate,
+    weekend: bool,
+    session: Option<String>,
+}
+
+fn weekday(day: NaiveDate, lang: Language) -> &'static str {
+    let names = match lang {
+        Language::De => [
+            "Montag",
+            "Dienstag",
+            "Mittwoch",
+            "Donnerstag",
+            "Freitag",
+            "Samstag",
+            "Sonntag",
+        ],
+        Language::En => [
+            "Monday",
+            "Tuesday",
+            "Wednesday",
+            "Thursday",
+            "Friday",
+            "Saturday",
+            "Sunday",
+        ],
+    };
+    names[day.weekday().num_days_from_monday() as usize]
+}
+
+fn month(day: NaiveDate, lang: Language) -> &'static str {
+    let names = match lang {
+        Language::De => [
+            "Januar",
+            "Februar",
+            "März",
+            "April",
+            "Mai",
+            "Juni",
+            "Juli",
+            "August",
+            "September",
+            "Oktober",
+            "November",
+            "Dezember",
+        ],
+        Language::En => [
+            "January",
+            "February",
+            "March",
+            "April",
+            "May",
+            "June",
+            "July",
+            "August",
+            "September",
+            "October",
+            "November",
+            "December",
+        ],
+    };
+    names[day.month0() as usize]
+}
+
+fn date(day: NaiveDate, lang: Language) -> String {
+    match lang {
+        Language::De => format!("{}. {} {}", day.day(), month(day, lang), day.year()),
+        Language::En => format!("{} {}, {}", month(day, lang), day.day(), day.year()),
+    }
+}
+
+fn week_range(start: NaiveDate, lang: Language) -> String {
+    let end = start + Days::new(6);
+    if start.month() != end.month() {
+        return format!("{} – {}", date(start, lang), date(end, lang));
+    }
+    match lang {
+        Language::De => format!("{}. – {}", start.day(), date(end, lang)),
+        Language::En => format!(
+            "{} {}–{}, {}",
+            month(start, lang),
+            start.day(),
+            end.day(),
+            end.year()
+        ),
+    }
+}
+
+fn count(n: usize) -> String {
+    if n == 1 {
+        "1 Session".into()
+    } else {
+        format!("{n} Sessions")
+    }
+}
+
+fn color(entry: &Entry, p: &MrPalette) -> Color32 {
+    let Some(ticket) = &entry.ticket else {
+        return p.text2;
+    };
+    let colors = [
+        p.run_text,
+        p.ok_text,
+        p.warn_text,
+        p.fail_text,
+        p.reviewer_text,
+    ];
+    let key = ticket
+        .bytes()
+        .fold(0usize, |v, b| v.wrapping_mul(31).wrapping_add(b as usize));
+    colors[key % colors.len()]
+}
+
+impl View {
+    pub fn new(journal: Journal) -> Self {
+        let selected = journal.today;
+        Self {
+            journal,
+            selected,
+            weekend: selected.weekday().num_days_from_monday() >= 5,
+            session: None,
+        }
+    }
+
+    pub fn update(&mut self, journal: Journal) {
+        if self.selected == self.journal.today && journal.today != self.selected {
+            self.select(journal.today);
+        }
+        self.journal = journal;
+    }
+
+    fn select(&mut self, day: NaiveDate) {
+        self.selected = day;
+        self.weekend |= day.weekday().num_days_from_monday() >= 5;
+        self.session = None;
+    }
+
+    fn monday(&self) -> NaiveDate {
+        self.selected - Days::new(self.selected.weekday().num_days_from_monday() as u64)
+    }
+
+    fn dates(&self) -> impl Iterator<Item = NaiveDate> + use<> {
+        let monday = self.monday();
+        (0..if self.weekend { 7 } else { 5 }).map(move |d| monday + Days::new(d))
+    }
+
+    fn entries(&self, day: NaiveDate) -> &[Entry] {
+        self.journal.days.get(&day).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn status(&self, lang: Language) -> String {
+        let mut tickets = HashSet::new();
+        let mut sessions = HashSet::new();
+        for day in self.dates() {
+            for entry in self.entries(day) {
+                sessions.insert(&entry.id);
+                if let Some(ticket) = &entry.ticket {
+                    tickets.insert(ticket);
+                }
+            }
+        }
+        tr_fmt(
+            lang,
+            "week_status",
+            &[
+                &count_text(lang, tickets.len(), "week_one_ticket", "week_tickets"),
+                &count(sessions.len()),
+            ],
+        )
+    }
+
+    fn navigation(&mut self, ui: &mut Ui, lang: Language, loading: bool) {
+        ui.horizontal(|ui| {
+            for (prev, key) in [(true, "week_prev"), (false, "week_next")] {
+                let angle = if prev { 1.0 } else { -1.0 } * std::f32::consts::FRAC_PI_2;
+                let image = icon_image(ICON_CHEVRON_DOWN, 14., ui.visuals().text_color())
+                    .rotate(angle, vec2(0.5, 0.5));
+                let label = tr(lang, key);
+                let resp = ui.add(egui::Button::image(image).min_size(vec2(28., 26.)));
+                resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &label));
+                if resp.on_hover_text(label).clicked() {
+                    let delta = if prev { -7 } else { 7 };
+                    self.select(self.selected + chrono::Duration::days(delta));
+                }
+            }
+            ui.weak(tr_fmt(
+                lang,
+                "week_number",
+                &[&self.selected.iso_week().week().to_string()],
+            ));
+            ui.label(
+                RichText::new(week_range(self.monday(), lang))
+                    .size(17.)
+                    .strong(),
+            );
+            if ui.button(tr(lang, "week_now")).clicked() {
+                self.select(self.journal.today);
+            }
+            if loading {
+                ui.spinner();
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .checkbox(&mut self.weekend, tr(lang, "week_weekend"))
+                    .changed()
+                    && !self.weekend
+                    && self.selected.weekday().num_days_from_monday() >= 5
+                {
+                    self.select(self.monday() + Days::new(4));
+                }
+            });
+        });
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, config: &AppConfig, loading: bool) {
+        let lang = config.language;
+        let p = mr_palette(&config.theme, ui.visuals());
+        self.navigation(ui, lang, loading);
+        ui.add_space(10.);
+        // Gemeinsamer Maßstab, der auch frühe oder späte Sessions einschließt.
+        let mut hours = (8, 18);
+        for entry in self.dates().flat_map(|d| self.entries(d)) {
+            hours.0 = hours.0.min(entry.start.hour());
+            hours.1 = hours.1.max(entry.end.hour() + 1);
+        }
+        ui.horizontal(|ui| {
+            let n = if self.weekend { 7. } else { 5. };
+            let w = (ui.available_width() - (n - 1.) * ui.spacing().item_spacing.x) / n;
+            for day in self.dates() {
+                if self.day_card(ui, day, lang, &p, w, hours) {
+                    self.select(day);
+                }
+            }
+        });
+        ui.add_space(14.);
+        if self.journal.invalid_pattern {
+            ui.colored_label(p.fail_text, tr(lang, "week_regex_invalid"));
+        }
+        if self.journal.unreadable > 0 {
+            ui.colored_label(
+                p.warn_text,
+                tr_fmt(
+                    lang,
+                    "week_unreadable",
+                    &[&self.journal.unreadable.to_string()],
+                ),
+            );
+        }
+        let day = self.selected;
+        let entries = self.entries(day);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("{}, {}", weekday(day, lang), date(day, lang)))
+                    .size(15.)
+                    .strong(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.weak(count(entries.len()));
+            });
+        });
+        ui.add_space(7.);
+        let mut clicked = None;
+        let selected = entries
+            .iter()
+            .find(|e| Some(&e.id) == self.session.as_ref())
+            .or(entries.first());
+        egui::ScrollArea::vertical()
+            .id_salt(("journal", day))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if entries.is_empty() {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(40.);
+                        ui.weak(tr(lang, "week_empty"));
+                    });
+                    return;
+                }
+                for entry in entries {
+                    if row(ui, entry, selected.is_some_and(|s| s.id == entry.id), &p) {
+                        clicked = Some((day, entry.id.clone()));
+                    }
+                    ui.add_space(5.);
+                }
+                if let Some(s) = selected {
+                    ui.add_space(8.);
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        let name = s.ticket.as_ref().unwrap_or(&s.title);
+                        ui.add(
+                            egui::Label::new(RichText::new(name).color(color(s, &p)).strong())
+                                .truncate(),
+                        );
+                        ui.weak(tr(lang, "week_related"));
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        for d in self.dates() {
+                            for item in self.entries(d).iter().filter(|e| s.same_topic(e)) {
+                                let text = format!("{}  {}", &weekday(d, lang)[..2], item.times());
+                                if ui
+                                    .selectable_label(day == d && item.id == s.id, text)
+                                    .on_hover_text(&item.title)
+                                    .clicked()
+                                {
+                                    clicked = Some((d, item.id.clone()));
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+        if let Some((date, id)) = clicked {
+            self.selected = date;
+            self.session = Some(id);
+        }
+    }
+
+    fn day_card(
+        &self,
+        ui: &mut Ui,
+        day: NaiveDate,
+        lang: Language,
+        p: &MrPalette,
+        width: f32,
+        hours: (u32, u32),
+    ) -> bool {
+        let entries = self.entries(day);
+        let selected = day == self.selected;
+        let (r, resp) = card(ui, vec2(width, 82.), selected, p.run_icon, p);
+        let label = format!(
+            "{}, {} · {}",
+            weekday(day, lang),
+            date(day, lang),
+            count(entries.len())
+        );
+        resp.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, selected, &label));
+        let paint = ui.painter();
+        let text = format!("{}  {:02}", &weekday(day, lang)[..2], day.day());
+        paint.text(
+            r.min + vec2(11., 9.),
+            Align2::LEFT_TOP,
+            text,
+            FontId::proportional(14.),
+            if self.journal.today == day {
+                p.run_text
+            } else {
+                p.title
+            },
+        );
+        paint.text(
+            r.left_bottom() + vec2(11., -9.),
+            Align2::LEFT_BOTTOM,
+            count(entries.len()),
+            FontId::proportional(11.5),
+            p.text2,
+        );
+        let track = Rect::from_center_size(r.center(), vec2(width - 22., 7.));
+        paint.rect_filled(track, 3., p.track);
+        let x = |time: &chrono::DateTime<chrono::FixedOffset>| {
+            let hour = time.hour() as f32 + time.minute() as f32 / 60.;
+            track.left() + track.width() * (hour - hours.0 as f32) / (hours.1 - hours.0) as f32
+        };
+        for e in entries {
+            let left = x(&e.start).min(track.right() - 2.);
+            let right = x(&e.end).max(left + 2.).min(track.right());
+            paint.rect_filled(
+                Rect::from_min_max(pos2(left, track.top()), pos2(right, track.bottom())),
+                2.,
+                color(e, p),
+            );
+        }
+        if selected {
+            paint.line_segment(
+                [
+                    r.left_bottom() + vec2(5., -1.),
+                    r.right_bottom() - vec2(5., 1.),
+                ],
+                Stroke::new(2., p.run_icon),
+            );
+        }
+        resp.on_hover_text(label).clicked()
+    }
+}
+
+fn card(
+    ui: &mut Ui,
+    size: egui::Vec2,
+    selected: bool,
+    accent: Color32,
+    p: &MrPalette,
+) -> (Rect, egui::Response) {
+    let (r, resp) = ui.allocate_exact_size(size, Sense::click());
+    let bg = if selected {
+        p.column.lerp_to_gamma(accent, 0.10)
+    } else {
+        p.column
+    };
+    let line = if selected || resp.hovered() {
+        accent
+    } else {
+        p.line
+    };
+    ui.painter()
+        .rect(r, 7., bg, Stroke::new(1., line), egui::StrokeKind::Inside);
+    (r, resp.on_hover_cursor(egui::CursorIcon::PointingHand))
+}
+
+fn row(ui: &mut Ui, e: &Entry, selected: bool, p: &MrPalette) -> bool {
+    let accent = color(e, p);
+    let (r, resp) = card(ui, vec2(ui.available_width(), 64.), selected, accent, p);
+    let provider = Provider::from_key(&e.id);
+    let times = e.times();
+    let label = format!(
+        "{times}  {}  {}  {}  {}",
+        e.ticket.as_deref().unwrap_or(""),
+        e.title,
+        e.repo,
+        provider.label()
+    );
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, selected, &label));
+    if ui.is_rect_visible(r) {
+        let paint = ui.painter();
+        let y = r.center().y;
+        paint.text(
+            pos2(r.left() + 14., y),
+            Align2::LEFT_CENTER,
+            times,
+            FontId::proportional(13.),
+            p.title,
+        );
+        let x = r.left() + 126.;
+        paint.rect_filled(
+            Rect::from_center_size(pos2(x, y), vec2(3., 38.)),
+            1.,
+            accent,
+        );
+        let right = r.right() - 115.;
+        let area = Rect::from_min_max(pos2(x + 12., y - 22.), pos2(right, y + 22.));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+            ui.style_mut().interaction.selectable_labels = false;
+            ui.horizontal(|ui| {
+                if let Some(ticket) = &e.ticket {
+                    egui::Frame::new()
+                        .fill(accent.gamma_multiply(0.13))
+                        .corner_radius(4)
+                        .inner_margin(egui::Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.set_max_width(ui.available_width() * 0.5);
+                            ui.add(
+                                egui::Label::new(RichText::new(ticket).size(12.).color(accent))
+                                    .truncate(),
+                            );
+                        });
+                }
+                let title = e
+                    .ticket
+                    .as_deref()
+                    .and_then(|t| e.title.strip_prefix(t))
+                    .map(|s| s.trim_start_matches([' ', '·', '-', ':']))
+                    .unwrap_or(&e.title);
+                ui.add(egui::Label::new(RichText::new(title).size(13.).strong()).truncate());
+            });
+            ui.horizontal(|ui| {
+                ui.scope(|ui| {
+                    if e.branch.is_some() {
+                        ui.set_max_width(ui.available_width() * 0.5);
+                    }
+                    ui.add(
+                        egui::Label::new(RichText::new(&e.repo).size(11.5).color(p.text2))
+                            .truncate(),
+                    );
+                });
+                if let Some(branch) = &e.branch {
+                    ui.add(icon_image(ICON_GIT_BRANCH, 12., p.text2));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(branch).monospace().size(11.5).color(p.text2),
+                        )
+                        .truncate(),
+                    );
+                }
+            });
+        });
+        let area = Rect::from_min_size(pos2(right + 8., y - 10.), vec2(90., 20.));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+            ui.style_mut().interaction.selectable_labels = false;
+            crate::ui::claude_sessions::provider_label(ui, provider);
+        });
+        icon_image(ICON_CHEVRON_DOWN, 13., p.text2)
+            .rotate(-std::f32::consts::FRAC_PI_2, vec2(0.5, 0.5))
+            .paint_at(
+                ui,
+                Rect::from_center_size(pos2(r.right() - 15., y), vec2(13., 13.)),
+            );
+    }
+    resp.on_hover_text(format!(
+        "{}\n{}  {}",
+        e.title,
+        e.repo,
+        e.branch.as_deref().unwrap_or("")
+    ))
+    .clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(day: NaiveDate, hour: u32, id: &str, ticket: &str) -> Entry {
+        let start = day
+            .and_hms_opt(hour, 0, 0)
+            .unwrap()
+            .and_utc()
+            .fixed_offset();
+        Entry {
+            id: id.into(),
+            title: format!("{ticket} Test"),
+            ticket: Some(ticket.into()),
+            repo: "repo".into(),
+            branch: Some("main".into()),
+            start,
+            end: start + chrono::Duration::minutes(30),
+        }
+    }
+
+    fn click(view: &mut View, label: &str) {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        egui_extras::install_image_loaders(&ctx);
+        let config = AppConfig {
+            language: Language::De,
+            ..Default::default()
+        };
+        let mut target = None;
+        for frame in 0..4 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(920., 560.))),
+                ..Default::default()
+            };
+            if frame == 3 {
+                let pos = target.unwrap_or_else(|| panic!("Widget fehlt: {label}"));
+                input.events.push(egui::Event::PointerMoved(pos));
+                for pressed in [true, false] {
+                    input.events.push(egui::Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+            }
+            let output = ctx.run_ui(input, |ui| view.show(ui, &config, false));
+            assert!(
+                output
+                    .platform_output
+                    .accesskit_update
+                    .iter()
+                    .flat_map(|u| &u.nodes)
+                    .filter_map(|(_, n)| n.bounds())
+                    .all(|b| b.x1 <= 921.0),
+                "Widget ragt rechts aus dem Fenster"
+            );
+            target = output
+                .platform_output
+                .accesskit_update
+                .iter()
+                .flat_map(|u| &u.nodes)
+                .find(|(_, n)| n.label().or(n.value()).is_some_and(|s| s.contains(label)))
+                .and_then(|(_, n)| n.bounds())
+                .map(|r| pos2(((r.x0 + r.x1) * 0.5) as f32, ((r.y0 + r.y1) * 0.5) as f32));
+            output.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn journal_follows_a_ticket_across_providers_and_navigates_new_year() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
+        let tomorrow = today + Days::new(1);
+        let mut view = View::new(Journal {
+            today,
+            days: [
+                (
+                    today,
+                    vec![
+                        entry(today, 8, "one", "ABC-12"),
+                        entry(today, 10, "two", "ABC-13"),
+                    ],
+                ),
+                (tomorrow, vec![entry(tomorrow, 9, "codex:three", "ABC-13")]),
+            ]
+            .into(),
+            unreadable: 0,
+            invalid_pattern: false,
+        });
+        assert_eq!(view.dates().count(), 5);
+        assert!(view
+            .status(Language::De)
+            .starts_with("2 Tickets · 3 Sessions"));
+        let long = &mut view.journal.days.get_mut(&today).unwrap()[0];
+        long.ticket = None;
+        long.title = "Eine sehr lange Session ".repeat(30);
+        long.repo = "repository-".repeat(30);
+        long.branch = Some("branch-".repeat(40));
+        assert!(view
+            .status(Language::De)
+            .starts_with("1 Ticket · 3 Sessions"));
+        click(&mut view, "10:00–10:30");
+        assert_eq!(view.session.as_deref(), Some("two"));
+        click(&mut view, "Do  09:00–09:30");
+        assert_eq!(view.selected, tomorrow);
+        assert_eq!(view.session.as_deref(), Some("codex:three"));
+        click(&mut view, "Sa / So");
+        assert_eq!(view.dates().count(), 7);
+        click(&mut view, "Sonntag, 3. Januar 2027");
+        assert_eq!(view.selected.iso_week().week(), 53);
+        assert_eq!(view.selected.day(), 3);
+        click(&mut view, "Sa / So");
+        assert_eq!(view.selected.day(), 1);
+        click(&mut view, "Nächste Woche");
+        assert_eq!(view.selected.iso_week().week(), 1);
+        assert_eq!(view.selected.day(), 8);
+        click(&mut view, "Diese Woche");
+        assert_eq!(view.selected, today);
+    }
+}

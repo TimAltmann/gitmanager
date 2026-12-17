@@ -304,6 +304,8 @@ pub struct SessionScan {
     pub all: HashMap<String, AiSession>,
     /// Unveränderlicher Teil der Vorschau vor dem aktuellen Codex-Rollout.
     pub codex_history: HashMap<String, Vec<crate::claude_preview::PreviewItem>>,
+    /// Quelldateien für den separaten, erst bei Bedarf gestarteten Tagesindex.
+    pub logs: HashMap<String, Vec<crate::work_week::LogPart>>,
 }
 
 impl SessionScan {
@@ -520,6 +522,7 @@ pub fn scan_sessions(
 ) -> SessionScan {
     let mut seen = HashSet::new();
     let mut sessions = Vec::new();
+    let mut logs = HashMap::new();
     let targets = session_targets(repos);
     let matcher = RepoMatcher::new(&targets);
     let project_dirs = std::fs::read_dir(projects_dir)
@@ -578,6 +581,10 @@ pub fn scan_sessions(
                     session.work_dirs = full.clone();
                 }
             }
+            logs.insert(
+                session.id.clone(),
+                vec![crate::work_week::LogPart::whole(path)],
+            );
             sessions.push(session);
         }
     }
@@ -587,6 +594,7 @@ pub fn scan_sessions(
     SessionScan {
         entries,
         all,
+        logs,
         ..Default::default()
     }
 }
