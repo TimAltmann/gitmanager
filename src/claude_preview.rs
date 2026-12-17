@@ -90,6 +90,12 @@ fn codex_message(v: &Value) -> Option<(PreviewRole, CodexSource, &Value)> {
     })
 }
 
+fn codex_media_marker(text: &str) -> bool {
+    matches!(text, "<image>" | "</image>" | "<audio>" | "</audio>")
+        || ((text.starts_with("<image name=") || text.starts_with("<audio name="))
+            && text.ends_with('>'))
+}
+
 fn codex_texts(role: PreviewRole, content: &Value) -> impl Iterator<Item = &str> {
     let parts = content
         .as_array()
@@ -101,10 +107,11 @@ fn codex_texts(role: PreviewRole, content: &Value) -> impl Iterator<Item = &str>
         .into_iter()
         .chain(parts)
         .map(str::trim)
+        .filter(|text| !text.is_empty())
         .filter(move |text| {
-            !(text.is_empty()
-                || (role == PreviewRole::User
-                    && [
+            role != PreviewRole::User
+                || !(codex_media_marker(text)
+                    || [
                         "<environment_context>",
                         "<permissions instructions>",
                         "<turn_aborted>",
@@ -113,7 +120,7 @@ fn codex_texts(role: PreviewRole, content: &Value) -> impl Iterator<Item = &str>
                         "<skill>",
                     ]
                     .iter()
-                    .any(|prefix| text.starts_with(prefix))))
+                    .any(|prefix| text.starts_with(prefix)))
         })
 }
 

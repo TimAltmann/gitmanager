@@ -56,8 +56,8 @@ pub struct AiSession {
     pub rollout: Option<PathBuf>,
     /// Claude-ID oder codex:<UUID>.
     pub id: String,
-    /// Startordner (erstes `cwd`); nur hier findet `claude --resume` die
-    /// Session. Git-Bash-Form (`/c/x`) als Windows-Pfad
+    /// Startordner (erstes `cwd`) zum Fortsetzen. Fehlt er bei Codex,
+    /// wird der aktuelle Arbeitsordner verwendet.
     pub cwd: String,
     /// Alle Arbeitsordner der Session, zuletzt benutzter zuerst (ohne
     /// Doppelte). Claude kann die Session in einem Ordner starten und dann in
@@ -414,8 +414,8 @@ pub(crate) fn work_dirs_in(bytes: &[u8]) -> Vec<String> {
 /// Ordnet jede Session dem Repo/Worktree zu: der zuletzt benutzte
 /// Arbeitsordner (`work_dirs`), der in einem Repo liegt und noch existiert;
 /// je Ordner gewinnt der längste passende Repo-Pfad (ganze
-/// Pfadkomponenten). Sessions ohne Treffer oder ohne Startordner (`exists`,
-/// nötig für `--resume`) fallen weg. Neueste zuerst.
+/// Pfadkomponenten). Nur Claude braucht zum Fortsetzen zwingend den
+/// ursprünglichen Startordner. Neueste zuerst.
 pub fn assign_to_repos(
     sessions: Vec<AiSession>,
     repos: &[RepoInfo],
@@ -427,17 +427,19 @@ pub fn assign_to_repos(
         let best = session
             .dirs()
             .iter()
-            .find_map(|d| matcher.repo_for(d).filter(|_| exists(d)));
-        let Some(i) = best else { continue };
-        if !exists(&session.cwd) {
-            continue;
-        }
+            .find_map(|d| matcher.repo_for(d).filter(|_| exists(d)).map(|i| (i, d)));
+        let Some((i, dir)) = best else { continue };
         let repo = &repos[i];
+        let codex = Provider::from_key(&session.id) == Provider::Codex;
         // Codex protokolliert den Branch nur für den Startordner.
-        if Provider::from_key(&session.id) == Provider::Codex
-            && !session.work_dirs.is_empty()
-            && matcher.repo_for(&session.cwd) != Some(i)
-        {
+        let moved = codex && dir != &session.cwd && matcher.repo_for(&session.cwd) != Some(i);
+        if dir != &session.cwd && !exists(&session.cwd) {
+            if !codex {
+                continue;
+            }
+            session.cwd = dir.clone();
+        }
+        if moved {
             session.git_branch = (!repo.branch.is_empty()).then(|| repo.branch.clone());
         }
         entries.push(SessionEntry {

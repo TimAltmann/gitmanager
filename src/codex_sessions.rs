@@ -62,6 +62,19 @@ pub(crate) fn is_compressed(path: &Path) -> bool {
         .is_some_and(|name| name.as_encoded_bytes().ends_with(b".jsonl.zst"))
 }
 
+/// Codex sortiert nach dem Zeitstempel im Namen und bei Gleichstand
+/// nach der UUIDv7 des Rollouts. Bis zum ersten Revert ist sie die Thread-ID.
+fn rollout_version(path: &Path) -> Option<(&str, &str)> {
+    let name = path.file_name()?.to_str()?;
+    let stem = name
+        .strip_suffix(".jsonl.zst")
+        .or_else(|| name.strip_suffix(".jsonl"))?;
+    let (timestamp, ids) = stem.strip_prefix("rollout-")?.split_at_checked(19)?;
+    let ids = ids.strip_prefix('-')?;
+    let (thread, rollout) = ids.split_once('_').unwrap_or((ids, ids));
+    (valid_id(thread) && valid_id(rollout)).then_some((timestamp, rollout))
+}
+
 /// Bei zstd ist kein Sprung ans Dateiende möglich. Nur die letzten
 /// `limit` Bytes behalten und melden, ob der Anfang abgeschnitten wurde.
 pub(crate) fn stream_tail(mut reader: impl Read, limit: u64) -> io::Result<(Vec<u8>, bool)> {
@@ -108,9 +121,19 @@ fn from_meta(meta: &Value, path: &Path, modified: SystemTime) -> Option<AiSessio
     let last_activity = modified
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
-    if meta["source"].get("subagent").is_some()
-        || meta["source"] == "subagent"
-        || meta["thread_source"] == "subagent"
+    // Codex INTERACTIVE_SESSION_SOURCES, dazu ältere Rollouts ohne Quelle.
+    let source = &meta["source"];
+    let interactive = source.is_null()
+        || matches!(
+            source.as_str(),
+            Some("cli" | "vscode" | "atlas" | "chatgpt")
+        )
+        || matches!(source["custom"].as_str(), Some("atlas" | "chatgpt"));
+    if !interactive
+        || matches!(
+            meta["thread_source"].as_str(),
+            Some("subagent" | "memory_consolidation" | "guardian_review")
+        )
     {
         return None;
     }
@@ -243,7 +266,6 @@ fn parse(path: &Path, modified: SystemTime, len: u64) -> io::Result<Option<AiSes
 pub fn merge(home: &Path, repos: &[RepoInfo], cache: &mut CodexCache, scan: &mut SessionScan) {
     let titles = titles(home);
     let mut old = std::mem::take(&mut cache.0);
-    let mut sessions = HashMap::<String, AiSession>::new();
     for file in walkdir::WalkDir::new(home.join("sessions"))
         .max_depth(4)
         .into_iter()
@@ -277,9 +299,27 @@ pub fn merge(home: &Path, repos: &[RepoInfo], cache: &mut CodexCache, scan: &mut
                 session,
             }
         };
-        let session = entry.session.clone();
         cache.0.insert(path.to_owned(), entry);
-        let Some(mut s) = session else { continue };
+    }
+
+    let mut latest = HashMap::new();
+    for (path, entry) in &cache.0 {
+        let Some(s) = &entry.session else { continue };
+        // Erst die Version wählen, nur innerhalb derselben Version die
+        // vom Writer fortschreibbare, unkomprimierte Datei bevorzugen.
+        let priority = (
+            rollout_version(path),
+            !is_compressed(path),
+            entry.modified,
+            path,
+        );
+        if latest.get(&s.id).is_none_or(|(prev, _)| priority > *prev) {
+            latest.insert(&s.id, (priority, s));
+        }
+    }
+    let mut sessions = Vec::with_capacity(latest.len());
+    for (_, session) in latest.into_values() {
+        let mut s = session.clone();
         if let Some(title) = titles.get(&s.id) {
             s.title.clone_from(title);
         }
@@ -289,26 +329,9 @@ pub fn merge(home: &Path, repos: &[RepoInfo], cache: &mut CodexCache, scan: &mut
         if s.last_prompt.as_ref() == Some(&s.title) {
             s.last_prompt = None;
         }
-        // Während der Umstellung können beide Dateien existieren.
-        // Der Writer kann nur die unkomprimierte Datei fortschreiben.
-        let priority = |session: &AiSession| {
-            (
-                !session.rollout.as_deref().is_some_and(is_compressed),
-                session.last_activity,
-            )
-        };
-        if sessions
-            .get(&s.id)
-            .is_none_or(|prev| priority(prev) < priority(&s))
-        {
-            sessions.insert(s.id.clone(), s);
-        }
+        sessions.push(s);
     }
-    let entries = assign_to_repos(
-        sessions.into_values().collect(),
-        &session_targets(repos),
-        |p| Path::new(p).is_dir(),
-    );
+    let entries = assign_to_repos(sessions, &session_targets(repos), |p| Path::new(p).is_dir());
     scan.entries.extend(entries);
     scan.entries
         .sort_by_key(|e| std::cmp::Reverse(e.session.last_activity));
@@ -428,6 +451,125 @@ mod tests {
             assert!(pending[0].branch.is_none());
             fs::remove_file(path).unwrap();
         }
+    }
+
+    #[test]
+    fn held_session_survives_removal_of_the_original_worktree() {
+        use crate::codex_live::{Snapshot, Targets};
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("sessions");
+        let locks = home.path().join("thread-writer-locks");
+        let repo = home.path().join("main");
+        let current = repo.join("src");
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(&locks).unwrap();
+        fs::create_dir_all(&current).unwrap();
+        let lock = File::create(locks.join(format!("{ID}.lock"))).unwrap();
+        lock.lock().unwrap();
+        let meta = json!({"type":"session_meta","payload":{
+            "id":ID,"cwd":home.path().join("gone"),"git":{"branch":"gone"}}});
+        let turn = json!({"type":"turn_context","payload":{"cwd":current}});
+        fs::write(
+            dir.join("rollout.jsonl"),
+            format!("{meta}\n{turn}\n{}\n", message("user", "Next")),
+        )
+        .unwrap();
+        let repos = [RepoInfo::new(repo.clone(), "main".into(), false, false)];
+        let mut scan = SessionScan::default();
+        merge(home.path(), &repos, &mut CodexCache::default(), &mut scan);
+        assert_eq!(scan.entries[0].repo_path, repo);
+        assert_eq!(Path::new(&scan.entries[0].session.cwd), current);
+        assert_eq!(scan.entries[0].session.git_branch.as_deref(), Some("main"));
+        let snapshot = Snapshot::default()
+            .poll(home.path(), &Targets::from_scan(&scan))
+            .unwrap();
+        assert_eq!(Path::new(&snapshot.live[0].cwd), current);
+        assert!(!snapshot.needs_discovery());
+    }
+
+    #[test]
+    fn revert_selects_by_filename_time_then_rollout_id_before_compression() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("sessions");
+        fs::create_dir(&dir).unwrap();
+        let repos = [RepoInfo::new(
+            home.path().to_owned(),
+            "main".into(),
+            false,
+            false,
+        )];
+        let write = |name: &str, title: &str| {
+            let path = dir.join(name);
+            let meta = json!({"type":"session_meta","payload":{"id":ID,"cwd":home.path()}});
+            let raw = format!("{meta}\n{}", message("user", title));
+            let bytes = if is_compressed(&path) {
+                zstd::encode_all(raw.as_bytes(), 1).unwrap()
+            } else {
+                raw.into_bytes()
+            };
+            fs::write(&path, bytes).unwrap();
+            File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH)
+                .unwrap();
+            path
+        };
+        let older = "019b1122-aabb-7ccd-8eff-000011112223";
+        let newer = "019b1122-aabb-7ccd-8eff-000011112224";
+        let prefix = format!("rollout-2026-12-17T10-00-00-{ID}");
+        write(&format!("{prefix}.jsonl"), "original");
+        write(&format!("{prefix}_{older}.jsonl"), "first");
+        let compressed = write(&format!("{prefix}_{newer}.jsonl.zst"), "second");
+        let mut cache = CodexCache::default();
+        let mut check = |path: &Path, title: &str| {
+            let mut scan = SessionScan::default();
+            merge(home.path(), &repos, &mut cache, &mut scan);
+            assert_eq!(scan.entries.len(), 1);
+            let s = &scan.entries[0].session;
+            assert_eq!(s.rollout.as_deref(), Some(path));
+            assert_eq!(s.title, title);
+        };
+        check(&compressed, "second");
+        let plain = write(&format!("{prefix}_{newer}.jsonl"), "active");
+        check(&plain, "active");
+        // Der Zeitstempel hat auch vor einer größeren Rollout-ID Vorrang.
+        let later = write(
+            &format!(
+                "rollout-2026-12-17T10-00-01-{ID}_019b1122-aabb-7ccd-8eff-000011112220.jsonl.zst"
+            ),
+            "later",
+        );
+        check(&later, "later");
+    }
+
+    #[test]
+    fn media_markers_are_neither_prompts_nor_preview_text() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("rollout.jsonl");
+        let meta = json!({"type":"session_meta","payload":{"id":ID,"cwd":temp.path()}});
+        let input = |text: &str| json!({"type":"input_text","text":text});
+        let user = json!({"type":"response_item","payload":{"role":"user","type":"message","content":[
+            input("<image>"), {"type":"input_image"}, input("</image>"),
+            input("First"), input("<image name=[Image #2] path=\"x.png\">"),
+            {"type":"input_image"}, input("</image>"),
+            input("<audio>"), {"type":"input_audio"}, input("</audio>"),
+            input("<image> erklären"), input("<audio name=[Audio #2] path=\"x.wav\">"),
+            {"type":"input_audio"}, input("</audio>")
+        ]}});
+        let raw = format!("{meta}\n{user}\n");
+        fs::write(&path, &raw).unwrap();
+        let session = parse(&path, SystemTime::now(), raw.len() as u64)
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.title, "First");
+        assert_eq!(session.last_prompt.as_deref(), Some("<image> erklären"));
+        let preview = parse_preview(raw.as_bytes(), false, 10);
+        assert_eq!(
+            preview.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(),
+            ["First", "<image> erklären"]
+        );
     }
 
     #[test]
@@ -656,11 +798,16 @@ mod tests {
     }
 
     #[test]
-    fn codex_omits_subagents_and_invalid_ids() {
+    fn codex_omits_background_sources_and_invalid_ids() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("test.jsonl");
         for (id, source) in [
             (ID, json!({"subagent":{"thread_spawn":{}}})),
+            (ID, json!("subagent")),
+            (ID, json!("exec")),
+            (ID, json!("mcp")),
+            (ID, json!({"internal":"memory_consolidation"})),
+            (ID, json!({"internal":"guardian"})),
             ("bad id", json!("cli")),
         ] {
             let meta = json!({"type":"session_meta","payload":{"cwd":temp.path(),"id":id,"source":source}});
@@ -669,6 +816,19 @@ mod tests {
             assert!(parse(&path, file.modified().unwrap(), file.len())
                 .unwrap()
                 .is_none());
+        }
+        for source in [
+            json!("cli"),
+            json!("vscode"),
+            json!({"custom":"atlas"}),
+            json!({"custom":"chatgpt"}),
+        ] {
+            let mut meta = json!({"cwd":temp.path(),"id":ID,"source":source});
+            assert!(from_meta(&meta, &path, SystemTime::now()).is_some());
+            for kind in ["subagent", "guardian_review", "memory_consolidation"] {
+                meta["thread_source"] = json!(kind);
+                assert!(from_meta(&meta, &path, SystemTime::now()).is_none());
+            }
         }
     }
 

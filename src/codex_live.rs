@@ -7,7 +7,7 @@ use crate::gitlab::time::parse_rfc3339;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
@@ -102,6 +102,7 @@ impl Targets {
 
 #[derive(Clone, Default)]
 struct Cursor {
+    path: PathBuf,
     offset: u64,
     cwd: Option<String>,
     status: Option<LiveStatus>,
@@ -153,22 +154,27 @@ impl Cursor {
         const LIMIT: u64 = 8 * 1024 * 1024;
         let mut file = File::open(path)?;
         let len = file.metadata()?.len();
-        if self.offset > len || len - self.offset > LIMIT {
-            *self = Self::default();
-            self.offset = len.saturating_sub(LIMIT);
+        if self.path != path || self.offset > len {
+            *self = Self {
+                path: path.to_owned(),
+                offset: len.saturating_sub(LIMIT),
+                ..Self::default()
+            };
         }
         if self.offset == len {
             return Ok(());
         }
         file.seek(SeekFrom::Start(self.offset))?;
-        let mut buf = Vec::new();
-        file.take(len - self.offset).read_to_end(&mut buf)?;
-        for line in buf.split_inclusive(|&b| b == b'\n') {
+        let mut reader = BufReader::new(file.take(len - self.offset));
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            reader.read_until(b'\n', &mut line)?;
             if !line.ends_with(b"\n") {
                 break;
             }
             self.offset += line.len() as u64;
-            if let Ok(v) = serde_json::from_slice(line) {
+            if let Ok(v) = serde_json::from_slice(&line) {
                 self.event(&v);
             }
         }
@@ -329,6 +335,75 @@ mod tests {
         let closed = poll(&complete);
         assert!(closed.live.is_empty());
         assert!(closed.changed(&complete));
+    }
+
+    #[test]
+    fn switching_rollouts_resets_even_at_the_same_length() {
+        let home = tempfile::tempdir().unwrap();
+        let first = home.path().join("first.jsonl");
+        let next = home.path().join("next.jsonl");
+        let cwd = json!({"type":"turn_context","payload":{"cwd":"old"}});
+        let question = json!({"type":"response_item","payload":{
+            "type":"function_call","name":"request_user_input","call_id":"q"}});
+        let old = format!("{cwd}\n{question}\n");
+        let done = json!({"type":"event_msg","payload":{"type":"task_complete"}}).to_string();
+        std::fs::write(&first, &old).unwrap();
+        std::fs::write(&next, format!("{done:width$}\n", width = old.len() - 1)).unwrap();
+
+        let mut cursor = Cursor::default();
+        cursor.update(&first).unwrap();
+        assert_eq!(cursor.status, Some(LiveStatus::Waiting));
+        let offset = cursor.offset;
+        cursor.update(&next).unwrap();
+        assert_eq!(cursor.offset, offset);
+        assert_eq!(cursor.status, Some(LiveStatus::Idle));
+        assert_eq!(cursor.cwd, None);
+        assert_eq!(cursor.question, None);
+    }
+
+    #[test]
+    fn large_appends_preserve_state_and_read_events_before_the_tail() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let mut cursor = Cursor::default();
+        let path = file.path().to_owned();
+        writeln!(
+            file,
+            "{}",
+            json!({"type":"turn_context","payload":{"cwd":"repo"}})
+        )
+        .unwrap();
+        writeln!(
+            file,
+            "{}",
+            json!({"type":"event_msg","payload":{"type":"task_started"}})
+        )
+        .unwrap();
+        cursor.update(&path).unwrap();
+        assert_eq!(cursor.status, Some(LiveStatus::Busy));
+
+        let question = json!({"type":"response_item","timestamp":"2026-12-17T01:00:00Z",
+            "payload":{"type":"function_call","name":"request_user_input","call_id":"q"}});
+        writeln!(file, "{question}").unwrap();
+        let large = "x".repeat(8 * 1024 * 1024);
+        writeln!(file, r#"{{"data":"{large}"}}"#).unwrap();
+        cursor.update(&path).unwrap();
+        assert_eq!(cursor.status, Some(LiveStatus::Waiting));
+        assert!(cursor.since > 0);
+        let since = cursor.since;
+        writeln!(file, r#"{{"data":"{large}"}}"#).unwrap();
+        cursor.update(&path).unwrap();
+        assert_eq!(cursor.status, Some(LiveStatus::Waiting));
+        assert_eq!(cursor.since, since);
+        assert_eq!(cursor.cwd.as_deref(), Some("repo"));
+        writeln!(
+            file,
+            "{}",
+            json!({"type":"response_item","payload":{
+            "type":"function_call_output","call_id":"q"}})
+        )
+        .unwrap();
+        cursor.update(&path).unwrap();
+        assert_eq!(cursor.status, Some(LiveStatus::Busy));
     }
 
     #[test]
