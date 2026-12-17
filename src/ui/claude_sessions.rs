@@ -29,8 +29,8 @@ use crate::ui::icons::{
 /// Was der Nutzer in der Ansicht ausgelöst hat.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ClaudeSessionActions {
-    /// (Ordner, Session-ID) fortsetzen
-    pub resume: Option<(String, String)>,
+    /// Startordner zum Fortsetzen, zugeordnetes Repo für die Nutzung.
+    pub resume: Option<SessionEntry>,
     /// Terminal der laufenden Instanz (PID) nach vorne holen
     pub focus: Option<u32>,
     /// Terminal einer offenen Codex-Session über die Session-ID suchen.
@@ -609,7 +609,7 @@ fn show_session_card(
         |ui| show_preview(ui, preview, lang, provider),
     );
     if button_clicked || (card_clicked && !star_clicked && actions.toggle_preview.is_none()) {
-        actions.resume = Some((session.cwd.clone(), session.id.clone()));
+        actions.resume = Some(entry.clone());
     }
 }
 
@@ -1160,10 +1160,7 @@ mod tests {
         assert!(!card.hovered(), "Karte verdeckt den Button");
 
         let (_, actions) = run_ui(card_id(&e), on_button, true, draw);
-        assert_eq!(
-            actions.resume,
-            Some((e.session.cwd.clone(), e.session.id.clone()))
-        );
+        assert_eq!(actions.resume, Some(e.clone()));
     }
 
     /// Zeichnet `draw` mit AccessKit; klickt im 4. Frame auf das Element mit
@@ -1278,10 +1275,7 @@ mod tests {
         let (_, actions) = run_ui(card_id(&e), on_body, true, |ui, a| {
             show_session_card(ui, &e, &de_config(), 10, Preview::Collapsed, a);
         });
-        assert_eq!(
-            actions.resume,
-            Some((e.session.cwd.clone(), e.session.id.clone()))
-        );
+        assert_eq!(actions.resume, Some(e.clone()));
         assert_eq!(actions.focus, None);
     }
 

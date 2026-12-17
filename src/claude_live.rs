@@ -256,22 +256,16 @@ impl<T: Copy, S: FnMut(usize, T)> Drop for Restore<T, S> {
     }
 }
 
-/// Windows FILETIME in 100-ns-Schritten. Ein Codex-TUI legt seine
-/// Sperre kurz nach dem Start an. Bei mehreren Kandidaten nicht raten.
+/// Nur der vom Restart Manager für genau diese Datei gemeldete Prozess
+/// kommt infrage. Die Startzeit schützt vor wiederverwendeten PIDs.
 #[cfg(any(windows, test))]
-fn codex_pid(created: u64, processes: &[(u32, u64)]) -> Option<u32> {
-    let mut matching = processes.iter().filter(|(_, start)| {
-        created
-            .checked_sub(*start)
-            .is_some_and(|age| age <= 20_000_000)
-    });
-    let pid = matching.next()?.0;
-    matching.next().is_none().then_some(pid)
+fn codex_pid(owner: (u32, u64), processes: &[(u32, u64)]) -> Option<u32> {
+    processes.contains(&owner).then_some(owner.0)
 }
 
 #[cfg(windows)]
-pub(crate) fn codex_window(created: u64) -> Option<isize> {
-    win::codex_window(created)
+pub(crate) fn codex_window(lock: &Path) -> Option<isize> {
+    win::codex_window(lock)
 }
 
 #[cfg(windows)]
@@ -339,6 +333,12 @@ pub fn build_open(live: &[LiveSession], scan: &SessionScan) -> Vec<OpenSession> 
             let session = entry
                 .map(|e| &e.session)
                 .or_else(|| scan.all.get(&l.session_id));
+            // Bis zum nächsten Scan Git im neuen Codex-Ordner prüfen.
+            // Das bisher zugeordnete Repo kann ein anderer Worktree sein.
+            let moved = session.is_some_and(|s| {
+                s.rollout.is_some() && s.work_dirs.first().unwrap_or(&s.cwd) != &l.cwd
+            });
+            let entry = entry.filter(|_| !moved);
             let folder = folder_name(&l.cwd);
             OpenSession {
                 title: session
@@ -349,7 +349,9 @@ pub fn build_open(live: &[LiveSession], scan: &SessionScan) -> Vec<OpenSession> 
                 repo_path: entry.map(|e| e.repo_path.clone()),
                 profile_path: None,
                 dirty: None,
-                branch: session.and_then(|s| s.git_branch.clone()),
+                branch: session
+                    .filter(|_| !moved)
+                    .and_then(|s| s.git_branch.clone()),
                 last_prompt: session.and_then(|s| s.last_prompt.clone()),
                 live: l.clone(),
             }
@@ -465,7 +467,51 @@ mod win {
         parents
     }
 
-    pub(super) fn codex_window(created: u64) -> Option<isize> {
+    /// Ausschließlich abfragen. Bei mehreren Benutzern der Datei reicht
+    /// der Platz für einen Eintrag absichtlich nicht und die Abfrage scheitert.
+    fn sole_file_user(path: &std::path::Path) -> Option<(u32, u64)> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::System::RestartManager::{
+            RmEndSession, RmGetList, RmRegisterResources, RmStartSession, CCH_RM_SESSION_KEY,
+            RM_PROCESS_INFO,
+        };
+
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut key = [0u16; CCH_RM_SESSION_KEY as usize + 1];
+        let mut handle = 0;
+        // SAFETY: Pfad und Schlüssel sind ausreichend große, nullterminierte
+        // Puffer. Die Sitzung wird auf allen Pfaden wieder geschlossen.
+        unsafe {
+            if RmStartSession(&mut handle, 0, key.as_mut_ptr()) != ERROR_SUCCESS {
+                return None;
+            }
+            let mut info: RM_PROCESS_INFO = std::mem::zeroed();
+            let (mut needed, mut count, mut reasons) = (0, 1, 0);
+            let unique = RmRegisterResources(
+                handle,
+                1,
+                &wide.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+            ) == ERROR_SUCCESS
+                && RmGetList(handle, &mut needed, &mut count, &mut info, &mut reasons)
+                    == ERROR_SUCCESS
+                && count == 1
+                && reasons == 0;
+            RmEndSession(handle);
+            let start = info.Process.ProcessStartTime;
+            unique.then_some((
+                info.Process.dwProcessId,
+                (u64::from(start.dwHighDateTime) << 32) | u64::from(start.dwLowDateTime),
+            ))
+        }
+    }
+
+    pub(super) fn codex_window(lock: &std::path::Path) -> Option<isize> {
+        let owner = sole_file_user(lock)?;
         let mut processes = Vec::new();
         for_each_process(|entry| {
             let end = entry
@@ -484,7 +530,9 @@ mod win {
             }
         });
         // Kein Rückgriff auf das Fenster eines Elternprozesses (z.B. Editor).
-        console_window_of(super::codex_pid(created, &processes)?)
+        let hwnd = console_window_of(super::codex_pid(owner, &processes)?)?;
+        // Auch während der Fenstersuche kann die Session neu geöffnet werden.
+        (sole_file_user(lock)? == owner).then_some(hwnd)
     }
 
     unsafe extern "system" fn collect_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -581,17 +629,12 @@ mod tests {
     }
 
     #[test]
-    fn codex_focus_requires_one_recent_process_started_before_lock() {
-        let created = 100_000_000;
-        assert_eq!(
-            codex_pid(created, &[(1, 0), (2, 95_000_000), (3, created + 1)]),
-            Some(2)
-        );
-        assert_eq!(
-            codex_pid(created, &[(1, 94_000_000), (2, 95_000_000)]),
-            None
-        );
-        assert_eq!(codex_pid(created, &[(1, 0), (2, created + 1)]), None);
+    fn codex_focus_requires_the_current_file_user_even_after_resume() {
+        let original_neighbor = (1, 95_000_000);
+        let resumed = (3, 900_000_000);
+        assert_eq!(codex_pid(resumed, &[original_neighbor]), None);
+        assert_eq!(codex_pid(resumed, &[(3, 900_000_001)]), None);
+        assert_eq!(codex_pid(resumed, &[original_neighbor, resumed]), Some(3));
     }
 
     #[test]

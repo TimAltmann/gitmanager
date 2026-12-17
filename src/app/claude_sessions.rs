@@ -690,10 +690,15 @@ impl MyApp {
             self.config.toggle_favorite_session(&id);
             self.save_config();
         }
-        if let Some((cwd, id)) = actions.resume {
-            let agent_id = Provider::from_key(&id).agent_id();
+        if let Some(entry) = actions.resume {
+            self.record_usage(&entry.repo_path, super::UsageType::Open);
+            let session = entry.session;
+            let agent_id = Provider::from_key(&session.id).agent_id();
             let profile = self.config.agents.iter().find(|a| a.id == agent_id);
-            self.spawn_agent(resume_profile(profile, &id), Path::new(&cwd));
+            self.spawn_agent(
+                resume_profile(profile, &session.id),
+                Path::new(&session.cwd),
+            );
         }
         if let Some((base, relative)) = actions.toggle_favorite_solution {
             self.config.toggle_favorite_solution(&base, &relative);
@@ -1231,6 +1236,25 @@ mod tests {
         let next = check_preview(id, first.file, first.stamp, true);
         assert_eq!(first.stamp.unwrap().0, next.stamp.unwrap().0);
         assert_eq!(next.items.unwrap()[0].text, "New");
+    }
+
+    #[test]
+    fn codex_resume_records_the_assigned_worktree_once() {
+        let mut app = test_app();
+        let mut session = entry("codex:019b1122-aabb-7ccd-8eff-000011112222");
+        session.repo_path = PathBuf::from("worktree");
+        session.is_worktree = true;
+        let key = crate::config::AppConfig::repo_state_key(&session.repo_path);
+        let start = crate::config::AppConfig::repo_state_key(Path::new(&session.session.cwd));
+        app.apply_claude_actions(ClaudeSessionActions {
+            resume: Some(session),
+            ..Default::default()
+        });
+        let usage = &app.config.repo_usage[&key];
+        assert_eq!(usage.open_count, 1);
+        assert!(usage.last_opened.is_some());
+        assert!(!app.config.repo_usage.contains_key(&start));
+        assert!(app.config_save_pending);
     }
 
     #[test]

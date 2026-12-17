@@ -54,39 +54,101 @@ pub fn read_preview(path: &Path, max: usize) -> std::io::Result<Vec<PreviewItem>
     Ok(parse_preview(&buf, start > 0, max))
 }
 
-/// Pro Turn jede Event/Response-Paarung einmal zählen. Der erste
-/// Eintrag bestimmt die Position, auch bei dazwischenliegenden Tools.
-/// Vor dem Kürzen vergleichen, damit unterschiedliche Enden zählen.
+#[derive(Clone, Copy)]
+enum CodexSource {
+    Event,
+    Completed,
+    Response,
+}
+
+/// Dieselbe Textauswahl für Vorschau und Session-Titel.
+fn codex_message(v: &Value) -> Option<(PreviewRole, CodexSource, &Value)> {
+    use CodexSource::*;
+    use PreviewRole::*;
+    let p = &v["payload"];
+    Some(match (v["type"].as_str()?, p["type"].as_str()?) {
+        ("event_msg", "user_message") => (User, Event, &p["message"]),
+        ("event_msg", "agent_message") => (Assistant, Event, &p["message"]),
+        ("event_msg", "item_completed") => {
+            let item = &p["item"];
+            let role = match item["type"].as_str()? {
+                "UserMessage" => User,
+                "AgentMessage" => Assistant,
+                _ => return None,
+            };
+            (role, Completed, &item["content"])
+        }
+        ("response_item", "message") => {
+            let role = match p["role"].as_str()? {
+                "user" => User,
+                "assistant" => Assistant,
+                _ => return None,
+            };
+            (role, Response, &p["content"])
+        }
+        _ => return None,
+    })
+}
+
+fn codex_texts(role: PreviewRole, content: &Value) -> impl Iterator<Item = &str> {
+    let parts = content
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part.as_str().or_else(|| part["text"].as_str()));
+    content
+        .as_str()
+        .into_iter()
+        .chain(parts)
+        .map(str::trim)
+        .filter(move |text| {
+            !(text.is_empty()
+                || (role == PreviewRole::User
+                    && [
+                        "<environment_context>",
+                        "<permissions instructions>",
+                        "<turn_aborted>",
+                        "# AGENTS.md instructions",
+                        "<collaboration_mode>",
+                        "<skill>",
+                    ]
+                    .iter()
+                    .any(|prefix| text.starts_with(prefix))))
+        })
+}
+
+/// Pro Turn zählt die höchste Anzahl je Quelle. Die erste Darstellung
+/// bestimmt die Position, auch bei dazwischenliegenden Tools. Vor dem
+/// Kürzen vergleichen, damit unterschiedliche Enden zählen.
 #[derive(Default)]
-struct CodexMessages {
-    unmatched: HashMap<(PreviewRole, String), i32>,
+pub(crate) struct CodexMessages {
+    counts: HashMap<(PreviewRole, String), [usize; 3]>,
 }
 
 impl CodexMessages {
-    fn push(&mut self, items: &mut Vec<PreviewItem>, role: PreviewRole, text: &str, event: bool) {
-        let text = text.trim();
-        if text.is_empty()
-            || (role == PreviewRole::User
-                && [
-                    "<environment_context>",
-                    "<permissions instructions>",
-                    "<turn_aborted>",
-                    "# AGENTS.md instructions",
-                    "<collaboration_mode>",
-                    "<skill>",
-                ]
-                .iter()
-                .any(|prefix| text.starts_with(prefix)))
-        {
-            return;
+    pub(crate) fn push(&mut self, items: &mut Vec<PreviewItem>, v: &Value) {
+        let p = &v["payload"];
+        match (v["type"].as_str(), p["type"].as_str()) {
+            (Some("event_msg"), Some("turn_started" | "task_started")) => self.counts.clear(),
+            (Some("response_item"), Some("function_call" | "custom_tool_call")) => {
+                if let Some(name) = p["name"].as_str() {
+                    items.push(item(PreviewRole::Tool, name));
+                }
+            }
+            _ => {
+                let Some((role, source, content)) = codex_message(v) else {
+                    return;
+                };
+                for text in codex_texts(role, content) {
+                    let counts = self.counts.entry((role, text.to_owned())).or_default();
+                    let index = source as usize;
+                    if counts.iter().all(|n| *n <= counts[index]) {
+                        items.push(item(role, text));
+                    }
+                    counts[index] += 1;
+                }
+            }
         }
-        // Positiv: noch offene Events, negativ: noch offene Responses.
-        let balance = self.unmatched.entry((role, text.to_owned())).or_default();
-        let delta = if event { 1 } else { -1 };
-        if *balance == 0 || balance.signum() == delta {
-            items.push(item(role, text));
-        }
-        *balance += delta;
     }
 }
 
@@ -105,45 +167,7 @@ pub fn parse_preview(bytes: &[u8], cut: bool, max: usize) -> Vec<PreviewItem> {
             continue;
         }
         match v.get("type").and_then(Value::as_str) {
-            // Codex kann dieselbe Nachricht als Event und Response speichern.
-            Some("event_msg") => {
-                let p = &v["payload"];
-                let role = match p["type"].as_str() {
-                    Some("turn_started" | "task_started") => {
-                        codex.unmatched.clear();
-                        continue;
-                    }
-                    Some("user_message") => PreviewRole::User,
-                    Some("agent_message") => PreviewRole::Assistant,
-                    _ => continue,
-                };
-                if let Some(t) = p["message"].as_str() {
-                    codex.push(&mut items, role, t, true);
-                }
-            }
-            Some("response_item") => {
-                let p = &v["payload"];
-                match p["type"].as_str() {
-                    Some("message") => {
-                        let role = match p["role"].as_str() {
-                            Some("user") => PreviewRole::User,
-                            Some("assistant") => PreviewRole::Assistant,
-                            _ => continue,
-                        };
-                        for part in p["content"].as_array().into_iter().flatten() {
-                            if let Some(t) = part["text"].as_str() {
-                                codex.push(&mut items, role, t, false);
-                            }
-                        }
-                    }
-                    Some("function_call" | "custom_tool_call") => {
-                        if let Some(name) = p["name"].as_str() {
-                            items.push(item(PreviewRole::Tool, name));
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            Some("event_msg" | "response_item") => codex.push(&mut items, &v),
             Some("user") => {
                 if let Some(t) = user_text(&v) {
                     items.push(item(PreviewRole::User, &t));

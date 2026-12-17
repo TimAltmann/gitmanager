@@ -423,7 +423,7 @@ pub fn assign_to_repos(
 ) -> Vec<SessionEntry> {
     let matcher = RepoMatcher::new(repos);
     let mut entries = Vec::new();
-    for session in sessions {
+    for mut session in sessions {
         let best = session
             .dirs()
             .iter()
@@ -433,6 +433,13 @@ pub fn assign_to_repos(
             continue;
         }
         let repo = &repos[i];
+        // Codex protokolliert den Branch nur für den Startordner.
+        if Provider::from_key(&session.id) == Provider::Codex
+            && !session.work_dirs.is_empty()
+            && matcher.repo_for(&session.cwd) != Some(i)
+        {
+            session.git_branch = (!repo.branch.is_empty()).then(|| repo.branch.clone());
+        }
         entries.push(SessionEntry {
             session,
             repo_path: repo.path.clone(),

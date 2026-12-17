@@ -1,15 +1,14 @@
 //! Lokale Codex-Rollouts. Der optionale Namensindex enthält keine
-//! Projektpfade. Maßgeblich für die Zuordnung ist session_meta.cwd.
-use crate::claude_preview::{parse_preview, PreviewRole};
+//! Projektpfade. Der letzte turn_context bestimmt den Arbeitsordner.
+use crate::claude_preview::{CodexMessages, PreviewRole};
 use crate::claude_sessions::{
-    assign_to_repos, native_path, read_session_parts, session_targets, AiSession, SessionScan,
-    HEAD_BYTES, TAIL_BYTES,
+    assign_to_repos, native_path, session_targets, AiSession, SessionScan, HEAD_BYTES, TAIL_BYTES,
 };
 use crate::git::RepoInfo;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -82,51 +81,33 @@ pub(crate) fn stream_tail(mut reader: impl Read, limit: u64) -> io::Result<(Vec<
 
 /// Nur der Beginn der Metadaten muss im Kopf liegen. Insbesondere die
 /// Werkzeugdefinitionen können die Zeile weit über HEAD_BYTES verlängern.
-fn read_meta(reader: &mut impl BufRead) -> Option<(Value, u64)> {
+fn read_meta(
+    reader: &mut impl BufRead,
+    path: &Path,
+    modified: SystemTime,
+) -> io::Result<Option<AiSession>> {
     let mut bytes = 0;
     let mut line = Vec::new();
     while bytes < HEAD_BYTES {
         line.clear();
-        let n = reader.read_until(b'\n', &mut line).ok()?;
+        let n = reader.read_until(b'\n', &mut line)?;
         if n == 0 {
             break;
         }
         bytes += n as u64;
         if let Ok(v) = serde_json::from_slice::<Value>(&line) {
             if v["type"] == "session_meta" {
-                return Some((v, bytes));
+                return Ok(from_meta(&v["payload"], path, modified));
             }
         }
     }
-    None
+    Ok(None)
 }
 
-fn parse(path: &Path, modified: SystemTime, len: u64) -> Option<AiSession> {
-    let file = File::open(path).ok()?;
-    let (v, head, tail) = if is_compressed(path) {
-        let mut reader = BufReader::new(zstd::Decoder::new(file).ok()?);
-        let (v, _) = read_meta(&mut reader)?;
-        let mut head = Vec::new();
-        reader
-            .by_ref()
-            .take(HEAD_BYTES)
-            .read_to_end(&mut head)
-            .ok()?;
-        let (mut tail, cut) = stream_tail(reader, TAIL_BYTES).ok()?;
-        if !cut {
-            head.append(&mut tail);
-        }
-        (v, head, tail)
-    } else {
-        let mut reader = BufReader::new(file);
-        let (v, offset) = read_meta(&mut reader)?;
-        let (head, tail) = read_session_parts(reader, len.saturating_sub(offset))?;
-        (v, head, tail)
-    };
+fn from_meta(meta: &Value, path: &Path, modified: SystemTime) -> Option<AiSession> {
     let last_activity = modified
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
-    let meta = &v["payload"];
     if meta["source"].get("subagent").is_some()
         || meta["source"] == "subagent"
         || meta["thread_source"] == "subagent"
@@ -143,25 +124,118 @@ fn parse(path: &Path, modified: SystemTime, len: u64) -> Option<AiSession> {
     if cwd.is_empty() {
         return None;
     }
-    let mut prompts = parse_preview(&head, false, usize::MAX)
-        .into_iter()
-        .chain(parse_preview(&tail, true, usize::MAX))
-        .filter(|item| item.role == PreviewRole::User)
-        .map(|item| item.text);
-    let title = prompts.next().unwrap_or_default();
-    let last_prompt = prompts
-        .next_back()
-        .or_else(|| (!title.is_empty()).then(|| title.clone()));
     Some(AiSession {
         id: format!("codex:{id}"),
         rollout: Some(path.to_owned()),
         cwd,
         work_dirs: Vec::new(),
-        title,
-        last_prompt,
+        title: String::new(),
+        last_prompt: None,
         git_branch: meta["git"]["branch"].as_str().map(str::to_owned),
         last_activity,
     })
+}
+
+pub(crate) fn turn_cwd(v: &Value) -> Option<String> {
+    if v["type"] != "turn_context" {
+        return None;
+    }
+    let cwd = v["payload"]["cwd"].as_str()?;
+    (!cwd.trim().is_empty()).then(|| native_path(cwd))
+}
+
+/// Nur relevante Zeilen dekodieren. Insbesondere Werkzeugausgaben können
+/// sehr groß sein. Auch Prompts über eine Stichprobengrenze hinweg zählen.
+fn read_turns(
+    mut reader: impl BufRead,
+    session: &mut AiSession,
+    first_only: bool,
+) -> io::Result<()> {
+    let mut messages = CodexMessages::default();
+    let mut items = Vec::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            return Ok(());
+        }
+        let Ok(raw) = std::str::from_utf8(&line) else {
+            continue;
+        };
+        if ![
+            r#""turn_context""#,
+            r#""user""#,
+            r#""user_message""#,
+            r#""UserMessage""#,
+            r#""turn_started""#,
+            r#""task_started""#,
+        ]
+        .iter()
+        .any(|key| raw.contains(key))
+        {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(raw) else {
+            continue;
+        };
+        if !first_only {
+            if let Some(cwd) = turn_cwd(&v) {
+                session.work_dirs = vec![cwd];
+            }
+        }
+        messages.push(&mut items, &v);
+        for prompt in items
+            .drain(..)
+            .filter(|item| item.role == PreviewRole::User)
+        {
+            if first_only {
+                session.title = prompt.text;
+                return Ok(());
+            }
+            if session.title.is_empty() {
+                session.title.clone_from(&prompt.text);
+            }
+            session.last_prompt = Some(prompt.text);
+        }
+    }
+}
+
+fn parse(path: &Path, modified: SystemTime, len: u64) -> io::Result<Option<AiSession>> {
+    let file = File::open(path)?;
+    if is_compressed(path) {
+        let mut reader = BufReader::new(zstd::Decoder::new(file)?);
+        let Some(mut session) = read_meta(&mut reader, path, modified)? else {
+            return Ok(None);
+        };
+        read_turns(reader, &mut session, false)?;
+        return Ok(Some(session));
+    }
+
+    let mut reader = BufReader::new(file);
+    let Some(mut session) = read_meta(&mut reader, path, modified)? else {
+        return Ok(None);
+    };
+    let start = reader.stream_position()?;
+    // Bei langen Rollouts das Fenster am Ende vergrößern, bis es den
+    // letzten Turn enthält. Dann vorne nur bis zur ersten Frage lesen.
+    let remaining = len.saturating_sub(start);
+    let mut window = TAIL_BYTES;
+    let mut have_last_turn = false;
+    while remaining.saturating_sub(HEAD_BYTES) > window {
+        reader.seek(SeekFrom::Start(len - window))?;
+        let mut tail = reader.by_ref().take(window);
+        tail.skip_until(b'\n')?;
+        read_turns(tail, &mut session, false)?;
+        session.title.clear();
+        if session.last_prompt.is_some() && !session.work_dirs.is_empty() {
+            have_last_turn = true;
+            break;
+        }
+        window = window.saturating_mul(4);
+    }
+    reader.seek(SeekFrom::Start(start))?;
+    read_turns(reader.take(remaining), &mut session, have_last_turn)?;
+    Ok(Some(session))
 }
 
 /// Dateien und Titel unabhängig cachen: Umbenennen ändert nur den Index.
@@ -186,14 +260,23 @@ pub fn merge(home: &Path, repos: &[RepoInfo], cache: &mut CodexCache, scan: &mut
             continue;
         };
         let len = meta.len();
-        let entry = old
+        let entry = if let Some(cached) = old
             .remove(path)
             .filter(|c| c.modified == modified && c.len == len)
-            .unwrap_or_else(|| Cached {
+        {
+            cached
+        } else {
+            // Lesefehler beim nächsten Scan auch bei gleichem Zeitstempel
+            // und gleicher Größe erneut versuchen.
+            let Ok(session) = parse(path, modified, len) else {
+                continue;
+            };
+            Cached {
                 modified,
                 len,
-                session: parse(path, modified, len),
-            });
+                session,
+            }
+        };
         let session = entry.session.clone();
         cache.0.insert(path.to_owned(), entry);
         let Some(mut s) = session else { continue };
@@ -234,6 +317,7 @@ pub fn merge(home: &Path, repos: &[RepoInfo], cache: &mut CodexCache, scan: &mut
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::claude_preview::parse_preview;
     use crate::claude_sessions::{resume_profile, session_matches_search};
     use serde_json::json;
     use std::fs;
@@ -242,6 +326,143 @@ mod tests {
 
     fn message(role: &str, text: &str) -> String {
         json!({"type":"response_item","payload":{"type":"message","role":role,"content":[{"type":"input_text","text":text}]}}).to_string()
+    }
+
+    fn completed(kind: &str, content: Value) -> String {
+        json!({"type":"event_msg","payload":{"type":"item_completed","item":{
+            "type":kind, "content":content
+        }}})
+        .to_string()
+    }
+
+    #[test]
+    fn completed_messages_pair_with_events_and_responses_in_each_turn() {
+        let user = completed("UserMessage", json!([{"type":"text","text":"Hello"}]));
+        let agent = completed("AgentMessage", json!([{"type":"Text","text":"Hi"}]));
+        let raw = [
+            user.clone(),
+            message("user", "Hello"),
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"Hello"}})
+                .to_string(),
+            message("assistant", "Hi"),
+            agent.clone(),
+            agent,
+            completed("Reasoning", json!("internal")),
+            json!({"type":"event_msg","payload":{"type":"turn_started"}}).to_string(),
+            user,
+            completed("AgentMessage", json!("Done")),
+        ]
+        .join("\n");
+        let items = parse_preview(raw.as_bytes(), false, 10);
+        assert_eq!(
+            items
+                .iter()
+                .map(|i| (i.role, i.text.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (PreviewRole::User, "Hello"),
+                (PreviewRole::Assistant, "Hi"),
+                (PreviewRole::Assistant, "Hi"),
+                (PreviewRole::User, "Hello"),
+                (PreviewRole::Assistant, "Done"),
+            ]
+        );
+    }
+
+    #[test]
+    fn middle_prompt_and_last_turn_select_the_active_worktree() {
+        use crate::claude_live::build_open;
+        use crate::codex_live::{Snapshot, Targets};
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("sessions");
+        let locks = home.path().join("thread-writer-locks");
+        let start = home.path().join("main");
+        let wt = home.path().join("wt");
+        for path in [&dir, &locks, &start, &wt] {
+            fs::create_dir(path).unwrap();
+        }
+        let lock = File::create(locks.join(format!("{ID}.lock"))).unwrap();
+        lock.lock().unwrap();
+        fs::write(wt.join(".git"), "gitdir: ../main/.git/worktrees/wt").unwrap();
+        let mut repo = RepoInfo::new(start.clone(), "main".into(), false, false);
+        repo.worktrees.push(crate::git::WorktreeHead {
+            path: wt.clone(),
+            branch: Some("fix".into()),
+        });
+        let raw = [
+            json!({"type":"session_meta","payload":{"id":ID,"cwd":start}}).to_string(),
+            json!({"type":"turn_context","payload":{"cwd":start}}).to_string(),
+            message("developer", &"x".repeat(HEAD_BYTES as usize)),
+            completed("UserMessage", json!([{"type":"text","text":"First"}])),
+            json!({"type":"turn_context","payload":{"cwd":wt}}).to_string(),
+            completed("UserMessage", json!("Last")),
+            message("assistant", &"y".repeat(TAIL_BYTES as usize)),
+        ]
+        .join("\n");
+        let repos = [repo];
+        for name in ["rollout.jsonl", "rollout.jsonl.zst"] {
+            let path = dir.join(name);
+            if is_compressed(&path) {
+                fs::write(&path, zstd::encode_all(raw.as_bytes(), 1).unwrap()).unwrap();
+            } else {
+                fs::write(&path, &raw).unwrap();
+            }
+            let mut scan = SessionScan::default();
+            merge(home.path(), &repos, &mut CodexCache::default(), &mut scan);
+            let e = &scan.entries[0];
+            assert_eq!(e.session.title, "First");
+            assert_eq!(e.session.last_prompt.as_deref(), Some("Last"));
+            assert_eq!(Path::new(&e.session.cwd), start);
+            assert!(e.is_worktree);
+            assert_eq!(e.session.git_branch.as_deref(), Some("fix"));
+            let snapshot = Snapshot::default()
+                .poll(home.path(), &Targets::from_scan(&scan))
+                .unwrap();
+            let open = build_open(&snapshot.live, &scan);
+            assert_eq!(Path::new(&open[0].live.cwd), wt);
+            assert_eq!(open[0].work_dir(), wt);
+            let mut live = snapshot.live;
+            live[0].cwd = start.to_string_lossy().into_owned();
+            let pending = build_open(&live, &scan);
+            assert_eq!(pending[0].work_dir(), start);
+            assert!(pending[0].branch.is_none());
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn failed_decode_is_retried_with_identical_size_and_mtime() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("sessions");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("rollout.jsonl.zst");
+        let raw = format!(
+            "{}\n{}",
+            json!({"type":"session_meta","payload":{"id":ID,"cwd":home.path()}}),
+            message("user", "Recovered")
+        );
+        let data = zstd::encode_all(raw.as_bytes(), 1).unwrap();
+        fs::write(&path, vec![0; data.len()]).unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let repos = [RepoInfo::new(
+            home.path().to_owned(),
+            "main".into(),
+            false,
+            false,
+        )];
+        let mut cache = CodexCache::default();
+        let mut scan = SessionScan::default();
+        merge(home.path(), &repos, &mut cache, &mut scan);
+        assert!(scan.entries.is_empty() && cache.0.is_empty());
+        fs::write(&path, data).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        merge(home.path(), &repos, &mut cache, &mut scan);
+        assert_eq!(scan.entries[0].session.title, "Recovered");
     }
 
     #[test]
@@ -363,6 +584,7 @@ mod tests {
             json!({"type":"session_meta","payload":{"id":ID,"cwd":home.path()}}).to_string(),
             message("user", "First"),
             message("developer", &"x".repeat(700_000)),
+            json!({"type":"turn_context","payload":{"cwd":home.path()}}).to_string(),
             message("user", "Last"),
             message("assistant", "Done"),
         ]
@@ -444,7 +666,9 @@ mod tests {
             let meta = json!({"type":"session_meta","payload":{"cwd":temp.path(),"id":id,"source":source}});
             fs::write(&path, format!("{meta}\n{}", message("user", "prompt"))).unwrap();
             let file = fs::metadata(&path).unwrap();
-            assert!(parse(&path, file.modified().unwrap(), file.len()).is_none());
+            assert!(parse(&path, file.modified().unwrap(), file.len())
+                .unwrap()
+                .is_none());
         }
     }
 

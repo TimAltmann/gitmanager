@@ -2,7 +2,7 @@
 //! Die leeren Dateien können nach dem Schließen bestehen bleiben.
 use crate::claude_live::{LiveSession, LiveStatus};
 use crate::claude_sessions::SessionScan;
-use crate::codex_sessions::{is_compressed, valid_id};
+use crate::codex_sessions::{is_compressed, turn_cwd, valid_id};
 use crate::gitlab::time::parse_rfc3339;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -64,16 +64,17 @@ fn locked(file: File) -> bool {
 
 #[cfg(windows)]
 pub fn terminal_window(key: &str) -> Option<isize> {
-    use std::os::windows::fs::MetadataExt;
     let id = key.strip_prefix("codex:").filter(|id| valid_id(id))?;
     let path = crate::codex_sessions::codex_home()?
         .join("thread-writer-locks")
         .join(format!("{id}.lock"));
-    let file = File::open(path).ok()?;
-    let created = file.metadata().ok()?.creation_time();
-    locked(file)
-        .then_some(created)
-        .and_then(crate::claude_live::codex_window)
+    // Das eigene Handle vor der Abfrage schließen. Die Erstellungszeit
+    // der leeren Datei kann von einer früheren Sitzung stammen.
+    if !locked(File::open(&path).ok()?) {
+        return None;
+    }
+    let hwnd = crate::claude_live::codex_window(&path)?;
+    locked(File::open(path).ok()?).then_some(hwnd)
 }
 
 #[cfg(not(windows))]
@@ -91,7 +92,8 @@ impl Targets {
                 .iter()
                 .filter_map(|entry| {
                     let s = &entry.session;
-                    Some((s.id.clone(), (s.rollout.clone()?, s.cwd.clone())))
+                    let cwd = s.work_dirs.first().unwrap_or(&s.cwd);
+                    Some((s.id.clone(), (s.rollout.clone()?, cwd.clone())))
                 })
                 .collect(),
         )
@@ -101,6 +103,7 @@ impl Targets {
 #[derive(Clone, Default)]
 struct Cursor {
     offset: u64,
+    cwd: Option<String>,
     status: Option<LiveStatus>,
     since: i64,
     question: Option<String>,
@@ -108,6 +111,10 @@ struct Cursor {
 
 impl Cursor {
     fn event(&mut self, v: &Value) {
+        if let Some(cwd) = turn_cwd(v) {
+            self.cwd = Some(cwd);
+            return;
+        }
         let p = &v["payload"];
         let status = match (v["type"].as_str(), p["type"].as_str()) {
             (Some("event_msg"), Some("task_started" | "turn_started")) => LiveStatus::Busy,
@@ -172,19 +179,22 @@ impl Cursor {
 #[derive(Default)]
 pub struct Snapshot {
     held: HashSet<String>,
+    cwd_mismatch: bool,
     cursors: HashMap<String, Cursor>,
     pub live: Vec<LiveSession>,
 }
 
 impl Snapshot {
     pub fn changed(&self, previous: &Self) -> bool {
-        self.held != previous.held
+        // Ein neuer turn_context kann erst nach dem Scan zur Sperre
+        // erscheinen. Dann die Repo-Zuordnung ebenfalls erneuern.
+        self.held != previous.held || (self.cwd_mismatch && !previous.cwd_mismatch)
     }
 
     // Die Sperre kann vor dem ersten Prompt oder vor dem Entpacken
     // eines fortgesetzten Rollouts erscheinen.
     pub fn needs_discovery(&self) -> bool {
-        self.held.len() > self.cursors.len()
+        self.cwd_mismatch || self.held.len() > self.cursors.len()
     }
 
     pub fn poll(&self, home: &Path, targets: &Targets) -> Option<Self> {
@@ -224,12 +234,14 @@ impl Snapshot {
             if !resolved {
                 cursor = Cursor::default();
             }
+            let live_cwd = cursor.cwd.as_ref().unwrap_or(cwd);
+            next.cwd_mismatch |= live_cwd != cwd;
             next.live.push(LiveSession {
                 // Codex kann viele Threads über denselben Server bedienen.
                 // Der Sperre lässt sich kein Terminal eindeutig zuordnen.
                 pid: 0,
                 session_id: key.clone(),
-                cwd: cwd.clone(),
+                cwd: live_cwd.clone(),
                 status: cursor.status.unwrap_or(LiveStatus::Open),
                 status_since_ms: cursor.since,
                 name: None,
@@ -298,6 +310,21 @@ mod tests {
         writeln!(file, "{}", &done[10..]).unwrap();
         let complete = poll(&partial);
         assert_eq!(complete.live[0].status, LiveStatus::Idle);
+        writeln!(
+            file,
+            "{}",
+            json!({"type":"turn_context","payload":{"cwd":"other"}})
+        )
+        .unwrap();
+        let moved = poll(&complete);
+        assert!(moved.changed(&complete));
+        assert!(moved.needs_discovery());
+        // Der erste Poll mit bekanntem Rollout kann schon weiter sein als
+        // der Scan, auch wenn die Sperre vorher bereits bekannt war.
+        let unresolved = complete.poll(home.path(), &Targets::default()).unwrap();
+        assert!(poll(&unresolved).changed(&unresolved));
+        assert_eq!(moved.live[0].cwd, "other");
+        assert!(!poll(&moved).changed(&moved));
         drop(lock);
         let closed = poll(&complete);
         assert!(closed.live.is_empty());
