@@ -196,7 +196,7 @@ pub fn claude_chip_text(lang: Language, status: LiveStatus) -> Option<String> {
     match status {
         LiveStatus::Waiting => Some(tr(lang, "repo_claude_waiting")),
         LiveStatus::Busy | LiveStatus::Shell => Some(tr(lang, "repo_claude_working")),
-        LiveStatus::Idle => None,
+        LiveStatus::Idle | LiveStatus::Open => None,
     }
 }
 

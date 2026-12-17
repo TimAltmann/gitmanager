@@ -53,6 +53,7 @@ pub fn read_preview(path: &Path, max: usize) -> std::io::Result<Vec<PreviewItem>
 pub fn parse_preview(bytes: &[u8], cut: bool, max: usize) -> Vec<PreviewItem> {
     let text = String::from_utf8_lossy(bytes);
     let mut items = Vec::new();
+    let mut events = Vec::new();
     for raw in text.split('\n').skip(usize::from(cut)) {
         let Ok(v) = serde_json::from_str::<Value>(raw.trim()) else {
             continue;
@@ -62,6 +63,58 @@ pub fn parse_preview(bytes: &[u8], cut: bool, max: usize) -> Vec<PreviewItem> {
             continue;
         }
         match v.get("type").and_then(Value::as_str) {
+            // Codex kann dieselbe Nachricht als Event und Response speichern.
+            Some("event_msg") => {
+                let p = &v["payload"];
+                if let Some(t) = p["message"].as_str().filter(|s| !s.trim().is_empty()) {
+                    match p["type"].as_str() {
+                        Some("user_message") => events.push(item(PreviewRole::User, t)),
+                        Some("agent_message") => events.push(item(PreviewRole::Assistant, t)),
+                        _ => {}
+                    }
+                }
+            }
+            Some("response_item") => {
+                let p = &v["payload"];
+                match p["type"].as_str() {
+                    Some("message") => {
+                        let role = match p["role"].as_str() {
+                            Some("user") => PreviewRole::User,
+                            Some("assistant") => PreviewRole::Assistant,
+                            _ => continue,
+                        };
+                        for part in p["content"].as_array().into_iter().flatten() {
+                            if let Some(t) = part["text"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|t| !t.is_empty())
+                            {
+                                if role == PreviewRole::User
+                                    && [
+                                        "<environment_context>",
+                                        "<permissions instructions>",
+                                        "<turn_aborted>",
+                                        "# AGENTS.md instructions",
+                                        "<collaboration_mode>",
+                                        "<skill>",
+                                    ]
+                                    .iter()
+                                    .any(|prefix| t.starts_with(prefix))
+                                {
+                                    continue;
+                                }
+                                items.push(item(role, t));
+                            }
+                        }
+                    }
+                    Some("function_call" | "custom_tool_call") => {
+                        if let Some(name) = p["name"].as_str() {
+                            items.push(item(PreviewRole::Tool, name));
+                        }
+                    }
+                    _ => {}
+                }
+            }
             Some("user") => {
                 if let Some(t) = user_text(&v) {
                     items.push(item(PreviewRole::User, &t));
@@ -87,6 +140,9 @@ pub fn parse_preview(bytes: &[u8], cut: bool, max: usize) -> Vec<PreviewItem> {
             }
             _ => {}
         }
+    }
+    if !events.is_empty() && !items.iter().any(|i| i.role == PreviewRole::User) {
+        items = events;
     }
     let skip = items.len().saturating_sub(max);
     items.split_off(skip)

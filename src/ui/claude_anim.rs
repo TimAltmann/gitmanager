@@ -69,6 +69,7 @@ pub fn status_color(status: LiveStatus) -> Color32 {
         LiveStatus::Busy | LiveStatus::Shell => COLOR_BUSY,
         LiveStatus::Waiting => COLOR_WAITING,
         LiveStatus::Idle => COLOR_IDLE,
+        LiveStatus::Open => Color32::GRAY,
     }
 }
 

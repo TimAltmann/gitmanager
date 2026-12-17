@@ -20,10 +20,41 @@ const HEAD_BYTES: u64 = 256 * 1024;
 /// Bytes vom Dateiende (neuester Titel und letzter Prompt)
 const TAIL_BYTES: u64 = 64 * 1024;
 
-/// Eine Claude-Code-Session (eine `.jsonl`-Datei).
+/// Claude behält die bisherigen IDs für Favoriten und Live-Zuordnung.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Provider {
+    Claude,
+    Codex,
+}
+
+impl Provider {
+    pub fn from_key(key: &str) -> Self {
+        if key.starts_with("codex:") {
+            Self::Codex
+        } else {
+            Self::Claude
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude",
+            Self::Codex => "Codex",
+        }
+    }
+    pub fn agent_id(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+        }
+    }
+}
+
+/// Eine Session im gemeinsamen Verlauf.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClaudeSession {
-    /// Dateiname ohne `.jsonl` (= Session-ID für `claude --resume`)
+pub struct AiSession {
+    /// Pfad zur Codex-Datei, deren Name zusätzlich einen Zeitstempel enthält.
+    pub rollout: Option<PathBuf>,
+    /// Claude-ID oder codex:<UUID>.
     pub id: String,
     /// Startordner (erstes `cwd`); nur hier findet `claude --resume` die
     /// Session. Git-Bash-Form (`/c/x`) als Windows-Pfad
@@ -111,8 +142,13 @@ pub fn native_path(raw: &str) -> String {
 
 /// Liest Kopf und Ende einer Session-Datei. `None` ohne `cwd`, ohne
 /// Unterhaltung (kein Titel, keine Frage, kein Prompt) oder bei Lesefehlern.
-pub fn parse_session(path: &Path) -> Option<ClaudeSession> {
+pub fn parse_session(path: &Path) -> Option<AiSession> {
     let id = path.file_stem()?.to_string_lossy().into_owned();
+    let (head, tail, mtime) = read_session_parts(path)?;
+    parse_session_bytes(&id, &head, &tail, mtime)
+}
+
+pub(crate) fn read_session_parts(path: &Path) -> Option<(Vec<u8>, Vec<u8>, i64)> {
     let mut file = File::open(path).ok()?;
     let meta = file.metadata().ok()?;
     let len = meta.len();
@@ -137,7 +173,7 @@ pub fn parse_session(path: &Path) -> Option<ClaudeSession> {
         file.seek(SeekFrom::Start(len - n)).ok()?;
         file.take(n).read_to_end(&mut tail).ok()?;
     }
-    parse_session_bytes(&id, &head, &tail, mtime)
+    Some((head, tail, mtime))
 }
 
 /// Text einer Nutzer-Nachricht (String oder Liste von Text-Blöcken).
@@ -175,7 +211,7 @@ pub(crate) fn parse_session_bytes(
     head: &[u8],
     tail: &[u8],
     mtime: i64,
-) -> Option<ClaudeSession> {
+) -> Option<AiSession> {
     let head = String::from_utf8_lossy(head);
     let tail = String::from_utf8_lossy(tail);
     let tail_lines = tail.split('\n').skip(1);
@@ -232,7 +268,8 @@ pub(crate) fn parse_session_bytes(
         .or(first_question)
         .or_else(|| last_prompt.clone())?;
     work_dirs.reverse();
-    Some(ClaudeSession {
+    Some(AiSession {
+        rollout: None,
         id: id.to_string(),
         cwd: cwd?,
         work_dirs,
@@ -246,7 +283,7 @@ pub(crate) fn parse_session_bytes(
 /// Eine Session mit dem Repo/Worktree, in dem sie liegt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionEntry {
-    pub session: ClaudeSession,
+    pub session: AiSession,
     pub repo_path: PathBuf,
     pub repo_name: String,
     /// Verknüpfter Worktree (`RepoInfo::is_linked_worktree`)
@@ -260,7 +297,7 @@ pub struct SessionScan {
     pub entries: Vec<SessionEntry>,
     /// Alle eingelesenen Sessions nach ID (auch außerhalb der Repos), für
     /// Titel offener Sessions
-    pub all: HashMap<String, ClaudeSession>,
+    pub all: HashMap<String, AiSession>,
 }
 
 /// Ergebnis je Datei, gültig solange Änderungszeit und Größe gleich sind.
@@ -268,7 +305,7 @@ pub struct SessionScan {
 struct CachedFile {
     mtime: i64,
     len: u64,
-    session: Option<ClaudeSession>,
+    session: Option<AiSession>,
     /// Arbeitsordner aus der ganzen Datei (erst gelesen, wenn Kopf und
     /// Ende keinen Repo-Ordner enthalten)
     full_work_dirs: Option<Vec<String>>,
@@ -301,7 +338,7 @@ pub fn claude_projects_dir() -> Option<PathBuf> {
     projects.is_dir().then_some(projects)
 }
 
-impl ClaudeSession {
+impl AiSession {
     /// Arbeitsordner für die Zuordnung (`work_dirs`, sonst der Startordner).
     fn dirs(&self) -> &[String] {
         if self.work_dirs.is_empty() {
@@ -376,7 +413,7 @@ pub(crate) fn work_dirs_in(bytes: &[u8]) -> Vec<String> {
 /// Pfadkomponenten). Sessions ohne Treffer oder ohne Startordner (`exists`,
 /// nötig für `--resume`) fallen weg. Neueste zuerst.
 pub fn assign_to_repos(
-    sessions: Vec<ClaudeSession>,
+    sessions: Vec<AiSession>,
     repos: &[RepoInfo],
     exists: impl Fn(&str) -> bool,
 ) -> Vec<SessionEntry> {
@@ -526,6 +563,7 @@ pub fn session_matches_search(entry: &SessionEntry, query: &str) -> bool {
     let path = entry.repo_path.to_string_lossy();
     matches_words(
         &[
+            Provider::from_key(&s.id).label(),
             &s.title,
             s.last_prompt.as_deref().unwrap_or(""),
             &entry.repo_name,
@@ -536,29 +574,34 @@ pub fn session_matches_search(entry: &SessionEntry, query: &str) -> bool {
     )
 }
 
-/// Profil zum Fortsetzen: das Claude-Profil (sonst `claude`) mit
-/// `--resume <id>` am Ende der Argumente bzw. des Befehls-Templates.
-pub fn resume_profile(claude: Option<&AgentProfile>, session_id: &str) -> AgentProfile {
-    let mut p = new_session_profile(claude);
+/// Roh-ID ohne Anbieterpräfix an das passende Terminal-Profil übergeben.
+pub fn resume_profile(profile: Option<&AgentProfile>, key: &str) -> AgentProfile {
+    let provider = Provider::from_key(key);
+    let mut p = terminal_profile(profile, provider);
+    let (verb, id) = match key.strip_prefix("codex:") {
+        Some(id) => ("resume", id),
+        None => ("--resume", key),
+    };
     match &mut p.command {
-        Some(cmd) if p.args.is_empty() => {
-            cmd.push_str(" --resume ");
-            cmd.push_str(session_id);
-        }
-        _ => p
-            .args
-            .extend(["--resume".to_string(), session_id.to_string()]),
+        Some(cmd) if p.args.is_empty() => cmd.push_str(&format!(" {verb} {id}")),
+        _ => p.args.extend([verb.to_string(), id.to_string()]),
     }
     p
 }
 
-/// Profil für eine neue Session: das Claude-Profil (sonst `claude`),
-/// immer im Terminal.
 pub fn new_session_profile(claude: Option<&AgentProfile>) -> AgentProfile {
-    let mut p = claude.cloned().unwrap_or_else(|| AgentProfile {
-        id: "claude".to_string(),
-        display_name: "Claude Code".to_string(),
-        program: "claude".to_string(),
+    terminal_profile(claude, Provider::Claude)
+}
+
+fn terminal_profile(profile: Option<&AgentProfile>, provider: Provider) -> AgentProfile {
+    let mut p = profile.cloned().unwrap_or_else(|| AgentProfile {
+        id: provider.agent_id().to_string(),
+        display_name: match provider {
+            Provider::Claude => "Claude Code",
+            Provider::Codex => "Codex (OpenAI)",
+        }
+        .into(),
+        program: provider.agent_id().to_string(),
         args: Vec::new(),
         command: None,
         launch_mode: AgentLaunchMode::Terminal,
@@ -582,7 +625,7 @@ mod tests {
         line(json!({"type":"user","cwd":cwd,"message":{"role":"user","content":text}}))
     }
 
-    fn parse(text: &str) -> Option<ClaudeSession> {
+    fn parse(text: &str) -> Option<AiSession> {
         parse_session_bytes("abc", text.as_bytes(), b"", 100)
     }
 
@@ -727,8 +770,9 @@ mod tests {
         r
     }
 
-    fn session(id: &str, cwd: &str, t: i64) -> ClaudeSession {
-        ClaudeSession {
+    fn session(id: &str, cwd: &str, t: i64) -> AiSession {
+        AiSession {
+            rollout: None,
             id: id.to_string(),
             cwd: cwd.to_string(),
             title: format!("Titel {id}"),

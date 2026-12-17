@@ -1,9 +1,9 @@
-//! Ansicht „Claude Sessions“: oben die offenen Sessions mit Live-Status,
+//! Ansicht „AI Sessions“: oben die offenen Sessions mit Live-Status,
 //! darunter alle übrigen in einer Liste, neueste zuerst.
 
 use crate::claude_live::{open_matches_search, LiveStatus, OpenSession};
 use crate::claude_preview::{PreviewItem, PreviewRole};
-use crate::claude_sessions::{session_matches_search, SessionEntry};
+use crate::claude_sessions::{session_matches_search, Provider, SessionEntry};
 use crate::config::AppConfig;
 use crate::git::SolutionFile;
 use crate::gitlab::time::relative_time;
@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::ui::icons::{
-    ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_CLAUDE, ICON_FOLDER, ICON_GIT_BRANCH, ICON_STAR,
+    agent_icon_for, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_FOLDER, ICON_GIT_BRANCH, ICON_STAR,
     ICON_STAR_FILL, ICON_TERMINAL,
 };
 
@@ -33,6 +33,8 @@ pub struct ClaudeSessionActions {
     pub resume: Option<(String, String)>,
     /// Terminal der laufenden Instanz (PID) nach vorne holen
     pub focus: Option<u32>,
+    /// Terminal einer offenen Codex-Session über die Session-ID suchen.
+    pub focus_codex: Option<String>,
     /// (Repo, IDE-ID, zu öffnender Pfad) wie in der Repo-Liste
     pub ide_open: Option<(PathBuf, String, PathBuf)>,
     /// Shell im Ordner öffnen
@@ -45,6 +47,28 @@ pub struct ClaudeSessionActions {
     pub toggle_favorite: Option<String>,
     /// (Repo des Profils, Solution relativ) bevorzugen bzw. nicht mehr
     pub toggle_favorite_solution: Option<(PathBuf, PathBuf)>,
+}
+
+#[derive(Default)]
+pub struct SessionFilters {
+    provider: Option<Provider>,
+    favorites_only: bool,
+}
+
+impl SessionFilters {
+    fn apply(
+        &self,
+        open: &mut Vec<&OpenSession>,
+        history: &mut Vec<&SessionEntry>,
+        favorites: &[String],
+    ) {
+        let matches = |id: &String| {
+            self.provider.is_none_or(|p| p == Provider::from_key(id))
+                && (!self.favorites_only || favorites.contains(id))
+        };
+        open.retain(|o| matches(&o.live.session_id));
+        history.retain(|e| matches(&e.session.id));
+    }
 }
 
 /// Sichtbare offene Sessions und übrige Sessions (ohne die offenen), jeweils
@@ -90,6 +114,7 @@ pub fn show_claude_sessions(
     ui: &mut Ui,
     data: &ViewData,
     search: &mut String,
+    filters: &mut SessionFilters,
     actions: &mut ClaudeSessionActions,
 ) {
     let ViewData {
@@ -107,10 +132,69 @@ pub fn show_claude_sessions(
         return;
     }
 
-    show_toolbar(ui, lang, search);
+    let mut open_hits = Vec::new();
+    let mut rest = Vec::new();
+    ui.horizontal_wrapped(|ui| {
+        search_field(
+            ui,
+            "claude_sessions_search",
+            &tr(lang, "claude_search_hint"),
+            search,
+            lang,
+        );
+        (open_hits, rest) = visible_lists(open, entries, search, &config.favorite_sessions);
+        let counts = |p: Provider| {
+            rest.iter()
+                .filter(|e| Provider::from_key(&e.session.id) == p)
+                .count()
+        };
+        let codex = open_hits
+            .iter()
+            .filter(|o| Provider::from_key(&o.live.session_id) == Provider::Codex)
+            .count()
+            + counts(Provider::Codex);
+        let claude = open_hits.len() + rest.len() - codex;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            ui.selectable_value(
+                &mut filters.provider,
+                None,
+                format!("{}  {}", tr(lang, "ai_all"), claude + codex),
+            );
+            ui.selectable_value(
+                &mut filters.provider,
+                Some(Provider::Claude),
+                format!("Claude  {claude}"),
+            );
+            ui.selectable_value(
+                &mut filters.provider,
+                Some(Provider::Codex),
+                format!("Codex  {codex}"),
+            )
+            .on_hover_text(tr(lang, "ai_history_hint"));
+        });
+        let icon = if filters.favorites_only {
+            ICON_STAR_FILL
+        } else {
+            ICON_STAR
+        };
+        if ui
+            .add(
+                egui::Button::image_and_text(
+                    egui::Image::new(icon)
+                        .fit_to_exact_size(Vec2::splat(13.0))
+                        .tint(ui.visuals().text_color()),
+                    tr(lang, "ai_favorites"),
+                )
+                .selected(filters.favorites_only),
+            )
+            .clicked()
+        {
+            filters.favorites_only = !filters.favorites_only;
+        }
+    });
+    filters.apply(&mut open_hits, &mut rest, &config.favorite_sessions);
     ui.add_space(6.0);
-
-    let (open_hits, rest) = visible_lists(open, entries, search, &config.favorite_sessions);
     if open_hits.iter().any(|o| o.live.status.animated()) {
         // Flüssig nur im Vordergrund; sonst reicht ein grober Takt, statt
         // stundenlang 20 Bilder pro Sekunde für ein Fenster im Hintergrund
@@ -127,9 +211,13 @@ pub fn show_claude_sessions(
                 ui.vertical_centered(|ui| {
                     ui.add_space(30.0);
                     ui.label(
-                        RichText::new(tr_fmt(lang, "claude_no_matches", &[search]))
-                            .size(13.0)
-                            .weak(),
+                        RichText::new(if search.is_empty() {
+                            tr(lang, "ai_filtered_empty")
+                        } else {
+                            tr_fmt(lang, "claude_no_matches", &[search])
+                        })
+                        .size(13.0)
+                        .weak(),
                     );
                 });
                 return;
@@ -190,9 +278,15 @@ fn show_empty(ui: &mut Ui, scanning: bool, lang: Language) {
         );
         ui.add_space(8.0);
         // Nur der Pfad, ohne Zugriff auf die Platte (läuft je Frame)
-        let dir = crate::claude_sessions::claude_config_dir()
-            .map(|d| d.join("projects").display().to_string())
-            .unwrap_or_else(|| "~/.claude/projects".to_string());
+        let dir = [
+            crate::claude_sessions::claude_config_dir().map(|p| p.join("projects")),
+            crate::codex_sessions::codex_home().map(|p| p.join("sessions")),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(" · ");
         ui.label(
             RichText::new(tr_fmt(lang, "claude_none_hint", &[&dir]))
                 .size(12.0)
@@ -201,11 +295,36 @@ fn show_empty(ui: &mut Ui, scanning: bool, lang: Language) {
     });
 }
 
-fn show_toolbar(ui: &mut Ui, lang: Language, search: &mut String) {
+fn provider_label(ui: &mut Ui, provider: Provider) {
+    let color = match (provider, ui.visuals().dark_mode) {
+        (Provider::Claude, true) => egui::Color32::from_rgb(255, 173, 139),
+        (Provider::Claude, false) => egui::Color32::from_rgb(161, 65, 21),
+        (Provider::Codex, true) => egui::Color32::from_rgb(130, 216, 198),
+        (Provider::Codex, false) => egui::Color32::from_rgb(0, 104, 89),
+    };
     ui.horizontal(|ui| {
-        let hint = tr(lang, "claude_search_hint");
-        search_field(ui, "claude_sessions_search", &hint, search, lang);
+        ui.spacing_mut().item_spacing.x = 4.;
+        ui.add(
+            egui::Image::new(agent_icon_for(provider.agent_id()))
+                .fit_to_exact_size(Vec2::splat(14.))
+                .bg_fill(color),
+        );
+        ui.label(RichText::new(provider.label()).size(12.).color(color));
     });
+}
+
+fn session_title(ui: &mut Ui, title: &str, id: &str, actions: &mut ClaudeSessionActions) {
+    if ui
+        .add(
+            egui::Label::new(RichText::new(title).size(13.0).strong())
+                .truncate()
+                .sense(egui::Sense::click()),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+    {
+        actions.toggle_preview = Some(id.to_string());
+    }
 }
 
 /// Id der Klickfläche einer Session-Karte.
@@ -380,7 +499,7 @@ fn favorite_star(
 }
 
 /// Letzte Nachrichten unter dem Karteninhalt.
-fn show_preview(ui: &mut Ui, preview: Preview, lang: Language) {
+fn show_preview(ui: &mut Ui, preview: Preview, lang: Language, provider: Provider) {
     let Preview::Expanded(items) = preview else {
         return;
     };
@@ -404,7 +523,7 @@ fn show_preview(ui: &mut Ui, preview: Preview, lang: Language) {
         ui.horizontal_top(|ui| {
             let (who, color) = match item.role {
                 PreviewRole::User => (you.as_str(), ui.visuals().hyperlink_color),
-                PreviewRole::Assistant => ("Claude", claude_color),
+                PreviewRole::Assistant => (provider.label(), claude_color),
                 PreviewRole::Tool => ("", ui.visuals().weak_text_color()),
             };
             let label_width = 48.0;
@@ -440,6 +559,7 @@ fn show_session_card(
 ) {
     let lang = config.language;
     let session = &entry.session;
+    let provider = Provider::from_key(&session.id);
     let stroke = egui::Stroke::new(1.0_f32, ui.visuals().widgets.inactive.fg_stroke.color);
     let tooltip = format!("{}\n{}", session.cwd, session.id);
     let mut button_clicked = false;
@@ -452,23 +572,23 @@ fn show_session_card(
         |ui| {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let btn = egui::Button::image_and_text(
-                        egui::Image::new(ICON_CLAUDE).fit_to_exact_size(Vec2::splat(14.0)),
-                        tr(lang, "claude_resume"),
-                    );
+                    let btn =
+                        egui::Button::new(tr(lang, "claude_resume")).min_size(Vec2::new(92., 26.));
                     button_clicked = ui
                         .add(btn)
-                        .on_hover_text(tr_fmt(lang, "claude_resume_tt", &[&session.cwd]))
+                        .on_hover_text(tr_fmt(
+                            lang,
+                            "claude_resume_tt",
+                            &[&session.cwd, provider.label()],
+                        ))
                         .clicked();
                     preview_toggle(ui, &session.id, preview, lang, actions);
                     ui.add_space(8.0);
                     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                         title_row(ui, |ui| {
                             star_clicked = favorite_star(ui, &session.id, config, actions);
-                            ui.add(
-                                egui::Label::new(RichText::new(&session.title).size(13.0).strong())
-                                    .truncate(),
-                            );
+                            provider_label(ui, provider);
+                            session_title(ui, &session.title, &session.id, actions);
                         });
                         if let Some(prompt) = &session.last_prompt {
                             ui.add(
@@ -486,9 +606,9 @@ fn show_session_card(
                 });
             });
         },
-        |ui| show_preview(ui, preview, lang),
+        |ui| show_preview(ui, preview, lang, provider),
     );
-    if button_clicked || (card_clicked && !star_clicked) {
+    if button_clicked || (card_clicked && !star_clicked && actions.toggle_preview.is_none()) {
         actions.resume = Some((session.cwd.clone(), session.id.clone()));
     }
 }
@@ -509,7 +629,9 @@ fn status_line(ui: &mut Ui, o: &OpenSession, lang: Language, now_ms: i64) {
         match status {
             LiveStatus::Busy | LiveStatus::Shell => {
                 paint_star(ui, 14.0, t, color);
-                let text = if status == LiveStatus::Shell {
+                let text = if Provider::from_key(&o.live.session_id) == Provider::Codex {
+                    tr(lang, "codex_busy")
+                } else if status == LiveStatus::Shell {
                     tr(lang, "claude_st_shell")
                 } else {
                     format!("{}…", verb(lang, seed_of(&o.live.session_id), t))
@@ -527,6 +649,9 @@ fn status_line(ui: &mut Ui, o: &OpenSession, lang: Language, now_ms: i64) {
                         .color(color),
                 );
                 ui.label(RichText::new(elapsed).size(11.0).weak());
+            }
+            LiveStatus::Open => {
+                ui.label(RichText::new(tr(lang, "codex_open")).size(12.5).weak());
             }
             LiveStatus::Idle => {
                 paint_check(ui, 14.0, color);
@@ -768,7 +893,7 @@ fn sln_menu_ui(
     chosen
 }
 
-/// Offene Session: Rahmen in Statusfarbe, Klick holt das Terminal nach vorne;
+/// Offene Session: Klick auf die Kachel fokussiert das Terminal,
 /// rechts oben IDE, Shell und Explorer.
 fn show_open_card(
     ui: &mut Ui,
@@ -780,6 +905,7 @@ fn show_open_card(
 ) {
     let lang = config.language;
     let stroke = egui::Stroke::new(1.5_f32, status_color(o.live.status));
+    let provider = Provider::from_key(&o.live.session_id);
     let tooltip = format!("{}\n{}", tr(lang, "claude_focus_tt"), o.live.cwd);
     let mut star_clicked = false;
     let clicked = clickable_card(
@@ -799,6 +925,7 @@ fn show_open_card(
                             // Stern auch bei offenen Sessions: der Favorit
                             // gilt der Session-ID und bleibt nach dem Schließen
                             star_clicked = favorite_star(ui, &o.live.session_id, config, actions);
+                            provider_label(ui, provider);
                             ui.add(
                                 egui::Label::new(RichText::new(&o.title).size(13.0).strong())
                                     .truncate(),
@@ -815,10 +942,13 @@ fn show_open_card(
                 });
             });
         },
-        |ui| show_preview(ui, preview, lang),
+        |ui| show_preview(ui, preview, lang, provider),
     );
-    if clicked && !star_clicked {
-        actions.focus = Some(o.live.pid);
+    if clicked && !star_clicked && actions.toggle_preview.is_none() {
+        match provider {
+            Provider::Claude => actions.focus = Some(o.live.pid),
+            Provider::Codex => actions.focus_codex = Some(o.live.session_id.clone()),
+        }
     }
 }
 
@@ -826,12 +956,13 @@ fn show_open_card(
 mod tests {
     use super::*;
     use crate::claude_live::LiveSession;
-    use crate::claude_sessions::ClaudeSession;
+    use crate::claude_sessions::AiSession;
     use crate::i18n::{tr, Language};
     use std::path::PathBuf;
 
-    fn session(id: &str, title: &str) -> ClaudeSession {
-        ClaudeSession {
+    fn session(id: &str, title: &str) -> AiSession {
+        AiSession {
+            rollout: None,
             id: id.to_string(),
             cwd: format!("C:\\{id}"),
             title: title.to_string(),
@@ -899,6 +1030,29 @@ mod tests {
         assert_eq!(o.len(), 1);
         let ids: Vec<&str> = rest.iter().map(|e| e.session.id.as_str()).collect();
         assert_eq!(ids, ["b1"]);
+    }
+
+    #[test]
+    fn mixed_provider_filters_respect_favorites_and_open_ids() {
+        let open_list = [open(1, "same", "Task", LiveStatus::Busy)];
+        let entries = [
+            entry("same", "Task"),
+            entry("codex:same", "Task"),
+            entry("codex:other", "Other"),
+        ];
+        let favs = ["codex:same".to_string()];
+        let (mut live, mut history) = visible_lists(&open_list, &entries, "", &favs);
+        let filters = SessionFilters {
+            provider: Some(Provider::Codex),
+            favorites_only: true,
+        };
+        filters.apply(&mut live, &mut history, &favs);
+        assert!(live.is_empty());
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].session.id, "codex:same");
+        let (live, history) = visible_lists(&open_list, &entries, "claude task", &favs);
+        assert_eq!(live.len(), 1);
+        assert!(history.is_empty());
     }
 
     #[test]
@@ -1045,7 +1199,7 @@ mod tests {
                 .accesskit_update
                 .iter()
                 .flat_map(|u| u.nodes.iter())
-                .filter_map(|(_, n)| n.label().map(str::to_string))
+                .filter_map(|(_, n)| n.label().or(n.value()).map(str::to_string))
                 .collect();
             output.drop_without_applying_deltas();
         }
@@ -1109,17 +1263,54 @@ mod tests {
     }
 
     #[test]
-    fn click_on_card_title_resumes() {
-        let e = entry("a1", "Ein recht langer Titel");
-        // Titelzeile: oben links in der Karte
-        let on_title = |r: egui::Rect| egui::pos2(r.left() + 60.0, r.top() + 18.0);
-        let (_, actions) = run_ui(card_id(&e), on_title, true, |ui, a| {
+    fn click_on_card_title_opens_preview() {
+        let e = entry("codex:a1", "Ein recht langer Titel");
+        let (actions, labels) = click_label(&e.session.title, |ui, a| {
             show_session_card(ui, &e, &de_config(), 10, Preview::Collapsed, a);
         });
-        assert_eq!(
-            actions.resume,
-            Some((e.session.cwd.clone(), e.session.id.clone()))
-        );
+        assert!(labels.iter().any(|l| l == "Codex"));
+        assert_eq!(actions.toggle_preview.as_deref(), Some("codex:a1"));
+        assert_eq!(actions.resume, None);
+    }
+
+    #[test]
+    fn codex_live_card_filters_and_requests_focus_by_session_id() {
+        let o = open(0, "codex:a", "Login", LiveStatus::Busy);
+        let live = [o.clone()];
+        let history = [entry("codex:a", "Login")];
+        let (mut current, mut rest) = visible_lists(&live, &history, "codex login", &[]);
+        let filters = SessionFilters {
+            provider: Some(Provider::Codex),
+            favorites_only: false,
+        };
+        filters.apply(&mut current, &mut rest, &[]);
+        assert_eq!(current.len(), 1);
+        assert!(rest.is_empty());
+        let (_, actions) = run_ui(open_card_id(&o), on_body, true, |ui, a| {
+            show_open_card(ui, &o, &de_config(), 0, Preview::Collapsed, a);
+        });
+        assert_eq!(actions.focus, None);
+        assert_eq!(actions.resume, None);
+        assert_eq!(actions.toggle_preview, None);
+        assert_eq!(actions.focus_codex.as_deref(), Some("codex:a"));
+    }
+
+    #[test]
+    fn open_title_focuses_terminal_and_arrow_only_previews() {
+        let o = open(4016, "a1", "Login reparieren", LiveStatus::Idle);
+        let config = de_config();
+        let draw = |ui: &mut Ui, a: &mut ClaudeSessionActions| {
+            show_open_card(ui, &o, &config, 0, Preview::Collapsed, a)
+        };
+        let (actions, labels) = click_label(&o.title, draw);
+        assert_eq!(actions.focus, Some(4016));
+        assert_eq!(actions.toggle_preview, None);
+        assert!(!labels
+            .iter()
+            .any(|label| label == "Anzeigen" || label == "Show"));
+        let (actions, _) = click_label(&tr(config.language, "claude_preview_show"), draw);
+        assert_eq!(actions.toggle_preview.as_deref(), Some("a1"));
+        assert_eq!(actions.focus, None);
     }
 
     #[test]
@@ -1394,6 +1585,12 @@ mod tests {
         for key in [
             "view_claude",
             "view_claude_tt",
+            "ai_all",
+            "ai_favorites",
+            "ai_filtered_empty",
+            "ai_history_hint",
+            "codex_open",
+            "codex_busy",
             "claude_search_hint",
             "claude_none_found",
             "claude_none_hint",
@@ -1438,7 +1635,7 @@ mod tests {
         let first = card_id(&entries[0]);
         let last = card_id(&entries[59]);
         let (ctx, _) = run_ui(first, on_body, false, |ui, a| {
-            show_claude_sessions(ui, &data, &mut search, a);
+            show_claude_sessions(ui, &data, &mut search, &mut SessionFilters::default(), a);
         });
         assert!(ctx.read_response(first).is_some(), "sichtbare Karte fehlt");
         assert!(

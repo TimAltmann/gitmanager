@@ -45,7 +45,7 @@ pub fn transitions(prev: &[LiveSession], next: &[LiveSession]) -> Vec<Notice> {
             let kind = match l.status {
                 LiveStatus::Waiting => NotifyKind::Waiting,
                 LiveStatus::Idle => NotifyKind::Done,
-                LiveStatus::Busy | LiveStatus::Shell => return None,
+                LiveStatus::Busy | LiveStatus::Shell | LiveStatus::Open => return None,
             };
             // Beide Zeitpunkte aus Claudes Statusdatei: Beginn der Arbeit
             // und Wechsel auf wartet/fertig

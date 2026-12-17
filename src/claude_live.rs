@@ -23,6 +23,8 @@ pub enum LiveStatus {
     Shell,
     /// Fertig, wartet auf den nächsten Prompt
     Idle,
+    /// Bestätigte Sperre ohne eindeutiges Ereignis.
+    Open,
 }
 
 impl LiveStatus {
@@ -42,7 +44,7 @@ impl LiveStatus {
         match self {
             Self::Waiting => 2,
             Self::Busy | Self::Shell => 1,
-            Self::Idle => 0,
+            Self::Idle | Self::Open => 0,
         }
     }
 
@@ -51,17 +53,17 @@ impl LiveStatus {
         match self {
             Self::Waiting => 0,
             Self::Busy | Self::Shell => 1,
-            Self::Idle => 2,
+            Self::Idle | Self::Open => 2,
         }
     }
 
     /// Animiert dargestellt (alles außer „fertig“)
     pub fn animated(self) -> bool {
-        self != Self::Idle
+        !matches!(self, Self::Idle | Self::Open)
     }
 }
 
-/// Eine laufende Claude-Code-Instanz.
+/// Eine offene Session. PID 0 bedeutet, dass kein Terminal zugeordnet ist.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveSession {
     pub pid: u32,
@@ -254,6 +256,29 @@ impl<T: Copy, S: FnMut(usize, T)> Drop for Restore<T, S> {
     }
 }
 
+/// Windows FILETIME in 100-ns-Schritten. Ein Codex-TUI legt seine
+/// Sperre kurz nach dem Start an. Bei mehreren Kandidaten nicht raten.
+#[cfg(any(windows, test))]
+fn codex_pid(created: u64, processes: &[(u32, u64)]) -> Option<u32> {
+    let mut matching = processes.iter().filter(|(_, start)| {
+        created
+            .checked_sub(*start)
+            .is_some_and(|age| age <= 20_000_000)
+    });
+    let pid = matching.next()?.0;
+    matching.next().is_none().then_some(pid)
+}
+
+#[cfg(windows)]
+pub(crate) fn codex_window(created: u64) -> Option<isize> {
+    win::codex_window(created)
+}
+
+#[cfg(windows)]
+pub(crate) fn focus_codex_window(created: u64) -> bool {
+    codex_window(created).is_some_and(win::focus_window)
+}
+
 /// Holt das Terminal-Fenster der Instanz `pid` in den Vordergrund.
 #[cfg(windows)]
 pub fn focus_session_window(pid: u32) -> bool {
@@ -295,8 +320,10 @@ fn folder_name(cwd: &str) -> String {
 pub fn build_open(live: &[LiveSession], scan: &SessionScan) -> Vec<OpenSession> {
     live.iter()
         .map(|l| {
-            let session = scan.all.get(&l.session_id);
             let entry = scan.entries.iter().find(|e| e.session.id == l.session_id);
+            let session = entry
+                .map(|e| &e.session)
+                .or_else(|| scan.all.get(&l.session_id));
             let folder = folder_name(&l.cwd);
             OpenSession {
                 title: session
@@ -318,6 +345,7 @@ pub fn build_open(live: &[LiveSession], scan: &SessionScan) -> Vec<OpenSession> 
 pub fn open_matches_search(o: &OpenSession, query: &str) -> bool {
     matches_words(
         &[
+            crate::claude_sessions::Provider::from_key(&o.live.session_id).label(),
             &o.title,
             &o.place,
             &o.live.cwd,
@@ -359,12 +387,18 @@ mod win {
     };
 
     pub(super) fn process_alive(pid: u32, proc_start: Option<&str>) -> bool {
+        process_start(pid)
+            .is_some_and(|time| time.is_none_or(|created| proc_start_matches(proc_start, created)))
+    }
+
+    /// Äußeres None: nicht aktiv. Inneres None: Startzeit nicht verfügbar.
+    fn process_start(pid: u32) -> Option<Option<u64>> {
         // SAFETY: Handle wird geprüft und immer geschlossen; Ausgabeparameter
         // sind lokale, initialisierte Werte.
         unsafe {
             let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if handle.is_null() {
-                return false;
+                return None;
             }
             let mut code = 0u32;
             let running = GetExitCodeProcess(handle, &mut code) != 0 && code == STILL_ACTIVE as u32;
@@ -377,36 +411,64 @@ mod win {
                 GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) != 0;
             CloseHandle(handle);
             if !running {
-                return false;
+                return None;
             }
             if !have_times {
-                return true;
+                return Some(None);
             }
             let created =
                 (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
-            proc_start_matches(proc_start, created)
+            Some(Some(created))
         }
     }
 
-    fn parent_map() -> HashMap<u32, u32> {
-        let mut parents = HashMap::new();
+    fn for_each_process(mut visit: impl FnMut(&PROCESSENTRY32W)) {
         // SAFETY: Snapshot-Handle wird geprüft und geschlossen; `dwSize` ist
         // wie verlangt gesetzt.
         unsafe {
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snap == INVALID_HANDLE_VALUE {
-                return parents;
+                return;
             }
             let mut entry: PROCESSENTRY32W = std::mem::zeroed();
             entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
             let mut ok = Process32FirstW(snap, &mut entry);
             while ok != 0 {
-                parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+                visit(&entry);
                 ok = Process32NextW(snap, &mut entry);
             }
             CloseHandle(snap);
         }
+    }
+
+    fn parent_map() -> HashMap<u32, u32> {
+        let mut parents = HashMap::new();
+        for_each_process(|entry| {
+            parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+        });
         parents
+    }
+
+    pub(super) fn codex_window(created: u64) -> Option<isize> {
+        let mut processes = Vec::new();
+        for_each_process(|entry| {
+            let end = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            if end == 9
+                && String::from_utf16_lossy(&entry.szExeFile[..end])
+                    .eq_ignore_ascii_case("codex.exe")
+            {
+                let pid = entry.th32ProcessID;
+                if let Some(Some(start)) = process_start(pid) {
+                    processes.push((pid, start));
+                }
+            }
+        });
+        // Kein Rückgriff auf das Fenster eines Elternprozesses (z.B. Editor).
+        console_window_of(super::codex_pid(created, &processes)?)
     }
 
     unsafe extern "system" fn collect_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -473,9 +535,10 @@ mod win {
     pub(super) fn focus(pid: u32) -> bool {
         let found = console_window_of(pid)
             .or_else(|| pick_window(&parent_chain(pid, &parent_map()), &top_windows()));
-        let Some(hwnd) = found else {
-            return false;
-        };
+        found.is_some_and(focus_window)
+    }
+
+    pub(super) fn focus_window(hwnd: isize) -> bool {
         let hwnd = hwnd as HWND;
         // SAFETY: `hwnd` stammt aus EnumWindows/GetConsoleWindow.
         unsafe {
@@ -490,7 +553,7 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::claude_sessions::{ClaudeSession, SessionEntry, SessionScan};
+    use crate::claude_sessions::{AiSession, SessionEntry, SessionScan};
     use serde_json::json;
     use std::path::PathBuf;
 
@@ -499,6 +562,20 @@ mod tests {
             "status":status,"statusUpdatedAt":since,"updatedAt":since,
             "name":"repo2-a3","procStart":"134387037640181301"})
         .to_string()
+    }
+
+    #[test]
+    fn codex_focus_requires_one_recent_process_started_before_lock() {
+        let created = 100_000_000;
+        assert_eq!(
+            codex_pid(created, &[(1, 0), (2, 95_000_000), (3, created + 1)]),
+            Some(2)
+        );
+        assert_eq!(
+            codex_pid(created, &[(1, 94_000_000), (2, 95_000_000)]),
+            None
+        );
+        assert_eq!(codex_pid(created, &[(1, 0), (2, created + 1)]), None);
     }
 
     #[test]
@@ -640,8 +717,9 @@ mod tests {
         assert_eq!(parent_chain(1, &looped), [1, 2]);
     }
 
-    fn session(id: &str, cwd: &str, title: &str) -> ClaudeSession {
-        ClaudeSession {
+    fn session(id: &str, cwd: &str, title: &str) -> AiSession {
+        AiSession {
+            rollout: None,
             id: id.to_string(),
             cwd: cwd.to_string(),
             title: title.to_string(),
