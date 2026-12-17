@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::claude_sessions::{claude_config_dir, display_cwd, matches_words, SessionScan};
+use crate::claude_sessions::{
+    claude_config_dir, display_cwd, matches_words, AiSession, SessionScan,
+};
 
 /// Zustand einer laufenden Instanz.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -35,16 +37,6 @@ impl LiveStatus {
             "shell" => Self::Shell,
             "idle" => Self::Idle,
             _ => Self::Busy,
-        }
-    }
-
-    /// Vorrang am Claude-Chip der Repo-Karte: „wartet“ vor „arbeitet“;
-    /// `Idle` (0) zählt nicht.
-    pub fn badge_priority(self) -> u8 {
-        match self {
-            Self::Waiting => 2,
-            Self::Busy | Self::Shell => 1,
-            Self::Idle | Self::Open => 0,
         }
     }
 
@@ -77,6 +69,21 @@ pub struct LiveSession {
     pub name: Option<String>,
     /// Prozess-Startzeit wie von Claude notiert (Windows: FILETIME)
     pub proc_start: Option<String>,
+}
+
+impl LiveSession {
+    // Bis zum nächsten Scan kann das zugeordnete Repo noch der alte
+    // Worktree sein. Bei Claude bleibt cwd dagegen immer der Startordner.
+    fn moved_since_scan(&self, session: &AiSession) -> bool {
+        session.rollout.is_some() && session.work_dirs.first().unwrap_or(&session.cwd) != &self.cwd
+    }
+
+    pub fn repo_dir<'a>(&'a self, scan: &'a SessionScan) -> &'a Path {
+        scan.entries
+            .iter()
+            .find(|e| e.session.id == self.session_id && !self.moved_since_scan(&e.session))
+            .map_or_else(|| Path::new(&self.cwd), |e| e.repo_path.as_path())
+    }
 }
 
 /// `<Claude-Ordner>/sessions`.
@@ -333,11 +340,7 @@ pub fn build_open(live: &[LiveSession], scan: &SessionScan) -> Vec<OpenSession> 
             let session = entry
                 .map(|e| &e.session)
                 .or_else(|| scan.all.get(&l.session_id));
-            // Bis zum nächsten Scan Git im neuen Codex-Ordner prüfen.
-            // Das bisher zugeordnete Repo kann ein anderer Worktree sein.
-            let moved = session.is_some_and(|s| {
-                s.rollout.is_some() && s.work_dirs.first().unwrap_or(&s.cwd) != &l.cwd
-            });
+            let moved = session.is_some_and(|s| l.moved_since_scan(s));
             let entry = entry.filter(|_| !moved);
             let folder = folder_name(&l.cwd);
             OpenSession {

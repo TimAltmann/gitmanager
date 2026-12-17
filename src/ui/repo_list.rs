@@ -1,4 +1,4 @@
-use crate::claude_live::LiveStatus;
+use crate::claude_live::LiveSession;
 use crate::claude_sessions::matches_words;
 use crate::config::AppConfig;
 use crate::git::RepoInfo;
@@ -116,8 +116,9 @@ pub struct RepoListActions {
     pub pull: Option<PathBuf>,
     /// MR-Chip: (host_key, id) in der MR-Ansicht hervorheben
     pub open_mr: Option<(String, String)>,
-    /// Claude-Chip: Terminal der Session in diesem Ordner fokussieren
-    pub focus_claude: Option<PathBuf>,
+    /// Session-Chip: Claude per PID, Codex per Session-ID fokussieren.
+    pub focus_claude: Option<u32>,
+    pub focus_codex: Option<String>,
     /// `⋯`: Pfad bzw. Branch-Namen in die Zwischenablage
     pub copy_text: Option<String>,
     /// `⋯`: Remote im Browser öffnen
@@ -128,12 +129,18 @@ pub struct RepoListActions {
     pub cleanup: bool,
 }
 
+#[derive(Default)]
+pub struct RepoSessions<'a> {
+    pub claude: Option<&'a LiveSession>,
+    pub codex: Option<&'a LiveSession>,
+}
+
 /// Zusatzdaten für die Karten (statt weiterer Einzelparameter).
 pub struct RepoListContext<'a> {
     /// Offener MR je ausgechecktem Ordner
     pub mrs: &'a HashMap<PathBuf, MrBadge>,
-    /// Live-Status laufender Claude Sessions je Repo-Ordner
-    pub claude: &'a HashMap<PathBuf, LiveStatus>,
+    /// Offene Sessions je normalisiertem Repo-Pfad.
+    pub sessions: &'a HashMap<String, RepoSessions<'a>>,
     /// Ordner, in dem gerade ein Pull läuft (Spinner im ↓-Chip)
     pub pulling: Option<&'a Path>,
     /// Ordner, dessen Branch gerade gewechselt wird (Spinner am Branch)
@@ -146,15 +153,15 @@ pub struct RepoListContext<'a> {
 
 #[cfg(test)]
 impl RepoListContext<'static> {
-    /// Ohne MRs, Claude Sessions und Pull.
+    /// Ohne MRs, AI Sessions und Pull.
     pub fn empty() -> Self {
         static MRS: std::sync::LazyLock<HashMap<PathBuf, MrBadge>> =
             std::sync::LazyLock::new(HashMap::new);
-        static CLAUDE: std::sync::LazyLock<HashMap<PathBuf, LiveStatus>> =
+        static SESSIONS: std::sync::LazyLock<HashMap<String, RepoSessions>> =
             std::sync::LazyLock::new(HashMap::new);
         Self {
             mrs: &MRS,
-            claude: &CLAUDE,
+            sessions: &SESSIONS,
             pulling: None,
             switching: None,
             now: 0,
@@ -1892,10 +1899,10 @@ mod tests {
         let label = mr_chip_text(&badge);
         let mut mrs = std::collections::HashMap::new();
         mrs.insert(repos[0].path.clone(), badge);
-        let claude = std::collections::HashMap::new();
+        let sessions = std::collections::HashMap::new();
         let cx = RepoListContext {
             mrs: &mrs,
-            claude: &claude,
+            sessions: &sessions,
             pulling: None,
             switching: None,
             now: 0,
@@ -1910,25 +1917,41 @@ mod tests {
     }
 
     #[test]
-    fn claude_chip_click_sets_focus_claude() {
+    fn ready_chips_focus_claude_by_pid_and_codex_by_session_id() {
         use crate::claude_live::LiveStatus;
         let config = card_config();
         let mut repos = one_repo();
-        let mrs = std::collections::HashMap::new();
-        let mut claude = std::collections::HashMap::new();
-        claude.insert(repos[0].path.clone(), LiveStatus::Waiting);
-        let cx = RepoListContext {
-            mrs: &mrs,
-            claude: &claude,
-            pulling: None,
-            switching: None,
-            now: 0,
-            fetching: false,
+        let claude = LiveSession {
+            pid: 123,
+            session_id: "s1".into(),
+            cwd: "/tmp/gm-card/app".into(),
+            status: LiveStatus::Idle,
+            status_since_ms: 0,
+            name: None,
+            proc_start: None,
         };
-        let (all, _) = drive(&mut repos, &config, &cx, &["Claude waiting"]);
+        let codex = LiveSession {
+            pid: 0,
+            session_id: "codex:test".into(),
+            ..claude.clone()
+        };
+        let sessions = HashMap::from([(
+            claude.cwd.clone(),
+            RepoSessions {
+                claude: Some(&claude),
+                codex: Some(&codex),
+            },
+        )]);
+        let cx = RepoListContext {
+            sessions: &sessions,
+            ..RepoListContext::empty()
+        };
+        let (all, _) = drive(&mut repos, &config, &cx, &["Claude ready", "Codex ready"]);
+        assert!(all.iter().any(|a| a.focus_claude == Some(123)));
         assert!(all
             .iter()
-            .any(|a| a.focus_claude.as_deref() == Some(Path::new("/tmp/gm-card/app"))));
+            .any(|a| a.focus_codex.as_deref() == Some("codex:test")));
+        assert!(all.iter().all(|a| a.focus_claude != Some(0)));
     }
 
     #[test]

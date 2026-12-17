@@ -160,8 +160,7 @@ struct LivePoll {
 pub(super) struct ClaudeViewState {
     pub(super) scan: SessionScan,
     pub(super) scanning: bool,
-    /// Ansicht wurde einmal geöffnet: ab dann folgt jedem Repo-Scan ein
-    /// Session-Scan, und der Live-Status wird abgefragt
+    /// Session-Scan für die Repo-Karten oder die Session-Ansicht gestartet.
     pub(super) scanned_once: bool,
     /// Zählt gestartete Scans; ein Ergebnis gilt nur für den neuesten
     pub(super) scan_generation: u64,
@@ -264,24 +263,17 @@ impl ClaudeViewState {
         self.scan.entries.len() + extra
     }
 
-    /// Offene Sessions mit ihrem Repo-Ordner als `cwd`: Claude kann z. B. in
-    /// `C:\Code\worktrees` starten und im Worktree weiterarbeiten. Der Scan
-    /// ordnet die Session dem Worktree zu, `live.cwd` bleibt der Startordner.
-    /// Ohne Zuordnung bleibt `cwd` unverändert.
+    pub(super) fn live_sessions(&self) -> impl Iterator<Item = &LiveSession> {
+        self.live.iter().chain(&self.codex.live)
+    }
+
+    /// Claude-spezifische Prüfung vor dem Entfernen eines Worktrees.
     pub(super) fn live_by_repo(&self) -> Vec<LiveSession> {
         self.live
             .iter()
-            .map(|l| {
-                let mut l = l.clone();
-                if let Some(e) = self
-                    .scan
-                    .entries
-                    .iter()
-                    .find(|e| e.session.id == l.session_id)
-                {
-                    l.cwd = e.repo_path.to_string_lossy().into_owned();
-                }
-                l
+            .map(|l| LiveSession {
+                cwd: l.repo_dir(&self.scan).to_string_lossy().into_owned(),
+                ..l.clone()
             })
             .collect()
     }
@@ -296,9 +288,7 @@ impl ClaudeViewState {
 
     /// Offene Sessions, die auf eine Antwort warten.
     pub(super) fn waiting_count(&self) -> usize {
-        self.live
-            .iter()
-            .chain(&self.codex.live)
+        self.live_sessions()
             .filter(|l| l.status == LiveStatus::Waiting)
             .count()
     }
@@ -330,7 +320,7 @@ impl MyApp {
         });
     }
 
-    /// Erster Aufruf der Ansicht: einmal scannen.
+    /// Initialer Scan für Repo-Karten und AI Sessions.
     pub(super) fn ensure_claude_scan(&mut self) {
         if !self.claude.scanned_once {
             self.claude.scanned_once = true;
@@ -339,11 +329,12 @@ impl MyApp {
         }
     }
 
-    /// Nach einem Repo-Scan: Sessions neu zuordnen, sobald die Ansicht
-    /// einmal benutzt wurde.
+    /// Schon für die ersten Repo-Karten die Codex-Rollouts ermitteln.
     pub(super) fn claude_after_scan(&mut self) {
         if self.claude.scanned_once {
             self.start_claude_scan();
+        } else if !self.repos.is_empty() {
+            self.ensure_claude_scan();
         }
     }
 
@@ -369,7 +360,7 @@ impl MyApp {
         self.claude.scanning = false;
     }
 
-    /// Wird der Live-Status überhaupt abgefragt? Vor dem ersten Öffnen nur
+    /// Wird der Live-Status überhaupt abgefragt? Vor dem ersten Scan nur
     /// für Benachrichtigungen, und nicht, solange der Sessions-Ordner fehlt.
     fn live_polling_active(&self, now: Instant) -> bool {
         (self.claude.scanned_once || self.config.claude_notify)
@@ -656,8 +647,7 @@ impl MyApp {
         let now = Instant::now();
         self.refresh_previews(now, ui.ctx());
         let mut actions = ClaudeSessionActions::default();
-        let mut live = self.claude.live.clone();
-        live.extend_from_slice(&self.claude.codex.live);
+        let mut live: Vec<_> = self.claude.live_sessions().cloned().collect();
         crate::claude_live::sort_live(&mut live);
         let mut open = build_open(&live, &self.claude.scan);
         let probes = &mut self.claude.git_probes;
@@ -696,6 +686,11 @@ impl MyApp {
 
     /// Klicks der Ansicht ausführen.
     pub(super) fn apply_claude_actions(&mut self, actions: ClaudeSessionActions) {
+        if let Some(full_paths) = actions.full_paths {
+            self.config.ai_full_paths = full_paths;
+            self.sync_settings_draft(|draft, cfg| draft.ai_full_paths = cfg.ai_full_paths);
+            self.save_config();
+        }
         if let Some(id) = actions.toggle_preview {
             if !self.claude.expanded.remove(&id) {
                 self.claude.expanded.insert(id);
@@ -938,6 +933,18 @@ mod tests {
     }
 
     #[test]
+    fn path_change_is_saved_and_survives_an_open_settings_draft() {
+        let mut app = test_app();
+        app.open_settings();
+        app.apply_claude_actions(ClaudeSessionActions {
+            full_paths: Some(true),
+            ..Default::default()
+        });
+        assert!(app.config.ai_full_paths && app.config_save_pending);
+        assert!(app.settings_state.as_ref().unwrap().draft.ai_full_paths);
+    }
+
+    #[test]
     fn claude_view_first_open_starts_scan() {
         let mut app = test_app();
         app.main_view = MainView::ClaudeSessions;
@@ -973,14 +980,19 @@ mod tests {
     }
 
     #[test]
-    fn repo_scan_rescans_claude_only_after_first_open() {
+    fn first_repo_starts_session_scan_without_opening_ai_sessions() {
         let ctx = egui::Context::default();
         let mut app = test_app();
         app.scan_tx.send(ScanResult::Repos(vec![])).unwrap();
         app.poll_scan(&ctx);
         assert_eq!(app.claude.scan_generation, 0);
 
-        app.ensure_claude_scan();
+        app.config.claude_notify = false;
+        let repo = crate::git::RepoInfo::new("/repo".into(), "main".into(), false, false);
+        app.scan_tx.send(ScanResult::Repos(vec![repo])).unwrap();
+        app.poll_scan(&ctx);
+        assert_eq!(app.claude.scan_generation, 1);
+        assert!(app.live_poll_due(Instant::now()));
         app.scan_tx.send(ScanResult::Repos(vec![])).unwrap();
         app.poll_scan(&ctx);
         assert_eq!(app.claude.scan_generation, 2);
@@ -1175,6 +1187,15 @@ mod tests {
         assert_eq!(app.claude.waiting_count(), 1);
         assert!(app.claude.outbox.is_empty());
         assert!(app.claude.live_by_repo().is_empty());
+        let badges =
+            crate::app::repo_badges::session_badges(app.claude.live_sessions(), &app.claude.scan);
+        assert_eq!(
+            badges[&crate::claude_sessions::path_key("C:/a")]
+                .codex
+                .unwrap()
+                .status,
+            LiveStatus::Waiting
+        );
     }
 
     #[test]

@@ -9,6 +9,7 @@ use egui::{
 };
 
 use crate::claude_live::LiveStatus;
+use crate::claude_sessions::{path_key, Provider};
 use crate::config::{AppConfig, HostAlias, IdeConfig, LanguageProfile};
 use crate::git::{InProgressKind, RepoInfo, RepoState};
 use crate::gitlab::badge::MrBadge;
@@ -50,9 +51,11 @@ const CARD_KEYS: &[&str] = &[
     "repo_behind_tt",
     "repo_mr_chip_tt",
     "repo_mr_draft",
-    "repo_claude_waiting",
-    "repo_claude_working",
-    "repo_claude_tt",
+    "repo_ai_waiting",
+    "repo_ai_working",
+    "repo_ai_ready",
+    "repo_ai_open",
+    "repo_ai_tt",
     "repo_fav_add",
     "repo_fav_remove",
     "repo_more",
@@ -191,13 +194,14 @@ pub fn mr_chip_text(badge: &MrBadge) -> String {
     }
 }
 
-/// Text des Claude-Chips; `None` = kein Chip (Session wartet auf Prompt).
-pub fn claude_chip_text(lang: Language, status: LiveStatus) -> Option<String> {
-    match status {
-        LiveStatus::Waiting => Some(tr(lang, "repo_claude_waiting")),
-        LiveStatus::Busy | LiveStatus::Shell => Some(tr(lang, "repo_claude_working")),
-        LiveStatus::Idle | LiveStatus::Open => None,
-    }
+fn session_chip_text(lang: Language, provider: Provider, status: LiveStatus) -> String {
+    let key = match status {
+        LiveStatus::Waiting => "repo_ai_waiting",
+        LiveStatus::Busy | LiveStatus::Shell => "repo_ai_working",
+        LiveStatus::Idle => "repo_ai_ready",
+        LiveStatus::Open => "repo_ai_open",
+    };
+    tr_fmt(lang, key, &[provider.label()])
 }
 
 // --- Zeichnen ---------------------------------------------------------------
@@ -268,7 +272,7 @@ pub(crate) fn favorite_star(
     }
 }
 
-/// Zeile 2: Status, ↑/↓, MR und Claude als Chips.
+/// Zeile 2: Status, ↑/↓, MR und AI Sessions als Chips.
 pub(crate) fn show_chip_row(
     ui: &mut Ui,
     repo: &RepoInfo,
@@ -337,20 +341,28 @@ pub(crate) fn show_chip_row(
             mr_chip(ui, lang, &p, badge, actions);
         }
 
-        // Laufende Claude Session in diesem Ordner
-        if let Some(status) = cx.claude.get(&repo.path) {
-            if let Some(label) = claude_chip_text(lang, *status) {
-                let accent = if *status == LiveStatus::Waiting {
-                    p.warn_icon
-                } else {
-                    p.run_icon
+        if cx.sessions.is_empty() {
+            return;
+        }
+        if let Some(sessions) = cx.sessions.get(&path_key(&repo.path.to_string_lossy())) {
+            for live in [sessions.claude, sessions.codex].into_iter().flatten() {
+                let provider = Provider::from_key(&live.session_id);
+                let label = session_chip_text(lang, provider, live.status);
+                let accent = match live.status {
+                    LiveStatus::Waiting => p.warn_icon,
+                    LiveStatus::Busy | LiveStatus::Shell => p.run_icon,
+                    LiveStatus::Idle => p.ok_icon,
+                    LiveStatus::Open => ui.visuals().weak_text_color(),
                 };
                 let mut atoms = Atoms::new(());
                 atoms.push_right(icon_image(ICON_SPARKLE, 12.0, accent));
                 atoms.push_right(chip_text(&label, text));
-                let tooltip = tr(lang, "repo_claude_tt");
+                let tooltip = tr(lang, "repo_ai_tt");
                 if chip(ui, atoms, accent, &label, &tooltip, true).clicked() {
-                    actions.focus_claude = Some(repo.path.clone());
+                    match provider {
+                        Provider::Claude => actions.focus_claude = Some(live.pid),
+                        Provider::Codex => actions.focus_codex = Some(live.session_id.clone()),
+                    }
                 }
             }
         }
@@ -931,23 +943,25 @@ mod tests {
     }
 
     #[test]
-    fn claude_chip_texts() {
-        use crate::claude_live::LiveStatus;
-        let de = Language::De;
-        let en = Language::En;
-        assert_eq!(
-            claude_chip_text(de, LiveStatus::Waiting).as_deref(),
-            Some("Claude wartet")
-        );
-        assert_eq!(
-            claude_chip_text(en, LiveStatus::Waiting).as_deref(),
-            Some("Claude waiting")
-        );
-        for s in [LiveStatus::Busy, LiveStatus::Shell] {
-            assert_eq!(claude_chip_text(de, s).as_deref(), Some("Claude arbeitet"));
-            assert_eq!(claude_chip_text(en, s).as_deref(), Some("Claude working"));
+    fn session_chip_texts() {
+        for provider in [Provider::Claude, Provider::Codex] {
+            for (status, de, en) in [
+                (LiveStatus::Waiting, "wartet", "waiting"),
+                (LiveStatus::Busy, "arbeitet", "working"),
+                (LiveStatus::Shell, "arbeitet", "working"),
+                (LiveStatus::Idle, "bereit", "ready"),
+                (LiveStatus::Open, "offen", "open"),
+            ] {
+                assert_eq!(
+                    session_chip_text(Language::De, provider, status),
+                    format!("{} {de}", provider.label())
+                );
+                assert_eq!(
+                    session_chip_text(Language::En, provider, status),
+                    format!("{} {en}", provider.label())
+                );
+            }
         }
-        assert_eq!(claude_chip_text(de, LiveStatus::Idle), None);
     }
 
     #[test]

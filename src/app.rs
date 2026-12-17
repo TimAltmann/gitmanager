@@ -1463,13 +1463,12 @@ impl MyApp {
         if let Some((host_key, id)) = actions.open_mr.take() {
             self.focus_mr(&host_key, &id);
         }
-        if let Some(path) = actions.focus_claude.take() {
-            if let Some(pid) = repo_badges::claude_pid_for(&self.claude.live_by_repo(), &path) {
-                self.apply_claude_actions(crate::ui::claude_sessions::ClaudeSessionActions {
-                    focus: Some(pid),
-                    ..Default::default()
-                });
-            }
+        if actions.focus_claude.is_some() || actions.focus_codex.is_some() {
+            self.apply_claude_actions(crate::ui::claude_sessions::ClaudeSessionActions {
+                focus: actions.focus_claude.take(),
+                focus_codex: actions.focus_codex.take(),
+                ..Default::default()
+            });
         }
         if let Some(text) = actions.copy_text.take() {
             ctx.copy_text(text);
@@ -2956,16 +2955,11 @@ impl eframe::App for MyApp {
                 let fetching = self.git_busy.holds_refs();
                 // K1: „In Repo-Liste zeigen“ hebt eine Karte kurz hervor
                 let highlight = self.repo_highlight_frame(&ctx);
-                // Claude-Chip: Live-Status je Repo-Ordner (leer ohne Abfrage)
-                // Ohne laufende Session nichts zu tun (der Normalfall, je Frame)
-                let claude = if self.claude.live.is_empty() {
-                    HashMap::new()
-                } else {
-                    repo_badges::claude_card_status(&self.claude.live_by_repo(), &self.repos)
-                };
+                let sessions =
+                    repo_badges::session_badges(self.claude.live_sessions(), &self.claude.scan);
                 let card_ctx = RepoListContext {
                     mrs: &self.repo_mrs,
-                    claude: &claude,
+                    sessions: &sessions,
                     pulling: match &self.git_busy {
                         GitBusy::Pull { repo } => Some(repo.as_path()),
                         _ => None,

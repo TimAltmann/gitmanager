@@ -890,6 +890,10 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub claude_notify: bool,
 
+    /// Vollständiger Repo- oder Worktree-Pfad auf den Karten in AI Sessions.
+    #[serde(default)]
+    pub ai_full_paths: bool,
+
     /// Favorisierte Repos/Worktrees (Schlüssel aus `repo_state_key`); stehen
     /// oben in ihrer Liste. Ältere Versionen ignorieren das Feld.
     #[serde(default)]
@@ -1103,6 +1107,7 @@ impl Default for AppConfig {
             claude_default_dir: None,
             folder_files: Vec::new(),
             claude_notify: default_true(),
+            ai_full_paths: false,
             favorite_repos: Vec::new(),
             favorite_sessions: Vec::new(),
         }
@@ -3856,6 +3861,27 @@ mod tests {
         let before = sorted.clone();
         assert!(!sorted.normalize());
         assert_eq!(sorted, before);
+    }
+
+    #[test]
+    fn ai_full_paths_persists_and_defaults_to_folder_names() {
+        let cfg = AppConfig {
+            ai_full_paths: true,
+            ..Default::default()
+        };
+        let mut value = serde_json::to_value(cfg).unwrap();
+        assert!(
+            serde_json::from_value::<AppConfig>(value.clone())
+                .unwrap()
+                .ai_full_paths
+        );
+        value.as_object_mut().unwrap().remove("ai_full_paths");
+        assert!(
+            !serde_json::from_value::<AppConfig>(value)
+                .unwrap()
+                .ai_full_paths
+        );
+        assert!(!AppConfig::default().ai_full_paths);
     }
 
     #[test]

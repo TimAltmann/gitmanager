@@ -6,10 +6,10 @@ use std::path::PathBuf;
 
 use super::{MainView, MyApp};
 use crate::claude_live::{LiveSession, LiveStatus};
-use crate::claude_sessions::path_key;
-use crate::git::RepoInfo;
+use crate::claude_sessions::{path_key, Provider, SessionScan};
 use crate::gitlab::badge::MrBadge;
 use crate::ui::merge_requests::MrFocus;
+use crate::ui::repo_list::RepoSessions;
 
 /// Ein Badge je Ordner; Priorität: eigene vor fremden, dann neuestes
 /// `updated_at`. Bei Gleichstand gewinnt der erste Treffer.
@@ -27,42 +27,26 @@ pub(crate) fn pick_badges(hits: Vec<(PathBuf, MrBadge)>) -> HashMap<PathBuf, MrB
     out
 }
 
-/// Live-Status je Repo-Ordner (gleicher `path_key` wie `cwd` der Session);
-/// teilen sich mehrere Sessions einen Ordner, gewinnt „wartet“.
-pub(crate) fn claude_card_status(
-    live: &[LiveSession],
-    repos: &[RepoInfo],
-) -> HashMap<PathBuf, LiveStatus> {
-    let active: Vec<(String, LiveStatus)> = live
-        .iter()
-        .filter(|s| s.status.badge_priority() > 0)
-        .map(|s| (path_key(&s.cwd), s.status))
-        .collect();
-    let mut out = HashMap::new();
-    if active.is_empty() {
-        return out;
-    }
-    for repo in repos {
-        let key = path_key(&repo.path.to_string_lossy());
-        let best = active
-            .iter()
-            .filter(|(k, _)| *k == key)
-            .map(|(_, s)| *s)
-            .max_by_key(|s| s.badge_priority());
-        if let Some(status) = best {
-            out.insert(repo.path.clone(), status);
+/// Je Ordner und Anbieter die wichtigste Session für Anzeige und Klick.
+/// Rückfragen haben Vorrang, danach Arbeit, Bereitschaft und unbekannter Status.
+pub(crate) fn session_badges<'a>(
+    live: impl Iterator<Item = &'a LiveSession>,
+    scan: &SessionScan,
+) -> HashMap<String, RepoSessions<'a>> {
+    let mut out = HashMap::<String, RepoSessions>::new();
+    let rank = |s: &LiveSession| (s.status.rank(), s.status == LiveStatus::Open);
+    for session in live {
+        let key = path_key(&session.repo_dir(scan).to_string_lossy());
+        let badges = out.entry(key).or_default();
+        let slot = match Provider::from_key(&session.session_id) {
+            Provider::Claude => &mut badges.claude,
+            Provider::Codex => &mut badges.codex,
+        };
+        if slot.is_none_or(|old| rank(session) < rank(old)) {
+            *slot = Some(session);
         }
     }
     out
-}
-
-/// PID der Session für den Klick auf den Claude-Chip (wartende zuerst).
-pub(crate) fn claude_pid_for(live: &[LiveSession], path: &std::path::Path) -> Option<u32> {
-    let key = path_key(&path.to_string_lossy());
-    live.iter()
-        .filter(|s| s.status.badge_priority() > 0 && path_key(&s.cwd) == key)
-        .max_by_key(|s| s.status.badge_priority())
-        .map(|s| s.pid)
 }
 
 /// Läuft (egal in welchem Zustand) eine Claude Session in diesem Ordner?
@@ -117,7 +101,6 @@ mod tests {
     use crate::gitlab::model::{MergeRequest, MrSnapshot, UninvolvedList};
     use crate::gitlab::remote::GlabHost;
     use crate::gitlab::remote::RemoteInfo;
-    use std::path::Path;
 
     const HOST: &str = "gitlab.example.com";
 
@@ -349,26 +332,28 @@ mod tests {
     }
 
     #[test]
-    fn claude_card_status_waiting_wins_and_idle_hidden() {
-        let repos = vec![
-            RepoInfo::new(PathBuf::from("/code/app"), "main".into(), false, false),
-            RepoInfo::new(PathBuf::from("/code/web"), "main".into(), false, false),
-            RepoInfo::new(PathBuf::from("/code/idle"), "main".into(), false, false),
-        ];
-        let sessions = vec![
+    fn badges_pick_one_session_per_provider_and_keep_the_focus_target() {
+        let mut sessions = [
             live(1, "/code/app", LiveStatus::Busy),
             live(2, "/code/app", LiveStatus::Waiting),
             live(3, "/code/web", LiveStatus::Shell),
-            live(4, "/code/idle", LiveStatus::Idle),
-            live(5, "/elsewhere", LiveStatus::Waiting),
+            live(4, "/code/web", LiveStatus::Idle),
+            live(5, "/code/idle", LiveStatus::Idle),
+            live(0, "/code/app/", LiveStatus::Idle),
+            live(0, "/code/app", LiveStatus::Open),
+            live(0, "/code/web", LiveStatus::Busy),
+            live(0, "/code/web", LiveStatus::Waiting),
         ];
-        let map = claude_card_status(&sessions, &repos);
-        assert_eq!(map.len(), 2);
-        assert_eq!(map[&PathBuf::from("/code/app")], LiveStatus::Waiting);
-        assert_eq!(map[&PathBuf::from("/code/web")], LiveStatus::Shell);
-        assert!(claude_card_status(&[], &repos).is_empty());
-        // Klick fokussiert die wartende Session
-        assert_eq!(claude_pid_for(&sessions, Path::new("/code/app")), Some(2));
-        assert_eq!(claude_pid_for(&sessions, Path::new("/code/idle")), None);
+        for (i, session) in sessions[5..].iter_mut().enumerate() {
+            session.session_id = format!("codex:{i}");
+        }
+        let map = session_badges(sessions.iter(), &SessionScan::default());
+        assert_eq!(map.len(), 3);
+        assert_eq!(map["/code/app"].claude.unwrap().pid, 2);
+        assert_eq!(map["/code/app"].codex.unwrap().session_id, "codex:0");
+        assert_eq!(map["/code/web"].claude.unwrap().pid, 3);
+        assert_eq!(map["/code/web"].codex.unwrap().session_id, "codex:3");
+        assert_eq!(map["/code/idle"].claude.unwrap().pid, 5);
+        assert!(map["/code/idle"].codex.is_none());
     }
 }

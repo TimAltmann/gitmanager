@@ -29,6 +29,8 @@ use crate::ui::icons::{
 /// Was der Nutzer in der Ansicht ausgelöst hat.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ClaudeSessionActions {
+    /// Pfadanzeige für offene und vergangene Sessions speichern.
+    pub full_paths: Option<bool>,
     /// Startordner zum Fortsetzen, zugeordnetes Repo für die Nutzung.
     pub resume: Option<SessionEntry>,
     /// Terminal der laufenden Instanz (PID) nach vorne holen
@@ -127,11 +129,6 @@ pub fn show_claude_sessions(
         previews,
     } = *data;
     let lang = config.language;
-    if open.is_empty() && entries.is_empty() {
-        show_empty(ui, scanning, lang);
-        return;
-    }
-
     let mut open_hits = Vec::new();
     let mut rest = Vec::new();
     ui.horizontal_wrapped(|ui| {
@@ -192,7 +189,18 @@ pub fn show_claude_sessions(
         {
             filters.favorites_only = !filters.favorites_only;
         }
+        let mut full_paths = config.ai_full_paths;
+        if ui
+            .checkbox(&mut full_paths, tr(lang, "ai_full_paths"))
+            .changed()
+        {
+            actions.full_paths = Some(full_paths);
+        }
     });
+    if open.is_empty() && entries.is_empty() {
+        show_empty(ui, scanning, lang);
+        return;
+    }
     filters.apply(&mut open_hits, &mut rest, &config.favorite_sessions);
     ui.add_space(6.0);
     if open_hits.iter().any(|o| o.live.status.animated()) {
@@ -231,9 +239,12 @@ pub fn show_claude_sessions(
                         ui.add_space(4.0);
                         for o in &open_hits {
                             let preview = Preview::of(&o.live.session_id, expanded, previews);
-                            culled(ui, open_card_id(o), false, |ui| {
-                                show_open_card(ui, o, config, now_ms, preview, actions)
-                            });
+                            culled(
+                                ui,
+                                open_card_id(o).with(config.ai_full_paths),
+                                false,
+                                |ui| show_open_card(ui, o, config, now_ms, preview, actions),
+                            );
                             ui.add_space(6.0);
                         }
                     });
@@ -251,7 +262,7 @@ pub fn show_claude_sessions(
                         ui.add_space(4.0);
                         for e in &rest {
                             let preview = Preview::of(&e.session.id, expanded, previews);
-                            culled(ui, card_id(e), false, |ui| {
+                            culled(ui, card_id(e).with(config.ai_full_paths), false, |ui| {
                                 show_session_card(ui, e, config, now_secs, preview, actions)
                             });
                             ui.add_space(6.0);
@@ -394,9 +405,16 @@ fn clickable_card(
 }
 
 /// Fußzeile: Ort · Branch · Zeit (leere Teile entfallen).
-fn footer(ui: &mut Ui, place: &str, branch: Option<&str>, time: Option<String>) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(place).size(11.0).weak());
+fn footer(
+    ui: &mut Ui,
+    place: &str,
+    full_path: Option<&Path>,
+    branch: Option<&str>,
+    time: Option<String>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        let place = full_path.map_or_else(|| place.into(), |p| p.to_string_lossy());
+        ui.add(egui::Label::new(RichText::new(place).size(11.0).weak()).wrap());
         if let Some(branch) = branch {
             ui.label(RichText::new("·").size(11.0).weak());
             ui.add(
@@ -599,6 +617,7 @@ fn show_session_card(
                         footer(
                             ui,
                             &entry.repo_name,
+                            config.ai_full_paths.then_some(entry.repo_path.as_path()),
                             session.git_branch.as_deref(),
                             Some(relative_time(session.last_activity, now_secs, lang)),
                         );
@@ -959,7 +978,13 @@ fn show_open_card(
                                     .truncate(),
                             );
                         }
-                        footer(ui, &o.place, o.branch.as_deref(), None);
+                        footer(
+                            ui,
+                            &o.place,
+                            config.ai_full_paths.then(|| o.work_dir()),
+                            o.branch.as_deref(),
+                            None,
+                        );
                     });
                 });
             });
@@ -1224,6 +1249,65 @@ mod tests {
             output.drop_without_applying_deltas();
         }
         (actions, labels)
+    }
+
+    #[test]
+    fn full_paths_toggle_and_card_locations_cover_history_and_open_sessions() {
+        let mut config = de_config();
+        let mut current = open(0, "codex:thread", "Offen", LiveStatus::Idle);
+        current.repo_path = Some(PathBuf::from(r"C:\worktrees\repo"));
+        let history = entry("previous", "Verlauf");
+        let draw = |config: &AppConfig| {
+            let data = ViewData {
+                open: std::slice::from_ref(&current),
+                entries: std::slice::from_ref(&history),
+                scanning: false,
+                config,
+                now_ms: 10_000,
+                expanded: &HashSet::new(),
+                previews: &HashMap::new(),
+            };
+            click_label("Vollständige Pfade", |ui, a| {
+                show_claude_sessions(
+                    ui,
+                    &data,
+                    &mut String::new(),
+                    &mut SessionFilters::default(),
+                    a,
+                );
+            })
+        };
+        let (actions, short) = draw(&config);
+        assert_eq!(actions.full_paths, Some(true));
+        assert_eq!(short.iter().filter(|l| *l == "repo").count(), 2);
+        config.ai_full_paths = true;
+        let (actions, full) = draw(&config);
+        assert_eq!(actions.full_paths, Some(false));
+        assert!(full.iter().any(|l| l == r"C:\worktrees\repo"), "{full:?}");
+        assert!(full.iter().any(|l| l == r"C:\repo"));
+        current.repo_path = None;
+        let (_, outside) = click_label("", |ui, a| {
+            show_open_card(ui, &current, &config, 0, Preview::Collapsed, a);
+        });
+        assert!(outside.contains(&current.live.cwd));
+    }
+
+    #[test]
+    fn long_paths_wrap_within_the_card() {
+        let short = open(1, "a", "Kurz", LiveStatus::Idle);
+        let mut long = open(2, "b", "Lang", LiveStatus::Idle);
+        long.repo_path = Some(PathBuf::from("a".repeat(500)));
+        let config = AppConfig {
+            ai_full_paths: true,
+            ..Default::default()
+        };
+        let (ctx, _) = run_ui(open_card_id(&short), on_body, false, |ui, a| {
+            show_open_card(ui, &short, &config, 0, Preview::Collapsed, a);
+            show_open_card(ui, &long, &config, 0, Preview::Collapsed, a);
+        });
+        let rect = |o: &OpenSession| ctx.read_response(open_card_id(o)).unwrap().rect;
+        assert_eq!(rect(&short).width(), rect(&long).width());
+        assert!(rect(&short).height() < rect(&long).height());
     }
 
     #[test]
@@ -1625,6 +1709,7 @@ mod tests {
             "view_claude_tt",
             "ai_all",
             "ai_favorites",
+            "ai_full_paths",
             "ai_filtered_empty",
             "ai_history_hint",
             "codex_open",
