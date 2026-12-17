@@ -1966,10 +1966,13 @@ mod tests {
             ..RepoListContext::empty()
         };
         let (all, _) = drive(&mut repos, &config, &cx, &["Claude ready", "Codex ready"]);
-        assert!(all.iter().any(|a| a.focus_claude == Some(123)));
-        assert!(all
-            .iter()
-            .any(|a| a.focus_codex.as_deref() == Some("codex:test")));
+        let focus = crate::claude_live::TERMINAL_FOCUS;
+        assert_eq!(all.iter().any(|a| a.focus_claude == Some(123)), focus);
+        assert_eq!(
+            all.iter()
+                .any(|a| a.focus_codex.as_deref() == Some("codex:test")),
+            focus
+        );
         assert!(all.iter().all(|a| a.focus_claude != Some(0)));
     }
 

@@ -8,7 +8,7 @@ use chrono::{DateTime, FixedOffset, Local, NaiveDate, TimeZone};
 use regex::Regex;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -23,6 +23,19 @@ pub fn ticket_regex(pattern: &str) -> Result<Option<Regex>, regex::Error> {
         .map(Some)
 }
 
+/// Präfixe von Standards und Versionen, die wie Ticketnummern aussehen
+/// (`UTF-8`, `SHA-256`, `ISO-8601`, `GPT-4`).
+const NOT_TICKETS: &[&str] = &[
+    "AES", "ECMA", "GPT", "HTTP", "IEC", "IEEE", "ISO", "MD", "RFC", "RSA", "SHA", "SSL", "TLS",
+    "UCS", "UTF",
+];
+
+fn looks_like_standard(found: &str) -> bool {
+    found
+        .split_once('-')
+        .is_some_and(|(prefix, _)| NOT_TICKETS.contains(&prefix))
+}
+
 pub fn ticket<'a>(
     regex: Option<&Regex>,
     title: &'a str,
@@ -32,7 +45,7 @@ pub fn ticket<'a>(
     [Some(title), branch].into_iter().flatten().find_map(|s| {
         regex
             .find_iter(s)
-            .find(|m| !m.is_empty())
+            .find(|m| !m.is_empty() && !looks_like_standard(m.as_str()))
             .map(|m| m.as_str())
     })
 }
@@ -169,18 +182,45 @@ struct Context {
     cwd: Option<String>,
 }
 
-fn activity(
+/// Bisher ausgewerteter Teil eines Logs. Ein wachsendes Log wird ab
+/// `consumed` mit dem dort gültigen Arbeitsordner weitergelesen.
+#[derive(Default)]
+struct Progress {
+    /// Tage ohne den Branch aus den Rollout-Metadaten (kommt in `build`)
+    days: Days,
+    cwd: Option<Arc<str>>,
+    /// Bytes bis zum Ende der letzten vollständigen Zeile
+    consumed: u64,
+}
+
+#[cfg(test)]
+fn activity(reader: impl BufRead, provider: Provider, zone: &impl TimeZone) -> io::Result<Days> {
+    let mut progress = Progress::default();
+    read_activity(reader, provider, zone, &mut progress)?;
+    Ok(progress.days)
+}
+
+fn read_activity(
     mut reader: impl BufRead,
     provider: Provider,
     zone: &impl TimeZone,
-) -> io::Result<Days> {
-    let mut days = Days::new();
+    progress: &mut Progress,
+) -> io::Result<()> {
+    let Progress {
+        days,
+        cwd,
+        consumed,
+    } = progress;
     let mut line = Vec::new();
-    let mut cwd: Option<Arc<str>> = None;
     loop {
         line.clear();
-        if reader.read_until(b'\n', &mut line)? == 0 {
-            return Ok(days);
+        let read = reader.read_until(b'\n', &mut line)?;
+        if read == 0 {
+            return Ok(());
+        }
+        // Eine noch unvollständige letzte Zeile beim nächsten Mal erneut lesen.
+        if line.ends_with(b"\n") {
+            *consumed += read as u64;
         }
         let Ok(event) = serde_json::from_slice::<Event>(&line) else {
             continue;
@@ -199,7 +239,7 @@ fn activity(
         if let Some(dir) =
             dir.filter(|d| !d.trim().is_empty() && Some(d.as_str()) != cwd.as_deref())
         {
-            cwd = Some(dir.into());
+            *cwd = Some(dir.into());
         }
         if event.kind == "session_meta" {
             continue;
@@ -213,7 +253,7 @@ fn activity(
         };
         let t = t.fixed_offset();
         include(
-            &mut days,
+            days,
             Span {
                 cwd: cwd.clone(),
                 first: t,
@@ -226,34 +266,68 @@ fn activity(
 
 struct Cached {
     stamp: (SystemTime, u64),
-    days: Days,
+    progress: Progress,
 }
 
 #[derive(Default)]
 pub struct Cache(HashMap<LogPart, Cached>);
 
+/// Endet das Log an `offset` mit einem Zeilenumbruch? Sonst wurde die Datei
+/// ersetzt statt verlängert und muss ganz gelesen werden.
+fn line_end_at(file: &mut File, offset: u64) -> io::Result<bool> {
+    if offset == 0 {
+        return Ok(true);
+    }
+    let mut last = [0];
+    file.seek(SeekFrom::Start(offset - 1))?;
+    file.read_exact(&mut last)?;
+    Ok(last[0] == b'\n')
+}
+
 impl Cache {
     fn read(&mut self, part: &LogPart, provider: Provider) -> io::Result<Cached> {
         let meta = part.path.metadata()?;
         let stamp = (meta.modified()?, meta.len());
-        if let Some(hit) = self.0.remove(part).filter(|c| c.stamp == stamp) {
-            return Ok(hit);
+        let old = match self.0.remove(part) {
+            Some(hit) if hit.stamp == stamp => return Ok(hit),
+            old => old,
+        };
+        let mut file = File::open(&part.path)?;
+        let limit = part.end.unwrap_or(u64::MAX);
+        // Laufende Sessions hängen nur an. Dann ab der letzten vollständigen
+        // Zeile weiterlesen, statt große Logs alle 30 s ganz einzulesen.
+        if !is_compressed(&part.path) {
+            if let Some(mut progress) = old
+                .map(|c| c.progress)
+                .filter(|p| p.consumed > 0 && p.consumed <= stamp.1.min(limit))
+            {
+                if line_end_at(&mut file, progress.consumed)? {
+                    file.seek(SeekFrom::Start(progress.consumed))?;
+                    let rest = limit.saturating_sub(progress.consumed);
+                    read_activity(
+                        BufReader::new(file.take(rest)),
+                        provider,
+                        &Local,
+                        &mut progress,
+                    )?;
+                    return Ok(Cached { stamp, progress });
+                }
+                file.seek(SeekFrom::Start(0))?;
+            }
         }
-        let file = File::open(&part.path)?;
         let reader: Box<dyn Read> = if is_compressed(&part.path) {
             Box::new(zstd::Decoder::new(file)?)
         } else {
             Box::new(file)
         };
-        let mut days = activity(
-            BufReader::new(reader.take(part.end.unwrap_or(u64::MAX))),
+        let mut progress = Progress::default();
+        read_activity(
+            BufReader::new(reader.take(limit)),
             provider,
             &Local,
+            &mut progress,
         )?;
-        for span in days.values_mut().filter(|s| s.branch.is_none()) {
-            span.branch.clone_from(&part.recorded_branch);
-        }
-        Ok(Cached { stamp, days })
+        Ok(Cached { stamp, progress })
     }
 
     /// Teure Dateizugriffe nur beim ersten Aufruf und für geänderte Dateien.
@@ -275,8 +349,12 @@ impl Cache {
                     journal.unreadable += 1;
                     continue;
                 };
-                for span in cached.days.values() {
-                    include(&mut days, span.clone());
+                for span in cached.progress.days.values() {
+                    let mut span = span.clone();
+                    if span.branch.is_none() {
+                        span.branch.clone_from(&part.recorded_branch);
+                    }
+                    include(&mut days, span);
                 }
                 updated.insert(part, cached);
             }
@@ -330,6 +408,14 @@ mod tests {
         );
         assert_eq!(ticket(re.as_ref(), "Refresh", branch), Some("API-87"));
         assert_eq!(ticket(re.as_ref(), "Refresh", None), None);
+        assert_eq!(
+            ticket(re.as_ref(), "Fix UTF-8 and SHA-256 via GPT-4", branch),
+            Some("API-87")
+        );
+        assert_eq!(
+            ticket(re.as_ref(), "ISO-8601 dates for APP-3", branch),
+            Some("APP-3")
+        );
         assert!(ticket_regex("[").is_err());
         assert!(ticket_regex(" ").unwrap().is_none());
         let mut cfg = serde_json::to_value(AppConfig::default()).unwrap();
@@ -575,6 +661,63 @@ mod tests {
         assert!(days[0].same_topic(days[1]));
         assert!(days[1].same_topic(days[0]));
         assert!(days[1].same_topic(days[2]));
+    }
+
+    #[test]
+    fn growing_log_is_continued_and_matches_a_full_read() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let part = LogPart::whole(path.clone(), Some("main".into()));
+        let first = concat!(
+            r#"{"type":"user","timestamp":"2026-03-02T08:00:00Z","cwd":"/a"}"#,
+            "\n",
+            r#"{"type":"assistant","timestamp":"2026-03-02T09:00:00Z","gitBranch":"APP-1"}"#,
+            "\n",
+            r#"{"type":"assistant","timestamp":"2026-03-02T09:30:00Z""#,
+        );
+        fs::write(&path, first).unwrap();
+        let mut cache = Cache::default();
+        let read = |cache: &mut Cache| {
+            let cached = cache.read(&part, Provider::Claude).unwrap();
+            let progress = &cached.progress;
+            let days: Vec<_> = progress
+                .days
+                .values()
+                .map(|s| (s.first, s.last, s.cwd.clone(), s.branch.clone()))
+                .collect();
+            let consumed = progress.consumed;
+            cache.0.insert(part.clone(), cached);
+            (days, consumed)
+        };
+        let (_, consumed) = read(&mut cache);
+        let complete = first.rfind('\n').unwrap() as u64 + 1;
+        assert_eq!(consumed, complete, "angeschnittene Zeile nicht zählen");
+
+        let more = concat!(
+            "}\n",
+            r#"{"type":"user","timestamp":"2026-03-03T10:00:00Z"}"#,
+            "\n",
+        );
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(more.as_bytes())
+            .unwrap();
+        let continued = read(&mut cache);
+        let full = read(&mut Cache::default());
+        assert_eq!(continued, full);
+        assert_eq!(continued.0.len(), 2);
+        assert_eq!(
+            continued.0[1].2.as_deref(),
+            Some("/a"),
+            "Ordner bleibt gültig"
+        );
+
+        // Ersetzt statt verlängert: ganz neu lesen
+        fs::write(&path, format!("{}\n", "x".repeat(200))).unwrap();
+        assert!(read(&mut cache).0.is_empty());
     }
 
     #[test]

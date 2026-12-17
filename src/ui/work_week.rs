@@ -102,12 +102,13 @@ fn week_range(start: NaiveDate, lang: Language) -> String {
     }
 }
 
-fn count(n: usize) -> String {
-    if n == 1 {
-        "1 Session".into()
-    } else {
-        format!("{n} Sessions")
-    }
+fn count(lang: Language, n: usize) -> String {
+    count_text(lang, n, "week_one_session", "week_sessions")
+}
+
+/// Kurzname des Wochentags (zwei Zeichen, nicht Bytes).
+fn weekday_short(day: NaiveDate, lang: Language) -> String {
+    weekday(day, lang).chars().take(2).collect()
 }
 
 /// Der Tagesindex ist nach Beginn sortiert. Die erste Session bestimmt
@@ -225,7 +226,7 @@ impl View {
             "week_status",
             &[
                 &count_text(lang, tickets.len(), "week_one_ticket", "week_tickets"),
-                &count(sessions.len()),
+                &count(lang, sessions.len()),
             ],
         )
     }
@@ -316,7 +317,7 @@ impl View {
                     .strong(),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.weak(count(entries.len()));
+                ui.weak(count(lang, entries.len()));
             });
         });
         ui.add_space(7.);
@@ -378,7 +379,7 @@ impl View {
                     ui.horizontal_wrapped(|ui| {
                         for d in self.dates() {
                             for item in self.entries(d).iter().filter(|e| s.same_topic(e)) {
-                                let text = format!("{}  {}", &weekday(d, lang)[..2], item.times());
+                                let text = format!("{}  {}", weekday_short(d, lang), item.times());
                                 if ui
                                     .selectable_label(day == d && item.id == s.id, text)
                                     .on_hover_text(&item.title)
@@ -422,11 +423,11 @@ impl View {
             "{}, {} · {}",
             weekday(day, lang),
             date(day, lang),
-            count(entries.len())
+            count(lang, entries.len())
         );
         resp.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, selected, &label));
         let paint = ui.painter();
-        let text = format!("{}  {:02}", &weekday(day, lang)[..2], day.day());
+        let text = format!("{}  {:02}", weekday_short(day, lang), day.day());
         paint.text(
             r.min + vec2(11., 9.),
             Align2::LEFT_TOP,
@@ -441,7 +442,7 @@ impl View {
         paint.text(
             r.left_bottom() + vec2(11., -9.),
             Align2::LEFT_BOTTOM,
-            count(entries.len()),
+            count(lang, entries.len()),
             FontId::proportional(11.5),
             p.text2,
         );
@@ -507,7 +508,7 @@ fn group_header(
     let ticket = group[0].ticket.as_deref().unwrap_or_default();
     let accent = color(group[0], p);
     let (r, resp) = card(ui, vec2(ui.available_width(), 46.), selected, accent, p);
-    let sessions = count(group.len());
+    let sessions = count(lang, group.len());
     let duration = duration_text(total(group));
     let label = format!("{ticket} · {sessions} · {duration}");
     resp.widget_info(|| WidgetInfo::selected(WidgetType::CollapsingHeader, true, expanded, &label));

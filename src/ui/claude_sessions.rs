@@ -947,7 +947,11 @@ fn show_open_card(
     let lang = config.language;
     let stroke = egui::Stroke::new(1.5_f32, status_color(o.live.status));
     let provider = Provider::from_key(&o.live.session_id);
-    let tooltip = format!("{}\n{}", tr(lang, "claude_focus_tt"), o.live.cwd);
+    let tooltip = if crate::claude_live::TERMINAL_FOCUS {
+        format!("{}\n{}", tr(lang, "claude_focus_tt"), o.live.cwd)
+    } else {
+        o.live.cwd.clone()
+    };
     let mut star_clicked = false;
     let clicked = clickable_card(
         ui,
@@ -992,6 +996,11 @@ fn show_open_card(
         |ui| show_preview(ui, preview, lang, provider),
     );
     if clicked && !star_clicked && actions.toggle_preview.is_none() {
+        // Ohne Fensterfokus öffnet der Klick wenigstens die Vorschau.
+        if !crate::claude_live::TERMINAL_FOCUS {
+            actions.toggle_preview = Some(o.live.session_id.clone());
+            return;
+        }
         match provider {
             Provider::Claude => actions.focus = Some(o.live.pid),
             Provider::Codex => actions.focus_codex = Some(o.live.session_id.clone()),
@@ -1002,7 +1011,7 @@ fn show_open_card(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::claude_live::LiveSession;
+    use crate::claude_live::{LiveSession, TERMINAL_FOCUS};
     use crate::claude_sessions::AiSession;
     use crate::i18n::{tr, Language};
     use std::path::PathBuf;
@@ -1392,8 +1401,13 @@ mod tests {
         });
         assert_eq!(actions.focus, None);
         assert_eq!(actions.resume, None);
-        assert_eq!(actions.toggle_preview, None);
-        assert_eq!(actions.focus_codex.as_deref(), Some("codex:a"));
+        if TERMINAL_FOCUS {
+            assert_eq!(actions.toggle_preview, None);
+            assert_eq!(actions.focus_codex.as_deref(), Some("codex:a"));
+        } else {
+            assert_eq!(actions.toggle_preview.as_deref(), Some("codex:a"));
+            assert_eq!(actions.focus_codex, None);
+        }
     }
 
     #[test]
@@ -1404,8 +1418,11 @@ mod tests {
             show_open_card(ui, &o, &config, 0, Preview::Collapsed, a)
         };
         let (actions, labels) = click_label(&o.title, draw);
-        assert_eq!(actions.focus, Some(4016));
-        assert_eq!(actions.toggle_preview, None);
+        assert_eq!(actions.focus, TERMINAL_FOCUS.then_some(4016));
+        assert_eq!(
+            actions.toggle_preview.as_deref(),
+            (!TERMINAL_FOCUS).then_some("a1")
+        );
         assert!(!labels
             .iter()
             .any(|label| label == "Anzeigen" || label == "Show"));
@@ -1454,7 +1471,7 @@ mod tests {
                     a,
                 );
             });
-            assert_eq!(actions.focus, Some(4016), "{status:?}");
+            assert_eq!(actions.focus, TERMINAL_FOCUS.then_some(4016), "{status:?}");
             assert_eq!(actions.resume, None);
         }
     }

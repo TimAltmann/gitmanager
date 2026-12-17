@@ -285,6 +285,10 @@ pub(crate) fn focus_codex_window(_hwnd: isize) -> bool {
     false
 }
 
+/// Kann GitManager das Terminal einer Session nach vorn holen? Bisher nur
+/// unter Windows; sonst bietet die Oberfläche den Klick gar nicht erst an.
+pub const TERMINAL_FOCUS: bool = cfg!(windows);
+
 /// Holt das Terminal-Fenster der Instanz `pid` in den Vordergrund.
 #[cfg(windows)]
 pub fn focus_session_window(pid: u32) -> bool {

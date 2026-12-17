@@ -150,6 +150,8 @@ pub(super) struct NoticeText {
 }
 /// Frühestens so oft neu scannen, wenn sich die offenen Sessions ändern
 const RESCAN_ON_LIVE_CHANGE: Duration = Duration::from_secs(5);
+/// Längste Pause zwischen Suchläufen nach ungelösten Codex-Sperren.
+const CODEX_RETRY_MAX: Duration = Duration::from_secs(60);
 
 struct LivePoll {
     claude: Option<Vec<LiveSession>>,
@@ -169,6 +171,9 @@ pub(super) struct ClaudeViewState {
     /// (lief gerade einer oder war gedrosselt)
     rescan_pending: bool,
     codex_retry_interval: Duration,
+    /// Offene Codex-Sperren, die auch der Scan mit längster Pause nicht
+    /// auflösen konnte. Erst bei geänderten Sperren wieder suchen.
+    codex_gave_up: Option<(bool, Vec<String>)>,
     /// Nur das Ergebnis des letzten Klicks darf den Fokus ändern.
     focus_rx: Option<Receiver<Option<isize>>>,
     git_probes: HashMap<PathBuf, GitProbe>,
@@ -182,7 +187,7 @@ pub(super) struct ClaudeViewState {
     pub(super) live_inflight: bool,
     pub(super) last_live_poll: Option<Instant>,
     // Claude-spezifische Benachrichtigungen und Terminal-PIDs getrennt halten.
-    codex: Arc<Snapshot>,
+    pub(super) codex: Arc<Snapshot>,
     targets: Arc<Targets>,
     live_tx: Sender<LivePoll>,
     live_rx: Receiver<LivePoll>,
@@ -219,6 +224,7 @@ impl ClaudeViewState {
             last_scan_start: None,
             rescan_pending: false,
             codex_retry_interval: RESCAN_ON_LIVE_CHANGE,
+            codex_gave_up: None,
             focus_rx: None,
             git_probes: HashMap::new(),
             search: String::new(),
@@ -267,10 +273,10 @@ impl ClaudeViewState {
         self.live.iter().chain(&self.codex.live)
     }
 
-    /// Claude-spezifische Prüfung vor dem Entfernen eines Worktrees.
+    /// Offene Claude- und Codex-Sessions mit ihrem Repo-Ordner als `cwd`
+    /// (Prüfung vor dem Entfernen eines Worktrees).
     pub(super) fn live_by_repo(&self) -> Vec<LiveSession> {
-        self.live
-            .iter()
+        self.live_sessions()
             .map(|l| LiveSession {
                 cwd: l.repo_dir(&self.scan).to_string_lossy().into_owned(),
                 ..l.clone()
@@ -281,7 +287,7 @@ impl ClaudeViewState {
     /// Startordner und Repo-Ordner der offenen Sessions (für „läuft dort
     /// eine Session?“ vor dem Entfernen eines Worktrees).
     pub(super) fn live_any_place(&self) -> Vec<LiveSession> {
-        let mut all = self.live.clone();
+        let mut all: Vec<LiveSession> = self.live_sessions().cloned().collect();
         all.extend(self.live_by_repo());
         all
     }
@@ -292,6 +298,13 @@ impl ClaudeViewState {
             .filter(|l| l.status == LiveStatus::Waiting)
             .count()
     }
+}
+
+/// Gibt es Claude- oder Codex-Sessions auf diesem Rechner? Zwei `stat`
+/// nach einem Repo-Scan, nicht pro Frame.
+fn ai_dirs_exist() -> bool {
+    claude_projects_dir().is_some()
+        || codex_sessions::codex_home().is_some_and(|home| home.join("sessions").is_dir())
 }
 
 impl MyApp {
@@ -330,10 +343,11 @@ impl MyApp {
     }
 
     /// Schon für die ersten Repo-Karten die Codex-Rollouts ermitteln.
+    /// Ohne Claude- und Codex-Ordner erst beim Öffnen von AI Sessions.
     pub(super) fn claude_after_scan(&mut self) {
         if self.claude.scanned_once {
             self.start_claude_scan();
-        } else if !self.repos.is_empty() {
+        } else if !self.repos.is_empty() && ai_dirs_exist() {
             self.ensure_claude_scan();
         }
     }
@@ -418,6 +432,7 @@ impl MyApp {
         if snapshot.changed(&self.claude.codex) {
             self.claude.rescan_pending = true;
             self.claude.codex_retry_interval = RESCAN_ON_LIVE_CHANGE;
+            self.claude.codex_gave_up = None;
         }
         self.claude.codex = Arc::new(snapshot);
         self.apply_live_result(poll.claude);
@@ -457,12 +472,23 @@ impl MyApp {
             .map_or(Duration::MAX, |t| t.elapsed());
         if self.claude.rescan_pending && elapsed >= RESCAN_ON_LIVE_CHANGE {
             self.start_claude_scan();
-        } else if self.claude.codex.needs_discovery() && elapsed >= self.claude.codex_retry_interval
+        } else if let Some(key) = self
+            .claude
+            .codex
+            .discovery_key()
+            .filter(|key| self.claude.codex_gave_up.as_ref() != Some(key))
         {
+            if elapsed < self.claude.codex_retry_interval {
+                return;
+            }
             // Auch Subagenten und fremde Repos halten Sperren. Solange sich
-            // die Sperren nicht ändern, zunehmend seltener nachsehen.
+            // die Sperren nicht ändern, zunehmend seltener nachsehen und nach
+            // dem Versuch mit der längsten Pause ganz aufhören.
+            if self.claude.codex_retry_interval >= CODEX_RETRY_MAX {
+                self.claude.codex_gave_up = Some(key);
+            }
             self.claude.codex_retry_interval =
-                (self.claude.codex_retry_interval * 2).min(Duration::from_secs(60));
+                (self.claude.codex_retry_interval * 2).min(CODEX_RETRY_MAX);
             self.start_claude_scan();
         }
     }
@@ -1254,6 +1280,49 @@ mod tests {
     }
 
     #[test]
+    fn codex_stops_retrying_unresolvable_locks_until_they_change() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("thread-writer-locks");
+        std::fs::create_dir(&dir).unwrap();
+        let hold = |id: &str| {
+            let lock = std::fs::File::create(dir.join(format!("{id}.lock"))).unwrap();
+            lock.lock().unwrap();
+            lock
+        };
+        let _first = hold("019b1122-aabb-7ccd-8eff-000011112222");
+        let mut app = test_app();
+        app.claude.scanned_once = true;
+        let poll = |app: &mut MyApp| {
+            let codex = app.claude.codex.poll(home.path(), &app.claude.targets);
+            app.apply_live_poll(LivePoll {
+                claude: None,
+                codex,
+            });
+            app.apply_claude_result(SessionScan::default());
+            app.claude.last_scan_start = Some(Instant::now() - CODEX_RETRY_MAX);
+        };
+        poll(&mut app);
+        let mut scans = app.claude.scan_generation;
+        for _ in 0..20 {
+            poll(&mut app);
+        }
+        assert!(app.claude.scan_generation > scans, "erst mehrere Versuche");
+        scans = app.claude.scan_generation;
+        for _ in 0..5 {
+            poll(&mut app);
+        }
+        assert_eq!(app.claude.scan_generation, scans, "dann keine Scans mehr");
+
+        let _second = hold("019b1122-aabb-7ccd-8eff-000011113333");
+        poll(&mut app);
+        poll(&mut app);
+        assert!(
+            app.claude.scan_generation > scans,
+            "neue Sperre sucht wieder"
+        );
+    }
+
+    #[test]
     fn codex_live_polling_works_without_claude_and_does_not_notify_as_claude() {
         let mut app = test_app();
         app.claude.scanned_once = true;
@@ -1273,7 +1342,17 @@ mod tests {
         assert!(app.live_poll_due(Instant::now() + Duration::from_secs(2)));
         assert_eq!(app.claude.waiting_count(), 1);
         assert!(app.claude.outbox.is_empty());
-        assert!(app.claude.live_by_repo().is_empty());
+        let in_use: Vec<_> = app
+            .claude
+            .live_by_repo()
+            .into_iter()
+            .map(|l| l.session_id)
+            .collect();
+        assert_eq!(in_use, ["codex:thread"]);
+        assert!(crate::app::repo_badges::claude_running_at(
+            &app.claude.live_any_place(),
+            std::path::Path::new("C:/a")
+        ));
         let badges =
             crate::app::repo_badges::session_badges(app.claude.live_sessions(), &app.claude.scan);
         assert_eq!(

@@ -43,27 +43,71 @@ fn writer_locks(table: &str) -> HashSet<&str> {
         .collect()
 }
 
+// /proc/locks nennt das Gerät des Superblocks. Auf btrfs-Subvolumes und
+// overlayfs kann st_dev davon abweichen. mountinfo führt den Superblock-Wert.
 #[cfg(target_os = "linux")]
-fn writer_held(entry: &std::fs::DirEntry, locks: &HashSet<&str>) -> bool {
+fn mount_dev(mountinfo: &str, dir: &Path) -> Option<String> {
+    // Leer-, Tab-, Zeilenumbruch- und Backslash-Zeichen sind oktal maskiert.
+    fn unescape(raw: &str) -> String {
+        let bytes = raw.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            let octal = bytes.get(i + 1..i + 4).and_then(|d| {
+                let d = std::str::from_utf8(d).ok()?;
+                u8::from_str_radix(d, 8).ok()
+            });
+            match (bytes[i], octal) {
+                (b'\\', Some(b)) => {
+                    out.push(b);
+                    i += 4;
+                }
+                (b, _) => {
+                    out.push(b);
+                    i += 1;
+                }
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+    let (_, dev) = mountinfo
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let dev = fields.nth(2)?;
+            let mount_point = unescape(fields.nth(1)?);
+            dir.starts_with(&mount_point)
+                .then_some((mount_point.len(), dev))
+        })
+        // Bei gleichem Einhängepunkt gilt die zuletzt eingehängte Zeile.
+        .max_by_key(|(len, _)| *len)?;
+    let (major, minor) = dev.split_once(':')?;
+    Some(format!(
+        "{:02x}:{:02x}",
+        major.parse::<u32>().ok()?,
+        minor.parse::<u32>().ok()?
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn writer_held(entry: &std::fs::DirEntry, locks: &HashSet<&str>, mount: Option<&str>) -> bool {
     use std::os::unix::fs::MetadataExt;
     entry.metadata().is_ok_and(|m| {
-        let key = format!(
-            "{:02x}:{:02x}:{}",
-            libc::major(m.dev()),
-            libc::minor(m.dev()),
-            m.ino()
-        );
-        locks.contains(key.as_str())
+        let own = format!("{:02x}:{:02x}", libc::major(m.dev()), libc::minor(m.dev()));
+        let held = [Some(own.as_str()), mount]
+            .into_iter()
+            .flatten()
+            .any(|dev| locks.contains(format!("{dev}:{}", m.ino()).as_str()));
+        held
     })
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-fn locked(file: File) -> bool {
-    // Rückfall auf Plattformen ohne abfragbare flock-Tabelle.
-    matches!(
-        file.try_lock_shared(),
-        Err(std::fs::TryLockError::WouldBlock)
-    )
+fn locked(_file: File) -> bool {
+    // Ohne abfragbare flock-Tabelle ließe sich die Sperre nur durch eine
+    // eigene prüfen. Die könnte den nicht blockierenden Codex-Start
+    // scheitern lassen. Codex Sessions erscheinen dort nur im Verlauf.
+    false
 }
 
 #[cfg(windows)]
@@ -237,8 +281,21 @@ impl Snapshot {
 
     // Die Sperre kann vor dem ersten Prompt oder vor dem Entpacken
     // eines fortgesetzten Rollouts erscheinen.
-    pub fn needs_discovery(&self) -> bool {
-        self.cwd_mismatch || self.held.len() > self.cursors.len()
+    /// Was ein weiterer Scan klären soll: abweichender Arbeitsordner und
+    /// gesperrte Threads ohne lesbaren Rollout (z. B. Subagenten, fremde
+    /// Repos, gepackte Rollouts). `None`, wenn nichts offen ist.
+    pub fn discovery_key(&self) -> Option<(bool, Vec<String>)> {
+        let mut open: Vec<String> = self
+            .held
+            .iter()
+            .filter(|key| !self.cursors.contains_key(*key))
+            .cloned()
+            .collect();
+        if !self.cwd_mismatch && open.is_empty() {
+            return None;
+        }
+        open.sort();
+        Some((self.cwd_mismatch, open))
     }
 
     pub fn poll(&self, home: &Path, targets: &Targets) -> Option<Self> {
@@ -248,6 +305,11 @@ impl Snapshot {
         let table = std::fs::read_to_string("/proc/locks").ok()?;
         #[cfg(target_os = "linux")]
         let locks = writer_locks(&table);
+        #[cfg(target_os = "linux")]
+        let mount = std::fs::read_to_string("/proc/self/mountinfo")
+            .ok()
+            .zip(home.join("thread-writer-locks").canonicalize().ok())
+            .and_then(|(info, dir)| mount_dev(&info, &dir));
         for entry in entries.flatten() {
             let path = entry.path();
             let Some(id) = path
@@ -261,7 +323,7 @@ impl Snapshot {
                 continue;
             }
             #[cfg(target_os = "linux")]
-            let held = writer_held(&entry, &locks);
+            let held = writer_held(&entry, &locks, mount.as_deref());
             #[cfg(not(target_os = "linux"))]
             let held = File::open(&path).is_ok_and(locked);
             if !held {
@@ -303,7 +365,7 @@ impl Snapshot {
         }
         // Ein Revert kann die Sperre und die alte Datei unverändert lassen.
         // Nur die Dateinamen vergleichen, den Scan erst bei einer neueren
-        // Version anstoßen. Ungelöste Sperren behandelt needs_discovery().
+        // Version anstoßen. Ungelöste Sperren behandelt discovery_key().
         if !next.cursors.is_empty() {
             let last = self.last_version_check.unwrap_or_else(Instant::now);
             next.last_version_check = Some(last);
@@ -356,6 +418,22 @@ mod tests {
         assert_eq!(locks, HashSet::from(["08:02:300"]));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mountinfo_gives_the_superblock_device_of_the_deepest_mount() {
+        let info = "22 1 0:21 / / rw - ext4 /dev/sda1 rw
+40 22 0:45 / /home rw - btrfs /dev/sdb1 rw
+41 40 0:46 /@codex /home/me/.codex\\040x rw - btrfs /dev/sdb1 rw
+42 40 0:47 / /home/m rw - tmpfs tmpfs rw";
+        let dev = |dir: &str| mount_dev(info, Path::new(dir));
+        assert_eq!(
+            dev("/home/me/.codex x/thread-writer-locks").as_deref(),
+            Some("00:2e")
+        );
+        assert_eq!(dev("/home/me/.codex").as_deref(), Some("00:2d"));
+        assert_eq!(dev("/etc").as_deref(), Some("00:15"));
+    }
+
     #[test]
     fn only_a_held_lock_opens_a_known_session() {
         let home = tempfile::tempdir().unwrap();
@@ -399,7 +477,7 @@ mod tests {
         .unwrap();
         let moved = poll(&complete);
         assert!(moved.changed(&complete));
-        assert!(moved.needs_discovery());
+        assert!(moved.discovery_key().is_some());
         // Der erste Poll mit bekanntem Rollout kann schon weiter sein als
         // der Scan, auch wenn die Sperre vorher bereits bekannt war.
         let unresolved = complete.poll(home.path(), &Targets::default()).unwrap();

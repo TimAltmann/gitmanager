@@ -240,7 +240,11 @@ fn chip(
     } else {
         resp
     };
-    resp.on_hover_text(tooltip)
+    if tooltip.is_empty() {
+        resp
+    } else {
+        resp.on_hover_text(tooltip)
+    }
 }
 
 fn chip_text(text: impl Into<String>, color: Color32) -> RichText {
@@ -357,8 +361,13 @@ pub(crate) fn show_chip_row(
                 let mut atoms = Atoms::new(());
                 atoms.push_right(icon_image(ICON_SPARKLE, 12.0, accent));
                 atoms.push_right(chip_text(&label, text));
-                let tooltip = tr(lang, "repo_ai_tt");
-                if chip(ui, atoms, accent, &label, &tooltip, true).clicked() {
+                let focus = crate::claude_live::TERMINAL_FOCUS;
+                let tooltip = if focus {
+                    tr(lang, "repo_ai_tt")
+                } else {
+                    String::new()
+                };
+                if chip(ui, atoms, accent, &label, &tooltip, focus).clicked() {
                     match provider {
                         Provider::Claude => actions.focus_claude = Some(live.pid),
                         Provider::Codex => actions.focus_codex = Some(live.session_id.clone()),

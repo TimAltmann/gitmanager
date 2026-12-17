@@ -607,7 +607,7 @@ mod tests {
             .poll(home.path(), &Targets::from_scan(&scan))
             .unwrap();
         assert_eq!(Path::new(&snapshot.live[0].cwd), current);
-        assert!(!snapshot.needs_discovery());
+        assert!(snapshot.discovery_key().is_none());
     }
 
     #[test]
@@ -645,7 +645,7 @@ mod tests {
         let poll = |s: &Snapshot| s.poll(home.path(), &targets).unwrap();
         let opened = poll(&Snapshot::default());
         assert_eq!(Path::new(&opened.live[0].cwd), repo);
-        assert!(!opened.needs_discovery());
+        assert!(opened.discovery_key().is_none());
 
         writeln!(file, "{}", message("user", "Follow-up")).unwrap();
         let updated = poll(&opened);

@@ -1234,6 +1234,25 @@ mod tests {
     }
 
     #[test]
+    fn worktree_with_open_codex_session_is_not_preselected() {
+        let mut app = test_app();
+        let mut snap = crate::codex_live::Snapshot::default();
+        snap.live = vec![crate::claude_live::LiveSession {
+            pid: 1,
+            session_id: "codex:t".into(),
+            cwd: "/x/wt".into(),
+            status: crate::claude_live::LiveStatus::Open,
+            status_since_ms: 0,
+            name: None,
+            proc_start: None,
+        }];
+        app.claude.codex = std::sync::Arc::new(snap);
+        let c = deliver_scan(&mut app, clean_wt_candidate());
+        assert!(!c.selected && !c.delete_branch, "{c:?}");
+        assert!(c.claude_running);
+    }
+
+    #[test]
     fn worktree_branch_with_new_commit_after_scan_is_kept() {
         let tmp = tempfile::tempdir().unwrap();
         let (main, wt) = setup(tmp.path());
