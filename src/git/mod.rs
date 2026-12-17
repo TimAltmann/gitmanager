@@ -615,7 +615,7 @@ fn canonical_key_path(path: &Path) -> PathBuf {
 
 /// Entfernt ein `\\?\`- bzw. `\\?\UNC\`-Präfix (nur Laufwerks- und UNC-Pfade;
 /// `Volume{…}` bleibt verbatim). Reine Textlogik, daher plattformunabhängig.
-fn strip_verbatim(path: &Path) -> PathBuf {
+pub(crate) fn strip_verbatim(path: &Path) -> PathBuf {
     if let Some(rest) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
         if let Some(unc) = rest.strip_prefix(r"UNC\") {
             return PathBuf::from(format!(r"\\{unc}"));

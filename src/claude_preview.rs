@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 /// Bytes vom Dateiende für die Vorschau
 const PREVIEW_BYTES: u64 = 256 * 1024;
 /// Zeichen je Eintrag
-const MAX_CHARS: usize = 320;
+pub(crate) const MAX_CHARS: usize = 320;
 /// Einträge in der Vorschau
 pub const PREVIEW_ITEMS: usize = 8;
 
@@ -156,13 +156,13 @@ pub(crate) struct CodexMessages {
 }
 
 impl CodexMessages {
-    pub(crate) fn push(&mut self, items: &mut Vec<PreviewItem>, v: &Value) {
+    pub(crate) fn visit(&mut self, v: &Value, mut emit: impl FnMut(PreviewRole, &str)) {
         let p = &v["payload"];
         match (v["type"].as_str(), p["type"].as_str()) {
             (Some("event_msg"), Some("turn_started" | "task_started")) => self.counts.clear(),
             (Some("response_item"), Some("function_call" | "custom_tool_call")) => {
                 if let Some(name) = p["name"].as_str() {
-                    items.push(item(PreviewRole::Tool, name));
+                    emit(PreviewRole::Tool, name);
                 }
             }
             _ => {
@@ -173,7 +173,7 @@ impl CodexMessages {
                     let counts = self.counts.entry((role, text.to_owned())).or_default();
                     let index = source as usize;
                     if counts.iter().all(|n| *n <= counts[index]) {
-                        items.push(item(role, text));
+                        emit(role, text);
                     }
                     counts[index] += 1;
                 }
@@ -197,7 +197,9 @@ pub fn parse_preview(bytes: &[u8], cut: bool, max: usize) -> Vec<PreviewItem> {
             continue;
         }
         match v.get("type").and_then(Value::as_str) {
-            Some("event_msg" | "response_item") => codex.push(&mut items, &v),
+            Some("event_msg" | "response_item") => {
+                codex.visit(&v, |role, text| items.push(item(role, text)))
+            }
             Some("user") => {
                 if let Some(t) = user_text(&v) {
                     items.push(item(PreviewRole::User, &t));

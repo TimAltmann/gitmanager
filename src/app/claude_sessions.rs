@@ -25,7 +25,7 @@ use crate::i18n::{tr, tr_fmt};
 use crate::ui::claude_sessions::{
     show_claude_sessions, ClaudeSessionActions, SessionFilters, ViewData,
 };
-use crate::ui::new_claude_session::{show_new_claude_contents, DialogOutcome, NewClaudeDialog};
+use crate::ui::new_claude_session::{show_new_session_contents, DialogOutcome, NewSessionDialog};
 use egui::Ui;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -188,8 +188,8 @@ pub(super) struct ClaudeViewState {
     live_rx: Receiver<LivePoll>,
     /// Bis dann nicht abfragen: Sessions-Ordner fehlte
     live_backoff_until: Option<Instant>,
-    /// Offener Dialog „Neue Claude Session“
-    pub(super) new_dialog: Option<NewClaudeDialog>,
+    /// Offener Dialog für eine neue Claude- oder Codex-Session
+    pub(super) new_dialog: Option<NewSessionDialog>,
     /// Aufgeklappte Vorschauen (Session-IDs)
     pub(super) expanded: HashSet<String>,
     pub(super) previews: HashMap<String, Vec<PreviewItem>>,
@@ -339,15 +339,12 @@ impl MyApp {
     }
 
     pub(super) fn apply_claude_result(&mut self, scan: SessionScan) {
-        // Bei einem Revert auch ausstehende Vorschauen der alten Version
+        // Bei Dateiwechsel auch ausstehende Vorschauen der alten Version
         // verwerfen. Ein nachträglich gefundener Vorfahr ändert den Zeitstempel
         // der aktuellen Datei nicht.
         for id in &self.claude.expanded {
-            if Provider::from_key(id) != Provider::Codex {
-                continue;
-            }
             let old = &self.claude.scan;
-            if old.rollout_path(id) != scan.rollout_path(id)
+            if old.preview_path(id) != scan.preview_path(id)
                 || old.codex_history.get(id) != scan.codex_history.get(id)
             {
                 self.claude.preview_meta.remove(id);
@@ -490,11 +487,16 @@ impl MyApp {
         for n in std::mem::take(&mut self.claude.outbox) {
             let tx = self.claude.notify_click_tx.clone();
             let ctx = ctx.clone();
+            let file = self
+                .claude
+                .scan
+                .preview_path(&n.session_id)
+                .map(Path::to_owned);
             // Letzte Antwort aus der Session-Datei: Dateizugriff nicht im UI-Thread
             std::thread::spawn(move || {
                 let mut toast = n.toast;
-                toast.snippet = claude_projects_dir()
-                    .and_then(|p| find_session_file(&p, &n.session_id))
+                toast.snippet = file
+                    .or_else(|| find_session_file(&claude_projects_dir()?, &n.session_id))
                     .and_then(|f| read_preview(&f, PREVIEW_ITEMS).ok())
                     .and_then(|items| snippet_of(&items));
                 let pid = n.pid;
@@ -620,10 +622,11 @@ impl MyApp {
             claude.preview_seq += 1;
             let seq = claude.preview_seq;
             meta.inflight = Some(seq);
-            let file = match Provider::from_key(id) {
-                Provider::Claude => meta.file.clone(),
-                Provider::Codex => claude.scan.rollout_path(id).map(Path::to_owned),
-            };
+            let file = claude
+                .scan
+                .preview_path(id)
+                .map(Path::to_owned)
+                .or_else(|| meta.file.clone());
             let stamp = if meta.file == file { meta.stamp } else { None };
             let id = id.clone();
             let have_items = claude.previews.contains_key(&id);
@@ -762,14 +765,12 @@ impl MyApp {
         )
     }
 
-    /// Gezielt das Claude-Profil: der aktive Agent kann ein anderer sein.
-    fn claude_profile(&self) -> Option<&AgentProfile> {
-        self.config.agents.iter().find(|a| a.id == "claude")
-    }
-
-    /// Dialog „Neue Claude Session“ öffnen: alle Repos und Worktrees,
-    /// vorausgewählt der Standard-Ordner bzw. das zuletzt benutzte Repo.
-    pub(super) fn open_new_claude_dialog(&mut self) {
+    /// Repos und Worktrees mit dem Standard-Ordner bzw. dem zuletzt
+    /// benutzten Repo als Vorauswahl.
+    pub(super) fn open_new_session_dialog(&mut self, provider: Provider) {
+        if provider.active_profile(&self.config).is_none() {
+            return;
+        }
         let default_dir = self.config.claude_default_dir_path();
         let targets = new_session_targets(&self.repos, default_dir.as_deref());
         if targets.is_empty() {
@@ -777,45 +778,64 @@ impl MyApp {
             return;
         }
         let selected = preselect(&targets, default_dir.as_deref(), &self.config.repo_usage);
-        self.claude.new_dialog = Some(NewClaudeDialog::new(targets, selected));
+        self.claude.new_dialog = Some(NewSessionDialog::new(provider, targets, selected));
     }
 
-    pub(super) fn show_new_claude_dialog(&mut self, ctx: &egui::Context) {
+    pub(super) fn show_new_session_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut dialog) = self.claude.new_dialog.take() else {
+            return;
+        };
+        // Die Agentenauswahl kann sich bei offenem Dialog ändern.
+        let Some(profile) = dialog.provider.active_profile(&self.config) else {
             return;
         };
         let lang = self.config.language;
         let mut open = true;
         let mut outcome = DialogOutcome::None;
-        egui::Window::new(tr(lang, "claude_new_title"))
-            .id(egui::Id::new("new_claude_dialog"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.set_width(520.0);
-                outcome = show_new_claude_contents(ui, &mut dialog, lang);
-            });
+        egui::Window::new(tr_fmt(
+            lang,
+            "new_session_label",
+            &[dialog.provider.label()],
+        ))
+        .id(egui::Id::new((
+            "new_session_dialog",
+            dialog.provider.agent_id(),
+        )))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_width(520.0);
+            outcome = show_new_session_contents(ui, &mut dialog, lang);
+        });
         match outcome {
-            DialogOutcome::Start(path) => self.start_new_claude_session(&path),
+            DialogOutcome::Start(path) => {
+                let agent = new_session_profile(Some(profile), dialog.provider);
+                self.start_new_session(agent, path);
+            }
             DialogOutcome::Cancel => {}
             DialogOutcome::None if open => self.claude.new_dialog = Some(dialog),
             DialogOutcome::None => {}
         }
     }
 
-    /// Neue Session im Ordner `path` starten (Claude-Profil ohne `--resume`).
-    fn start_new_claude_session(&mut self, path: &std::path::Path) {
-        let profile = new_session_profile(self.claude_profile());
-        self.record_usage(path, super::UsageType::Open);
-        let extra = self.apply_folder_files(path);
-        self.spawn_agent(profile, path);
-        if let Some(extra) = extra {
-            if let Some(msg) = self.status_message.as_mut() {
-                msg.push_str(&format!(" · {extra}"));
-            }
+    fn start_new_session(&mut self, agent: AgentProfile, path: PathBuf) {
+        self.record_usage(&path, super::UsageType::Open);
+        if self.config.folder_files.is_empty() {
+            self.spawn_agent(agent, &path);
+            return;
         }
+        // Der Agent soll die Dateien schon beim Start vorfinden. Auch bei
+        // langsamen Netzlaufwerken bleibt die Oberfläche dabei bedienbar.
+        let templates = self.config.folder_files.clone();
+        let tx = self.scan_tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let files = crate::config::write_folder_files(&templates, &path);
+            let _ = tx.send(super::ScanResult::SessionReady { agent, path, files });
+            ctx.request_repaint();
+        });
     }
 
     /// Vorlagedateien aus den Einstellungen in `dir` anlegen, soweit sie
@@ -824,8 +844,15 @@ impl MyApp {
         if self.config.folder_files.is_empty() {
             return None;
         }
-        let lang = self.config.language;
         let res = crate::config::write_folder_files(&self.config.folder_files, dir);
+        self.folder_files_message(res)
+    }
+
+    pub(super) fn folder_files_message(
+        &self,
+        res: crate::config::FolderFilesResult,
+    ) -> Option<String> {
+        let lang = self.config.language;
         let mut parts = Vec::new();
         if !res.written.is_empty() {
             parts.push(tr_fmt(
@@ -855,14 +882,14 @@ mod tests {
             |p: &str| crate::git::RepoInfo::new(PathBuf::from(p), "main".into(), false, false);
         app.repos = vec![repo("/dev/a"), repo("/dev/b")];
         app.config.claude_default_dir = Some("/dev/b".into());
-        app.open_new_claude_dialog();
+        app.open_new_session_dialog(Provider::Claude);
         let d = app.claude.new_dialog.as_ref().expect("Dialog offen");
         assert_eq!(d.targets.len(), 2);
         assert_eq!(d.selected, Some(1));
 
         app.claude.new_dialog = None;
         app.config.claude_default_dir = Some("/home/me/play".into());
-        app.open_new_claude_dialog();
+        app.open_new_session_dialog(Provider::Claude);
         let d = app.claude.new_dialog.as_ref().expect("Dialog offen");
         assert_eq!(
             d.targets.len(),
@@ -870,6 +897,65 @@ mod tests {
             "Standard-Ordner außerhalb als eigener Eintrag"
         );
         assert_eq!(d.selected, Some(0));
+    }
+
+    #[test]
+    fn new_codex_session_uses_its_own_profile_and_tracks_selection() {
+        let mut app = test_app();
+        let dir = tempfile::tempdir().unwrap();
+        app.config.active_agent_ids = vec!["claude".into(), "codex".into()];
+        let codex = app
+            .config
+            .agents
+            .iter_mut()
+            .find(|a| a.id == "codex")
+            .unwrap();
+        codex.program = "custom-codex".into();
+        codex.args = vec!["--model".into(), "test".into()];
+        app.config.claude_default_dir = Some(dir.path().display().to_string());
+        app.config.folder_files = vec![crate::config::FolderFile {
+            path: "setup.txt".into(),
+            content: "ready".into(),
+        }];
+        app.open_new_session_dialog(Provider::Codex);
+        let dialog = app.claude.new_dialog.as_ref().unwrap();
+        assert_eq!(dialog.provider, Provider::Codex);
+        assert_eq!(dialog.effective_selection(), Some(0));
+
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| app.show_new_session_dialog(ui.ctx()))
+            .drop_without_applying_deltas();
+        // Auftrag vor dem tatsächlichen Terminalstart abfangen.
+        let ScanResult::SessionReady { agent, path, files } =
+            app.scan_rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("Session fehlt")
+        };
+        assert_eq!(agent.program, "custom-codex");
+        assert_eq!(agent.args, ["--model", "test"]);
+        assert_eq!(path, dir.path());
+        assert_eq!(files.written, ["setup.txt"]);
+        assert_eq!(
+            std::fs::read_to_string(path.join("setup.txt")).unwrap(),
+            "ready"
+        );
+
+        app.open_new_session_dialog(Provider::Codex);
+        app.config.toggle_agent_active("codex");
+        app.show_new_session_dialog(&ctx);
+        assert!(app.claude.new_dialog.is_none());
+        app.open_new_session_dialog(Provider::Codex);
+        assert!(app.claude.new_dialog.is_none());
     }
 
     #[test]
@@ -898,7 +984,7 @@ mod tests {
         let mut app = test_app();
         app.repos.clear();
         app.config.claude_default_dir = None;
-        app.open_new_claude_dialog();
+        app.open_new_session_dialog(Provider::Claude);
         assert!(app.claude.new_dialog.is_none());
         assert!(app.status_message.is_some());
     }
@@ -1262,6 +1348,54 @@ mod tests {
         assert_eq!(settle(start + Duration::from_secs(6)), Some(false));
     }
 
+    fn wait_for_preview(app: &mut MyApp, key: &str, now: Instant) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let start = Instant::now();
+        loop {
+            app.refresh_previews(now, &ctx);
+            if app.claude.preview_meta[key].inflight.is_none() {
+                return app.claude.previews[key]
+                    .iter()
+                    .map(|p| p.text.clone())
+                    .collect();
+            }
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn claude_preview_switches_copies_immediately_after_scan() {
+        use std::{fs, time::SystemTime};
+        let home = tempfile::tempdir().unwrap();
+        let repos = [crate::git::RepoInfo::new(
+            home.path().to_owned(),
+            "main".into(),
+            false,
+            false,
+        )];
+        let mut app = test_app();
+        app.claude.expanded.insert("same".into());
+        let now = Instant::now();
+        let mut cache = SessionCache::default();
+        for name in ["b", "a"] {
+            let dir = home.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            let path = dir.join("same.jsonl");
+            let msg =
+                serde_json::json!({"type":"user","cwd":home.path(),"message":{"content":name}});
+            fs::write(&path, msg.to_string()).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH)
+                .unwrap();
+            app.apply_claude_result(scan_sessions(home.path(), &repos, &mut cache));
+            assert_eq!(wait_for_preview(&mut app, "same", now), [name]);
+        }
+    }
+
     #[test]
     fn codex_revert_keeps_only_the_referenced_history_in_cards_search_and_preview() {
         use crate::claude_sessions::session_matches_search;
@@ -1347,20 +1481,8 @@ mod tests {
         let mut now = Instant::now();
         let mut preview = |scan: SessionScan| {
             app.apply_claude_result(scan);
-            let ctx = egui::Context::default();
-            let start = Instant::now();
             now += PREVIEW_CHECK;
-            loop {
-                app.refresh_previews(now, &ctx);
-                if app.claude.preview_meta[&key].inflight.is_none() {
-                    return app.claude.previews[&key]
-                        .iter()
-                        .map(|p| p.text.clone())
-                        .collect::<Vec<_>>();
-                }
-                assert!(start.elapsed() < Duration::from_secs(5));
-                std::thread::sleep(Duration::from_millis(2));
-            }
+            wait_for_preview(&mut app, &key, now)
         };
         assert_eq!(preview(named), ["Anfang ü", "Zweite Frage"]);
         fs::write(&path, format!("{current}\n{}\n", prompt("Neu"))).unwrap();

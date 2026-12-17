@@ -10,13 +10,14 @@ use chrono::{Datelike, Days, NaiveDate, Timelike};
 use egui::{
     pos2, vec2, Align2, Color32, FontId, Rect, RichText, Sense, Stroke, Ui, WidgetInfo, WidgetType,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub struct View {
     journal: Journal,
     selected: NaiveDate,
     weekend: bool,
     session: Option<String>,
+    expanded: HashSet<String>,
 }
 
 fn weekday(day: NaiveDate, lang: Language) -> &'static str {
@@ -109,6 +110,47 @@ fn count(n: usize) -> String {
     }
 }
 
+/// Der Tagesindex ist nach Beginn sortiert. Die erste Session bestimmt
+/// die Position des Tickets, Einträge ohne Ticket stehen immer für sich.
+fn groups(entries: &[Entry]) -> Vec<Vec<&Entry>> {
+    let mut groups = Vec::new();
+    let mut indices = HashMap::new();
+    for entry in entries {
+        let next = groups.len();
+        let index = match entry.ticket.as_deref() {
+            Some(ticket) => *indices.entry(ticket).or_insert(next),
+            None => next,
+        };
+        if index == next {
+            groups.push(Vec::new());
+        }
+        groups[index].push(entry);
+    }
+    groups
+}
+
+/// Vereinigung der Zeitspannen, damit parallele Sessions nur einmal zählen.
+fn total(group: &[&Entry]) -> chrono::Duration {
+    let mut end = group[0].start;
+    let mut duration = chrono::Duration::zero();
+    for entry in group {
+        if entry.end > end {
+            duration += entry.end - entry.start.max(end);
+            end = entry.end;
+        }
+    }
+    duration
+}
+
+fn duration_text(duration: chrono::Duration) -> String {
+    let minutes = duration.num_minutes();
+    match minutes {
+        0 if !duration.is_zero() => "< 1 min".into(),
+        0..60 => format!("{minutes} min"),
+        _ => format!("{} h {:02} min", minutes / 60, minutes % 60),
+    }
+}
+
 fn color(entry: &Entry, p: &MrPalette) -> Color32 {
     let Some(ticket) = &entry.ticket else {
         return p.text2;
@@ -134,6 +176,7 @@ impl View {
             selected,
             weekend: selected.weekday().num_days_from_monday() >= 5,
             session: None,
+            expanded: HashSet::new(),
         }
     }
 
@@ -145,6 +188,9 @@ impl View {
     }
 
     fn select(&mut self, day: NaiveDate) {
+        if day != self.selected {
+            self.expanded.clear();
+        }
         self.selected = day;
         self.weekend |= day.weekday().num_days_from_monday() >= 5;
         self.session = None;
@@ -275,6 +321,8 @@ impl View {
         });
         ui.add_space(7.);
         let mut clicked = None;
+        let mut toggle = None;
+        let mut reveal = None;
         let selected = entries
             .iter()
             .find(|e| Some(&e.id) == self.session.as_ref())
@@ -290,9 +338,29 @@ impl View {
                     });
                     return;
                 }
-                for entry in entries {
-                    if row(ui, entry, selected.is_some_and(|s| s.id == entry.id), &p) {
-                        clicked = Some((day, entry.id.clone()));
+                for group in groups(entries) {
+                    let first = group[0];
+                    let is_selected = |e: &Entry| selected.is_some_and(|s| s.id == e.id);
+                    if let Some(ticket) = first.ticket.as_deref().filter(|_| group.len() > 1) {
+                        let expanded = self.expanded.contains(ticket);
+                        let active = group.iter().any(|e| is_selected(e));
+                        if group_header(ui, &group, expanded, active, lang, &p) {
+                            toggle = Some(ticket.to_owned());
+                            if !active {
+                                clicked = Some((day, first.id.clone()));
+                            }
+                        }
+                        if expanded {
+                            ui.indent(ticket, |ui| {
+                                for entry in group {
+                                    if row(ui, entry, is_selected(entry), &p) {
+                                        clicked = Some((day, entry.id.clone()));
+                                    }
+                                }
+                            });
+                        }
+                    } else if row(ui, first, is_selected(first), &p) {
+                        clicked = Some((day, first.id.clone()));
                     }
                     ui.add_space(5.);
                 }
@@ -317,6 +385,7 @@ impl View {
                                     .clicked()
                                 {
                                     clicked = Some((d, item.id.clone()));
+                                    reveal = item.ticket.clone();
                                 }
                             }
                         }
@@ -324,8 +393,16 @@ impl View {
                 }
             });
         if let Some((date, id)) = clicked {
-            self.selected = date;
+            self.select(date);
+            if let Some(ticket) = reveal {
+                self.expanded.insert(ticket);
+            }
             self.session = Some(id);
+        }
+        if let Some(ticket) = toggle {
+            if !self.expanded.remove(&ticket) {
+                self.expanded.insert(ticket);
+            }
         }
     }
 
@@ -419,6 +496,63 @@ fn card(
     (r, resp.on_hover_cursor(egui::CursorIcon::PointingHand))
 }
 
+fn group_header(
+    ui: &mut Ui,
+    group: &[&Entry],
+    expanded: bool,
+    selected: bool,
+    lang: Language,
+    p: &MrPalette,
+) -> bool {
+    let ticket = group[0].ticket.as_deref().unwrap_or_default();
+    let accent = color(group[0], p);
+    let (r, resp) = card(ui, vec2(ui.available_width(), 46.), selected, accent, p);
+    let sessions = count(group.len());
+    let duration = duration_text(total(group));
+    let label = format!("{ticket} · {sessions} · {duration}");
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::CollapsingHeader, true, expanded, &label));
+    if ui.is_rect_visible(r) {
+        let y = r.center().y;
+        let angle = if expanded {
+            0.
+        } else {
+            -std::f32::consts::FRAC_PI_2
+        };
+        icon_image(ICON_CHEVRON_DOWN, 14., accent)
+            .rotate(angle, vec2(0.5, 0.5))
+            .paint_at(
+                ui,
+                Rect::from_center_size(pos2(r.left() + 20., y), vec2(14., 14.)),
+            );
+        let paint = ui.painter();
+        let time = paint.text(
+            pos2(r.right() - 15., y),
+            Align2::RIGHT_CENTER,
+            duration,
+            FontId::proportional(14.),
+            p.title,
+        );
+        let count = paint.text(
+            pos2(time.left() - 22., y),
+            Align2::RIGHT_CENTER,
+            sessions,
+            FontId::proportional(12.),
+            p.text2,
+        );
+        let left = r.left() + 38.;
+        let clip = Rect::from_min_max(r.min, pos2(count.left() - 12., r.bottom()));
+        paint.with_clip_rect(clip).text(
+            pos2(left, y),
+            Align2::LEFT_CENTER,
+            ticket,
+            FontId::proportional(14.),
+            accent,
+        );
+    }
+    resp.on_hover_text(format!("{label}\n{}", tr(lang, "week_duration_hint")))
+        .clicked()
+}
+
 fn row(ui: &mut Ui, e: &Entry, selected: bool, p: &MrPalette) -> bool {
     let accent = color(e, p);
     let (r, resp) = card(ui, vec2(ui.available_width(), 64.), selected, accent, p);
@@ -436,11 +570,18 @@ fn row(ui: &mut Ui, e: &Entry, selected: bool, p: &MrPalette) -> bool {
         let paint = ui.painter();
         let y = r.center().y;
         paint.text(
-            pos2(r.left() + 14., y),
+            pos2(r.left() + 14., y - 9.),
             Align2::LEFT_CENTER,
             times,
             FontId::proportional(13.),
             p.title,
+        );
+        paint.text(
+            pos2(r.left() + 14., y + 10.),
+            Align2::LEFT_CENTER,
+            duration_text(e.end - e.start),
+            FontId::proportional(11.5),
+            p.text2,
         );
         let x = r.left() + 126.;
         paint.rect_filled(
@@ -584,6 +725,64 @@ mod tests {
                 .map(|r| pos2(((r.x0 + r.x1) * 0.5) as f32, ((r.y0 + r.y1) * 0.5) as f32));
             output.drop_without_applying_deltas();
         }
+    }
+
+    #[test]
+    fn daily_groups_skip_gaps_overlaps_and_unticketed_sessions() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        let mut rows = vec![
+            entry(day, 8, "one", "ABC-1"),
+            entry(day, 9, "two", "ABC-2"),
+            entry(day, 9, "three", "ABC-1"),
+            entry(day, 10, "four", "ABC-1"),
+            entry(day, 11, "five", ""),
+            entry(day, 12, "six", ""),
+            entry(day, 13, "codex:seven", "ABC-1"),
+        ];
+        rows[0].end = rows[0].start + chrono::Duration::minutes(135);
+        rows[4].ticket = None;
+        rows[5].ticket = None;
+        let groups = groups(&rows);
+        assert_eq!(
+            groups.iter().map(Vec::len).collect::<Vec<_>>(),
+            [4, 1, 1, 1]
+        );
+        assert_eq!(duration_text(total(&groups[0])), "3 h 00 min");
+        assert_eq!(duration_text(total(&groups[1])), "30 min");
+    }
+
+    #[test]
+    fn ticket_group_expands_collapses_and_reveals_related_sessions() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        let tomorrow = today + Days::new(1);
+        let mut view = View::new(Journal {
+            today,
+            days: [
+                (
+                    today,
+                    vec![
+                        entry(today, 8, "dev", "ABC-1"),
+                        entry(today, 10, "codex:review", "ABC-1"),
+                    ],
+                ),
+                (tomorrow, vec![entry(tomorrow, 9, "other", "ABC-1")]),
+            ]
+            .into(),
+            unreadable: 0,
+            invalid_pattern: false,
+        });
+        let header = "ABC-1 · 2 Sessions · 1 h 00 min";
+        click(&mut view, header);
+        assert!(view.expanded.contains("ABC-1"));
+        click(&mut view, "10:00–10:30  ABC-1");
+        assert_eq!(view.session.as_deref(), Some("codex:review"));
+        click(&mut view, header);
+        assert!(view.expanded.is_empty());
+        click(&mut view, "Di  09:00–09:30");
+        assert_eq!(view.selected, tomorrow);
+        click(&mut view, "Mo  10:00–10:30");
+        assert!(view.expanded.contains("ABC-1"));
+        assert_eq!(view.session.as_deref(), Some("codex:review"));
     }
 
     #[test]

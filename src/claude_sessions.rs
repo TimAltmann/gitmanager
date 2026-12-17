@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::config::{AgentLaunchMode, AgentProfile};
+use crate::config::{AgentLaunchMode, AgentProfile, AppConfig};
 use crate::git::RepoInfo;
 
 /// Bytes vom Dateianfang (bis zum ersten `cwd` und zur ersten Frage)
@@ -46,6 +46,15 @@ impl Provider {
             Self::Claude => "claude",
             Self::Codex => "codex",
         }
+    }
+
+    /// In der globalen Agentenauswahl aktiviert und noch konfiguriert.
+    pub fn active_profile(self, config: &AppConfig) -> Option<&AgentProfile> {
+        let id = self.agent_id();
+        if !config.is_agent_active(id) {
+            return None;
+        }
+        config.agents.iter().find(|agent| agent.id == id)
     }
 }
 
@@ -96,7 +105,13 @@ pub fn path_key(p: &str) -> String {
 }
 
 fn path_key_with(p: &str, windows: bool) -> String {
-    let mut s = p.replace('\\', "/");
+    let mut s = if p.starts_with(r"\\?\") {
+        crate::git::strip_verbatim(Path::new(p))
+            .to_string_lossy()
+            .replace('\\', "/")
+    } else {
+        p.replace('\\', "/")
+    };
     // Wie `AppConfig::repo_state_key`: nur Windows ist case-insensitiv
     if windows {
         s = s.to_lowercase();
@@ -117,6 +132,11 @@ pub fn display_cwd(raw: &str) -> String {
 }
 
 fn display_cwd_with(raw: &str, gitbash: bool) -> String {
+    if raw.starts_with(r"\\?\") {
+        return crate::git::strip_verbatim(Path::new(raw))
+            .to_string_lossy()
+            .into_owned();
+    }
     match gitbash_drive(raw, gitbash) {
         Some(drive) if raw.len() > 2 => {
             format!(
@@ -304,18 +324,17 @@ pub struct SessionScan {
     pub all: HashMap<String, AiSession>,
     /// Unveränderlicher Teil der Vorschau vor dem aktuellen Codex-Rollout.
     pub codex_history: HashMap<String, Vec<crate::claude_preview::PreviewItem>>,
-    /// Quelldateien für den separaten, erst bei Bedarf gestarteten Tagesindex.
+    /// Beim Scan bekannte Repos und Worktrees für historische Arbeitsordner.
+    pub(crate) matcher: RepoMatcher,
+    /// Ungekürzte Codex-Titel für die konfigurierbare Ticketsuche.
+    pub(crate) full_titles: HashMap<String, std::sync::Arc<str>>,
+    /// Quelldateien für Vorschau und den erst bei Bedarf gestarteten Tagesindex.
     pub logs: HashMap<String, Vec<crate::work_week::LogPart>>,
 }
 
 impl SessionScan {
-    pub fn rollout_path(&self, id: &str) -> Option<&Path> {
-        self.entries
-            .iter()
-            .find(|e| e.session.id == id)?
-            .session
-            .rollout
-            .as_deref()
+    pub fn preview_path(&self, id: &str) -> Option<&Path> {
+        Some(self.logs.get(id)?.last()?.path.as_path())
     }
 }
 
@@ -370,18 +389,23 @@ impl AiSession {
 
 /// Findet zu einem Ordner das Repo mit dem längsten passenden Pfad (ganze
 /// Pfadkomponenten).
-struct RepoMatcher {
-    keys: Vec<String>,
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RepoMatcher {
+    keys: Vec<(String, String)>,
 }
 
 impl RepoMatcher {
-    fn new(repos: &[RepoInfo]) -> Self {
+    pub(crate) fn new(repos: &[RepoInfo]) -> Self {
         Self {
             keys: repos
                 .iter()
-                .map(|r| path_key(&r.path.to_string_lossy()))
+                .map(|r| (path_key(&r.path.to_string_lossy()), r.name.clone()))
                 .collect(),
         }
+    }
+
+    pub(crate) fn name_for(&self, dir: &str) -> Option<&str> {
+        self.repo_for(dir).map(|i| self.keys[i].1.as_str())
     }
 
     /// Index in `repos`
@@ -390,8 +414,13 @@ impl RepoMatcher {
         self.keys
             .iter()
             .enumerate()
-            .filter(|(_, k)| key == **k || key.starts_with(&format!("{k}/")))
-            .max_by_key(|(_, k)| k.len())
+            .filter(|(_, (k, _))| {
+                key == *k
+                    || key
+                        .strip_prefix(k)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+            .max_by_key(|(_, (k, _))| k.len())
             .map(|(i, _)| i)
     }
 }
@@ -437,50 +466,57 @@ pub fn assign_to_repos(
     exists: impl Fn(&str) -> bool,
 ) -> Vec<SessionEntry> {
     let matcher = RepoMatcher::new(repos);
-    let mut entries = Vec::new();
-    for mut session in sessions {
-        let codex = Provider::from_key(&session.id) == Provider::Codex;
-        let best = session
-            .dirs()
-            .iter()
-            .find_map(|d| matcher.repo_for(d).filter(|_| exists(d)).map(|i| (i, d)));
-        let (i, dir) = if let Some(found) = best {
-            found
-        } else if codex && !session.work_dirs.is_empty() {
-            // Nur bei einem gelöschten Worktree auf den Startordner
-            // zurückfallen. Ein vorhandenes fremdes Repo bleibt außen vor.
-            let Some(i) = matcher.repo_for(&session.cwd) else {
-                continue;
-            };
-            if exists(&session.work_dirs[0]) || !exists(&session.cwd) {
-                continue;
-            }
-            session.work_dirs.clear();
-            (i, &session.cwd)
-        } else {
-            continue;
-        };
-        let repo = &repos[i];
-        // Codex protokolliert den Branch nur für den Startordner.
-        let moved = codex && dir != &session.cwd && matcher.repo_for(&session.cwd) != Some(i);
-        if dir != &session.cwd && !exists(&session.cwd) {
-            if !codex {
-                continue;
-            }
-            session.cwd = dir.clone();
-        }
-        if moved {
-            session.git_branch = (!repo.branch.is_empty()).then(|| repo.branch.clone());
-        }
-        entries.push(SessionEntry {
-            session,
-            repo_path: repo.path.clone(),
-            repo_name: repo.name.clone(),
-            is_worktree: repo.is_linked_worktree,
-        });
-    }
+    let mut entries: Vec<_> = sessions
+        .into_iter()
+        .filter_map(|s| assign_session(s, repos, &matcher, &exists))
+        .collect();
     entries.sort_by_key(|e| std::cmp::Reverse(e.session.last_activity));
     entries
+}
+
+fn assign_session(
+    mut session: AiSession,
+    repos: &[RepoInfo],
+    matcher: &RepoMatcher,
+    exists: impl Fn(&str) -> bool,
+) -> Option<SessionEntry> {
+    let codex = Provider::from_key(&session.id) == Provider::Codex;
+    let best = session
+        .dirs()
+        .iter()
+        .find_map(|d| matcher.repo_for(d).filter(|_| exists(d)).map(|i| (i, d)));
+    let (i, dir) = if let Some(found) = best {
+        found
+    } else if codex && !session.work_dirs.is_empty() {
+        // Nur bei einem gelöschten Worktree auf den Startordner
+        // zurückfallen. Ein vorhandenes fremdes Repo bleibt außen vor.
+        let i = matcher.repo_for(&session.cwd)?;
+        if exists(&session.work_dirs[0]) || !exists(&session.cwd) {
+            return None;
+        }
+        session.work_dirs.clear();
+        (i, &session.cwd)
+    } else {
+        return None;
+    };
+    let repo = &repos[i];
+    // Codex protokolliert den Branch nur für den Startordner.
+    let moved = codex && dir != &session.cwd && matcher.repo_for(&session.cwd) != Some(i);
+    if dir != &session.cwd && !exists(&session.cwd) {
+        if !codex {
+            return None;
+        }
+        session.cwd = dir.clone();
+    }
+    if moved {
+        session.git_branch = (!repo.branch.is_empty()).then(|| repo.branch.clone());
+    }
+    Some(SessionEntry {
+        session,
+        repo_path: repo.path.clone(),
+        repo_name: repo.name.clone(),
+        is_worktree: repo.is_linked_worktree,
+    })
 }
 
 /// Zuordnungsziele: die gescannten Repos plus ihre Worktrees, die nicht
@@ -588,21 +624,33 @@ pub fn scan_sessions(
             .then_with(|| tb.cmp(ta))
             .then_with(|| pa.cmp(pb))
     });
-    candidates.dedup_by(|a, b| a.0.id == b.0.id);
-    let mut sessions = Vec::with_capacity(candidates.len());
+    let mut entries = Vec::new();
+    let mut all = HashMap::new();
     let mut logs = HashMap::new();
-    for (session, _, path) in candidates {
+    for copies in candidates.chunk_by(|a, b| a.0.id == b.0.id) {
+        // Für offene Sessions ohne Repo bleibt die neueste Kopie verfügbar.
+        let mut selected = &copies[0];
+        for candidate in copies {
+            if let Some(entry) = assign_session(candidate.0.clone(), &targets, &matcher, |p| {
+                Path::new(p).is_dir()
+            }) {
+                selected = candidate;
+                entries.push(entry);
+                break;
+            }
+        }
+        let (session, _, path) = selected;
         logs.insert(
             session.id.clone(),
-            vec![crate::work_week::LogPart::whole(path, None)],
+            vec![crate::work_week::LogPart::whole(path.clone(), None)],
         );
-        sessions.push(session);
+        all.insert(session.id.clone(), session.clone());
     }
-    let all = sessions.iter().map(|s| (s.id.clone(), s.clone())).collect();
-    let entries = assign_to_repos(sessions, &targets, |p| Path::new(p).exists());
+    entries.sort_by_key(|e| std::cmp::Reverse(e.session.last_activity));
     SessionScan {
         entries,
         all,
+        matcher,
         logs,
         ..Default::default()
     }
@@ -639,7 +687,7 @@ pub fn session_matches_search(entry: &SessionEntry, query: &str) -> bool {
 /// Roh-ID ohne Anbieterpräfix an das passende Terminal-Profil übergeben.
 pub fn resume_profile(profile: Option<&AgentProfile>, key: &str) -> AgentProfile {
     let provider = Provider::from_key(key);
-    let mut p = terminal_profile(profile, provider);
+    let mut p = new_session_profile(profile, provider);
     let (verb, id) = match key.strip_prefix("codex:") {
         Some(id) => ("resume", id),
         None => ("--resume", key),
@@ -651,11 +699,7 @@ pub fn resume_profile(profile: Option<&AgentProfile>, key: &str) -> AgentProfile
     p
 }
 
-pub fn new_session_profile(claude: Option<&AgentProfile>) -> AgentProfile {
-    terminal_profile(claude, Provider::Claude)
-}
-
-fn terminal_profile(profile: Option<&AgentProfile>, provider: Provider) -> AgentProfile {
+pub fn new_session_profile(profile: Option<&AgentProfile>, provider: Provider) -> AgentProfile {
     let mut p = profile.cloned().unwrap_or_else(|| AgentProfile {
         id: provider.agent_id().to_string(),
         display_name: match provider {
@@ -703,6 +747,20 @@ mod tests {
             path_key_with("/code/App", false),
             path_key_with("/code/app", false)
         );
+    }
+
+    #[test]
+    fn verbatim_paths_match_drive_and_unc_targets() {
+        for (raw, normal) in [
+            (r"\\?\C:\Dev\App", r"C:\Dev\App"),
+            (r"\\?\UNC\srv\share\App", r"\\srv\share\App"),
+            (r"\\?\Volume{1}\App", r"\\?\Volume{1}\App"),
+        ] {
+            assert_eq!(native_path(raw), normal);
+            assert_eq!(path_key_with(raw, true), path_key_with(normal, true));
+            let targets = [repo(normal, "App", false)];
+            assert_eq!(RepoMatcher::new(&targets).name_for(raw), Some("App"));
+        }
     }
 
     #[test]
@@ -1078,6 +1136,37 @@ mod tests {
     }
 
     #[test]
+    fn scan_skips_newer_unusable_copies() {
+        use std::{fs, time::SystemTime};
+        let projects = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let repos = [repo(&work.path().to_string_lossy(), "work", false)];
+        let mut cache = SessionCache::default();
+        write_session(projects.path(), "valid/s1.jsonl", work.path());
+        let valid = projects.path().join("valid/s1.jsonl");
+        File::options()
+            .write(true)
+            .open(&valid)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        write_session(projects.path(), "other/s1.jsonl", projects.path());
+        let other = projects.path().join("other/s1.jsonl");
+        for text in [
+            user(&projects.path().to_string_lossy(), "Outside"),
+            user(&work.path().join("deleted").to_string_lossy(), "Deleted")
+                + &user(&work.path().to_string_lossy(), "Back"),
+        ] {
+            fs::write(&other, text).unwrap();
+            let scan = scan_sessions(projects.path(), &repos, &mut cache);
+            assert_eq!(scan.entries.len(), 1);
+            assert_eq!(scan.entries[0].session.title, "Frage");
+            assert_eq!(scan.all["s1"].title, "Frage");
+            assert_eq!(scan.preview_path("s1"), Some(valid.as_path()));
+        }
+    }
+
+    #[test]
     fn scan_cache_drops_deleted_files() {
         let projects = tempfile::tempdir().unwrap();
         let work = tempfile::tempdir().unwrap();
@@ -1190,12 +1279,15 @@ mod tests {
 
     #[test]
     fn new_session_profile_keeps_args_without_resume() {
-        let p = new_session_profile(Some(&profile(&["--model", "opus"], None)));
+        let p = new_session_profile(Some(&profile(&["--model", "opus"], None)), Provider::Claude);
         assert_eq!(p.args, ["--model", "opus"]);
         assert_eq!(p.launch_mode, AgentLaunchMode::Terminal);
-        let t = new_session_profile(Some(&profile(&[], Some("claude --verbose"))));
+        let t = new_session_profile(
+            Some(&profile(&[], Some("claude --verbose"))),
+            Provider::Claude,
+        );
         assert_eq!(t.command.as_deref(), Some("claude --verbose"));
-        let d = new_session_profile(None);
+        let d = new_session_profile(None, Provider::Claude);
         assert_eq!(d.program, "claude");
         assert!(d.args.is_empty());
     }

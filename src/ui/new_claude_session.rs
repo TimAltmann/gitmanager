@@ -1,13 +1,15 @@
-//! Inhalt des Dialogs „Neue Claude Session“: Suche, Ordnerliste,
+//! Inhalt des Dialogs für neue Claude- und Codex-Sessions: Suche, Ordnerliste,
 //! Starten/Abbrechen. Das Fenster drumherum liegt in `app::claude_sessions`.
 
 use crate::claude_new::{target_matches_search, NewSessionTarget};
+use crate::claude_sessions::Provider;
 use crate::i18n::{tr, tr_fmt, Language};
 use egui::{Color32, Key, RichText, Ui};
 use std::path::PathBuf;
 
 /// Zustand des offenen Dialogs.
-pub struct NewClaudeDialog {
+pub struct NewSessionDialog {
+    pub provider: Provider,
     pub targets: Vec<NewSessionTarget>,
     /// Index in `targets`
     pub selected: Option<usize>,
@@ -16,9 +18,14 @@ pub struct NewClaudeDialog {
     pub focus_search: bool,
 }
 
-impl NewClaudeDialog {
-    pub fn new(targets: Vec<NewSessionTarget>, selected: Option<usize>) -> Self {
+impl NewSessionDialog {
+    pub fn new(
+        provider: Provider,
+        targets: Vec<NewSessionTarget>,
+        selected: Option<usize>,
+    ) -> Self {
         Self {
+            provider,
             targets,
             selected,
             search: String::new(),
@@ -67,9 +74,9 @@ pub enum DialogOutcome {
 const LIST_HEIGHT: f32 = 340.0;
 
 /// Zeichnet den Dialoginhalt; Enter/Doppelklick/„Starten“ starten, Esc bricht ab.
-pub fn show_new_claude_contents(
+pub fn show_new_session_contents(
     ui: &mut Ui,
-    dialog: &mut NewClaudeDialog,
+    dialog: &mut NewSessionDialog,
     lang: Language,
 ) -> DialogOutcome {
     let mut outcome = DialogOutcome::None;
@@ -219,14 +226,15 @@ mod tests {
         }
     }
 
-    fn dialog() -> NewClaudeDialog {
-        NewClaudeDialog::new(
+    fn dialog() -> NewSessionDialog {
+        NewSessionDialog::new(
+            Provider::Claude,
             vec![target("alpha"), target("beta"), target("gamma")],
             Some(1),
         )
     }
 
-    fn run(d: &mut NewClaudeDialog, events: Vec<egui::Event>) -> DialogOutcome {
+    fn run(d: &mut NewSessionDialog, events: Vec<egui::Event>) -> DialogOutcome {
         let ctx = egui::Context::default();
         let mut outcome = DialogOutcome::None;
         let input = egui::RawInput {
@@ -234,7 +242,7 @@ mod tests {
             ..Default::default()
         };
         let output = ctx.run_ui(input, |ui| {
-            outcome = show_new_claude_contents(ui, d, Language::De);
+            outcome = show_new_session_contents(ui, d, Language::De);
         });
         output.drop_without_applying_deltas();
         outcome

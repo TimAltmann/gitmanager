@@ -46,6 +46,12 @@ use crate::ui::icons::{ICON_CHEVRON_DOWN as ICON_SORT, ICON_GEAR, ICON_REFRESH, 
 
 enum ScanResult {
     Repos(Vec<RepoInfo>),
+    /// Die Vorlagedateien für den gewählten Session-Ordner sind vorbereitet.
+    SessionReady {
+        agent: crate::config::AgentProfile,
+        path: PathBuf,
+        files: crate::config::FolderFilesResult,
+    },
     FetchDone {
         repos: Vec<RepoInfo>,
         fetch_error: Option<String>,
@@ -1066,6 +1072,14 @@ impl MyApp {
                     self.mark_tray_dirty();
                     self.sync_tray_service();
                     ctx.request_repaint();
+                }
+                ScanResult::SessionReady { agent, path, files } => {
+                    self.spawn_agent(agent, &path);
+                    if let Some(extra) = self.folder_files_message(files) {
+                        if let Some(msg) = self.status_message.as_mut() {
+                            msg.push_str(&format!(" · {extra}"));
+                        }
+                    }
                 }
                 ScanResult::MrCheckoutReady { choice, result } => {
                     // K1: Ref-Lock lösen; dann Rescan, Wechsel oder Fehler
@@ -2916,7 +2930,7 @@ impl eframe::App for MyApp {
         self.show_new_worktree_dialog(&ctx);
         self.show_remove_worktree_dialog(&ctx);
         self.show_cleanup_dialog(&ctx);
-        self.show_new_claude_dialog(&ctx);
+        self.show_new_session_dialog(&ctx);
         self.show_mr_pull_prompt(&ctx);
         self.show_update_dialog(&ctx);
 
@@ -3009,8 +3023,8 @@ impl eframe::App for MyApp {
                 if let Some(base) = actions.new_worktree.take() {
                     self.open_new_worktree_dialog(base);
                 }
-                if actions.new_claude_session {
-                    self.open_new_claude_dialog();
+                if let Some(provider) = actions.new_session {
+                    self.open_new_session_dialog(provider);
                 }
 
                 // Handle Actions

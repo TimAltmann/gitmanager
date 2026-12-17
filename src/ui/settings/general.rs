@@ -364,12 +364,12 @@ pub(super) fn show_general_tab(
     ui.separator();
     ui.add_space(8.0);
     show_worktree_root_setting(ui, &mut state.draft);
-    // Standard-Ordner für „Neue Claude Session“
+    // Standard-Ordner für neue AI-Sessions
     ui.add_space(8.0);
     ui.separator();
     ui.add_space(8.0);
     show_claude_dir_setting(ui, &mut state.draft);
-    // Vorlagedateien für neue Worktrees und Claude Sessions
+    // Vorlagedateien für neue Worktrees und AI-Sessions
     ui.add_space(8.0);
     ui.separator();
     ui.add_space(8.0);
@@ -396,7 +396,7 @@ fn show_worktree_root_setting(ui: &mut egui::Ui, draft: &mut AppConfig) {
 }
 
 /// Vorlagedateien (Pfad + Inhalt), die neue Worktrees und Ordner neuer
-/// Claude Sessions bekommen, falls sie dort fehlen.
+/// AI-Sessions bekommen, falls sie dort fehlen.
 fn show_folder_files_setting(ui: &mut egui::Ui, draft: &mut AppConfig) {
     let lang = draft.language;
     let hint_color = COLOR_MUTED;
@@ -455,7 +455,7 @@ fn show_folder_files_setting(ui: &mut egui::Ui, draft: &mut AppConfig) {
     }
 }
 
-/// Standard-Ordner für „Neue Claude Session“ (leer = zuletzt benutztes Repo)
+/// Standard-Ordner für neue AI-Sessions (leer = zuletzt benutztes Repo)
 fn show_claude_dir_setting(ui: &mut egui::Ui, draft: &mut AppConfig) {
     let lang = draft.language;
     let keys = [

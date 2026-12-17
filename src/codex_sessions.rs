@@ -1,7 +1,8 @@
 //! Lokale Codex-Rollouts. Der optionale Namensindex enthält keine
 //! Projektpfade. Der letzte turn_context bestimmt den Arbeitsordner.
 use crate::claude_preview::{
-    prepend_history, read_preview_until, CodexMessages, PreviewItem, PreviewRole, PREVIEW_ITEMS,
+    prepend_history, read_preview_until, CodexMessages, PreviewItem, PreviewRole, MAX_CHARS,
+    PREVIEW_ITEMS,
 };
 use crate::claude_sessions::{
     assign_to_repos, native_path, session_targets, AiSession, SessionScan, HEAD_BYTES, TAIL_BYTES,
@@ -55,7 +56,7 @@ fn titles(home: &Path) -> HashMap<String, String> {
             };
             if let (Some(id), Some(name)) = (v["id"].as_str(), v["thread_name"].as_str()) {
                 if !name.trim().is_empty() {
-                    titles.insert(format!("codex:{id}"), crate::text::snippet(name, 240));
+                    titles.insert(format!("codex:{id}"), name.to_owned());
                 }
             }
         }
@@ -216,7 +217,6 @@ fn read_turns(
     first_only: bool,
 ) -> io::Result<()> {
     let mut messages = CodexMessages::default();
-    let mut items = Vec::new();
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -247,19 +247,19 @@ fn read_turns(
                 session.work_dirs = vec![cwd];
             }
         }
-        messages.push(&mut items, &v);
-        for prompt in items
-            .drain(..)
-            .filter(|item| item.role == PreviewRole::User)
-        {
-            if first_only {
-                session.title = prompt.text;
-                return Ok(());
+        messages.visit(&v, |role, text| {
+            if role != PreviewRole::User {
+                return;
             }
             if session.title.is_empty() {
-                session.title.clone_from(&prompt.text);
+                session.title = text.to_owned();
             }
-            session.last_prompt = Some(prompt.text);
+            if !first_only {
+                session.last_prompt = Some(crate::text::snippet(text, MAX_CHARS));
+            }
+        });
+        if first_only && !session.title.is_empty() {
+            return Ok(());
         }
     }
 }
@@ -432,12 +432,16 @@ pub fn merge(home: &Path, repos: &[RepoInfo], cache: &mut CodexCache, scan: &mut
                 .insert(rollout.session.id.clone(), history);
         }
         let mut s = rollout.session;
-        if let Some(title) = titles.get(&s.id) {
-            s.title.clone_from(title);
+        let (title, limit) = match titles.get(&s.id) {
+            Some(name) => (name, 240),
+            None if s.title.is_empty() => continue,
+            None => (&s.title, MAX_CHARS),
+        };
+        let display = crate::text::snippet(title, limit);
+        if display != *title {
+            scan.full_titles.insert(s.id.clone(), title.as_str().into());
         }
-        if s.title.is_empty() {
-            continue;
-        }
+        s.title = display;
         if s.last_prompt.as_ref() == Some(&s.title) {
             s.last_prompt = None;
         }
@@ -448,7 +452,9 @@ pub fn merge(home: &Path, repos: &[RepoInfo], cache: &mut CodexCache, scan: &mut
         }
         sessions.push(s);
     }
-    let entries = assign_to_repos(sessions, &session_targets(repos), |p| Path::new(p).is_dir());
+    let targets = session_targets(repos);
+    scan.matcher = crate::claude_sessions::RepoMatcher::new(&targets);
+    let entries = assign_to_repos(sessions, &targets, |p| Path::new(p).is_dir());
     scan.entries.extend(entries);
     scan.entries
         .sort_by_key(|e| std::cmp::Reverse(e.session.last_activity));

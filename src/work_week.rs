@@ -1,7 +1,7 @@
 //! Tagesjournal aus den tatsächlichen Ereignissen der zugeordneten Sessions.
 //! Kein Rückschluss von Dateizeiten oder einer offenen Sperre auf Arbeitszeit.
 
-use crate::claude_sessions::{Provider, SessionScan};
+use crate::claude_sessions::{Provider, RepoMatcher, SessionScan};
 use crate::codex_sessions::is_compressed;
 use crate::gitlab::time::parse_rfc3339;
 use chrono::{DateTime, FixedOffset, Local, NaiveDate, TimeZone};
@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 pub fn ticket_regex(pattern: &str) -> Result<Option<Regex>, regex::Error> {
@@ -55,26 +56,38 @@ impl LogPart {
     }
 }
 
-pub struct Source {
+pub struct Sources {
+    repos: RepoMatcher,
+    sessions: Vec<Source>,
+}
+
+struct Source {
+    full_title: Option<Arc<str>>,
     id: String,
     title: String,
     repo: String,
     parts: Vec<LogPart>,
 }
 
-pub fn sources(scan: &SessionScan) -> Vec<Source> {
-    scan.entries
+pub fn sources(scan: &SessionScan) -> Sources {
+    let sessions = scan
+        .entries
         .iter()
         .filter_map(|entry| {
             let s = &entry.session;
             Some(Source {
+                full_title: scan.full_titles.get(&s.id).cloned(),
                 id: s.id.clone(),
                 title: s.title.clone(),
                 repo: entry.repo_name.clone(),
                 parts: scan.logs.get(&s.id)?.clone(),
             })
         })
-        .collect()
+        .collect();
+    Sources {
+        repos: scan.matcher.clone(),
+        sessions,
+    }
 }
 
 pub struct Entry {
@@ -110,6 +123,7 @@ pub struct Journal {
 
 #[derive(Clone)]
 struct Span {
+    cwd: Option<Arc<str>>,
     first: DateTime<FixedOffset>,
     last: DateTime<FixedOffset>,
     branch: Option<String>,
@@ -123,6 +137,9 @@ fn include(days: &mut Days, next: Span) {
             span.first = span.first.min(next.first);
             if next.last >= span.last {
                 span.last = next.last;
+                if next.cwd.is_some() {
+                    span.cwd.clone_from(&next.cwd);
+                }
                 if next.branch.is_some() {
                     span.branch.clone_from(&next.branch);
                 }
@@ -137,12 +154,19 @@ fn include(days: &mut Days, next: Span) {
 struct Event<'a> {
     #[serde(rename = "type")]
     kind: &'a str,
-    timestamp: &'a str,
+    timestamp: Option<&'a str>,
+    cwd: Option<String>,
+    payload: Option<Context>,
     git_branch: Option<String>,
     #[serde(default)]
     is_meta: bool,
     #[serde(default)]
     is_sidechain: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct Context {
+    cwd: Option<String>,
 }
 
 fn activity(
@@ -152,6 +176,7 @@ fn activity(
 ) -> io::Result<Days> {
     let mut days = Days::new();
     let mut line = Vec::new();
+    let mut cwd: Option<Arc<str>> = None;
     loop {
         line.clear();
         if reader.read_until(b'\n', &mut line)? == 0 {
@@ -160,15 +185,29 @@ fn activity(
         let Ok(event) = serde_json::from_slice::<Event>(&line) else {
             continue;
         };
-        let relevant = match provider {
-            Provider::Claude => matches!(event.kind, "user" | "assistant" | "progress"),
-            Provider::Codex => matches!(event.kind, "event_msg" | "response_item" | "turn_context"),
-        };
-        if !relevant || event.is_meta || event.is_sidechain {
+        if event.is_meta || event.is_sidechain {
             continue;
         }
-        let Some(t) =
-            parse_rfc3339(event.timestamp).and_then(|ts| zone.timestamp_opt(ts, 0).single())
+        // Der Kontext gilt bis zum nächsten Wechsel, auch über Mitternacht.
+        // Metadaten ohne Zeitstempel setzen nur den Startordner.
+        let dir = match (provider, event.kind) {
+            (Provider::Claude, "user" | "assistant" | "progress") => event.cwd,
+            (Provider::Codex, "session_meta" | "turn_context") => event.payload.and_then(|p| p.cwd),
+            (Provider::Codex, "event_msg" | "response_item") => None,
+            _ => continue,
+        };
+        if let Some(dir) =
+            dir.filter(|d| !d.trim().is_empty() && Some(d.as_str()) != cwd.as_deref())
+        {
+            cwd = Some(dir.into());
+        }
+        if event.kind == "session_meta" {
+            continue;
+        }
+        let Some(t) = event
+            .timestamp
+            .and_then(parse_rfc3339)
+            .and_then(|ts| zone.timestamp_opt(ts, 0).single())
         else {
             continue;
         };
@@ -176,6 +215,7 @@ fn activity(
         include(
             &mut days,
             Span {
+                cwd: cwd.clone(),
                 first: t,
                 last: t,
                 branch: event.git_branch.filter(|s| !s.trim().is_empty()),
@@ -218,7 +258,7 @@ impl Cache {
 
     /// Teure Dateizugriffe nur beim ersten Aufruf und für geänderte Dateien.
     /// Die Kalendernavigation arbeitet danach nur noch auf dem Tagesindex.
-    pub fn build(&mut self, sources: Vec<Source>, pattern: &str) -> Journal {
+    pub fn build(&mut self, sources: Sources, pattern: &str) -> Journal {
         let regex = ticket_regex(pattern);
         let mut journal = Journal {
             today: Local::now().date_naive(),
@@ -228,7 +268,7 @@ impl Cache {
         };
         let regex = regex.ok().flatten();
         let mut updated = HashMap::new();
-        for source in sources {
+        for source in sources.sessions {
             let mut days = Days::new();
             for part in source.parts {
                 let Ok(cached) = self.read(&part, Provider::from_key(&source.id)) else {
@@ -240,14 +280,20 @@ impl Cache {
                 }
                 updated.insert(part, cached);
             }
+            let title = source.full_title.as_deref().unwrap_or(&source.title);
             for (day, span) in days {
                 let branch = span.branch;
-                let ticket =
-                    ticket(regex.as_ref(), &source.title, branch.as_deref()).map(str::to_owned);
+                let ticket = ticket(regex.as_ref(), title, branch.as_deref()).map(str::to_owned);
+                // Auch für inzwischen entfernte Worktrees den damaligen
+                // Pfad zeigen, sofern er im Verlauf vorhanden ist.
+                let repo = match span.cwd.as_deref() {
+                    Some(dir) => sources.repos.name_for(dir).unwrap_or(dir),
+                    None => &source.repo,
+                };
                 journal.days.entry(day).or_default().push(Entry {
                     id: source.id.clone(),
                     title: source.title.clone(),
-                    repo: source.repo.clone(),
+                    repo: repo.to_owned(),
                     branch,
                     ticket,
                     start: span.first,
@@ -369,6 +415,95 @@ mod tests {
     }
 
     #[test]
+    fn both_providers_use_the_worktree_of_each_day() {
+        let home = tempfile::tempdir().unwrap();
+        let projects = home.path().join("projects");
+        let sessions = home.path().join("sessions");
+        let main = home.path().join("main");
+        let wt = home.path().join("review");
+        for path in [
+            projects.join("a"),
+            sessions.clone(),
+            main.join("src"),
+            wt.clone(),
+        ] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let mut repo = RepoInfo::new(main.clone(), "main".into(), false, false);
+        repo.worktrees.push(crate::git::WorktreeHead {
+            path: wt.clone(),
+            branch: Some("review".into()),
+        });
+        let repos = [repo];
+        let first = "2026-03-02T10:00:00Z";
+        let second = "2026-03-03T10:00:00Z";
+        let user = json!({"type":"user","cwd":main.join("src"),"timestamp":first,"message":{"content":"Login"}});
+        let review = json!({"type":"assistant","cwd":wt,"timestamp":second});
+        fs::write(projects.join("a/s.jsonl"), format!("{user}\n{review}\n")).unwrap();
+        let id = "019b1122-aabb-7ccd-8eff-000011112222";
+        let meta = json!({"type":"session_meta","payload":{"id":id,"cwd":main}});
+        let prompt = json!({"type":"event_msg","timestamp":first,"payload":{"type":"user_message","message":"Tests"}});
+        let turn = json!({"type":"turn_context","payload":{"cwd":wt}});
+        let answer =
+            json!({"type":"event_msg","timestamp":second,"payload":{"type":"task_complete"}});
+        fs::write(
+            sessions.join("rollout.jsonl"),
+            format!("{meta}\n{prompt}\n{turn}\n{answer}\n"),
+        )
+        .unwrap();
+        let mut scan = scan_sessions(&projects, &repos, &mut SessionCache::default());
+        merge(home.path(), &repos, &mut CodexCache::default(), &mut scan);
+        assert_eq!(scan.entries.len(), 2);
+        assert!(scan.entries.iter().all(|e| e.repo_name == "review"));
+        let mut cache = Cache::default();
+        for _ in 0..2 {
+            let journal = cache.build(sources(&scan), "");
+            let days: Vec<_> = journal
+                .days
+                .values()
+                .map(|rows| rows.iter().map(|e| e.repo.as_str()).collect::<Vec<_>>())
+                .collect();
+            assert_eq!(days, [["main", "main"], ["review", "review"]]);
+        }
+    }
+
+    #[test]
+    fn codex_ticket_search_uses_full_prompt_and_index_name() {
+        let home = tempfile::tempdir().unwrap();
+        let sessions = home.path().join("sessions");
+        fs::create_dir(&sessions).unwrap();
+        let repos = [RepoInfo::new(
+            home.path().to_owned(),
+            "main".into(),
+            false,
+            false,
+        )];
+        let id = "019b1122-aabb-7ccd-8eff-000011112222";
+        let meta = json!({"type":"session_meta","payload":{"id":id,"cwd":home.path(),"git":{"branch":"ABC-1"}}});
+        let prompt = json!({"type":"event_msg","timestamp":"2026-03-02T10:00:00Z",
+            "payload":{"type":"user_message","message":format!("{} ABC-9876", "ü".repeat(400))}});
+        fs::write(
+            sessions.join("rollout.jsonl"),
+            format!("{meta}\n{prompt}\n"),
+        )
+        .unwrap();
+        let mut codex = CodexCache::default();
+        let mut cache = Cache::default();
+        for (limit, expected) in [(320, "ABC-9876"), (240, "ABC-12345")] {
+            if limit == 240 {
+                let name = json!({"id":id,"thread_name":format!("{} ABC-12345", "ü".repeat(233))});
+                fs::write(home.path().join("session_index.jsonl"), name.to_string()).unwrap();
+            }
+            let mut scan = SessionScan::default();
+            merge(home.path(), &repos, &mut codex, &mut scan);
+            let journal = cache.build(sources(&scan), &default_ticket_regex());
+            let row = &journal.days.first_key_value().unwrap().1[0];
+            assert_eq!(row.title.chars().count(), limit + 1);
+            assert_eq!(row.ticket.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
     fn duplicate_claude_id_uses_one_consistent_log_and_repo() {
         let home = tempfile::tempdir().unwrap();
         let projects = home.path().join("projects");
@@ -421,12 +556,19 @@ mod tests {
             writeln!(file, "{event}").unwrap();
         }
         let source = Source {
+            full_title: None,
             id: "same".into(),
             title: "Login".into(),
             repo: "repo".into(),
             parts: vec![LogPart::whole(file.path().to_owned(), None)],
         };
-        let journal = Cache::default().build(vec![source], &default_ticket_regex());
+        let journal = Cache::default().build(
+            Sources {
+                repos: RepoMatcher::default(),
+                sessions: vec![source],
+            },
+            &default_ticket_regex(),
+        );
         let days: Vec<_> = journal.days.values().map(|rows| &rows[0]).collect();
         assert_eq!(days[0].ticket, None);
         assert_eq!(days[1].ticket.as_deref(), Some("ABC-17"));
