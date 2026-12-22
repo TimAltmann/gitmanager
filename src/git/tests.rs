@@ -2814,6 +2814,43 @@ fn get_repo_info_lists_other_worktrees() {
 }
 
 #[test]
+fn get_repo_info_keeps_healthy_worktrees_when_an_admin_is_broken() {
+    let base = tempdir().unwrap();
+    let main = base.path().join("main");
+    let repo = init_repo_with_commit(&main, "main");
+    let first = base.path().join("a");
+    let last = base.path().join("z");
+    repo.worktree("a", &first, None).unwrap();
+    repo.worktree("z", &last, None).unwrap();
+    git_cmd(&main, &["branch", "free"]);
+    fs::create_dir(main.join(".git/worktrees/broken")).unwrap();
+
+    let heads = |root: &Path| {
+        get_repo_info(root.to_path_buf())
+            .unwrap()
+            .worktrees
+            .into_iter()
+            .map(|w| (canon(&w.path), w.branch.unwrap()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        heads(&main),
+        [(canon(&first), "a".into()), (canon(&last), "z".into())]
+    );
+    assert_eq!(
+        heads(&first),
+        [(canon(&main), "main".into()), (canon(&last), "z".into())]
+    );
+    // Beim Wechsel muss die unvollständige Prüfung weiterhin abbrechen.
+    let err = checkout_branch(&main, "free").unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<CheckoutError>(),
+        Some(CheckoutError::Git(_))
+    ));
+    assert_eq!(head_target(&main), "refs/heads/main");
+}
+
+#[test]
 fn find_checked_out_finds_worktree_outside_scan_root() {
     use crate::config::MrConfig;
     use crate::gitlab::checkout::{find_checked_out, ProjectRef};

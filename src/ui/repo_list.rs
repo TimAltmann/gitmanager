@@ -485,8 +485,13 @@ fn card_header(
                     Action::Start if !available => Some("project_missing_exe"),
                     _ => None,
                 };
+                // Zwischen Drücken und Loslassen kann ein Scan die Karten
+                // umsortieren oder die ausgewählte Solution ändern.
                 let response = ui
-                    .add_enabled_ui(disabled.is_none(), |ui| {
+                    .push_id(("project_action", &repo.path, file, action), |ui| {
+                        if disabled.is_some() {
+                            ui.disable();
+                        }
                         project_button(ui, config, action, disabled)
                     })
                     .inner;
@@ -1889,11 +1894,22 @@ mod tests {
         cx: &RepoListContext,
         clicks: &[&str],
     ) -> (Vec<RepoListActions>, Vec<String>) {
+        drive_with_press(width, repos, config, cx, clicks, |_| {})
+    }
+
+    fn drive_with_press(
+        width: f32,
+        repos: &mut [RepoInfo],
+        config: &AppConfig,
+        cx: &RepoListContext,
+        clicks: &[&str],
+        mut before_release: impl FnMut(&mut [RepoInfo]),
+    ) -> (Vec<RepoListActions>, Vec<String>) {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 700.0));
         let mut pending: std::collections::VecDeque<&str> = clicks.iter().copied().collect();
-        let mut target: Option<egui::Pos2> = None;
+        let mut target = None;
         // Erst klicken, wenn der Knoten zwei Frames an derselben Stelle
         // steht (Popups messen sich im ersten Frame unsichtbar aus)
         let mut seen: Option<egui::Pos2> = None;
@@ -1901,15 +1917,18 @@ mod tests {
         let mut labels = Vec::new();
         for _ in 0..(4 + 4 * clicks.len()) {
             let mut events = Vec::new();
-            if let Some(pos) = target.take() {
+            if let Some((pos, pressed)) = target.take() {
                 events.push(egui::Event::PointerMoved(pos));
-                for pressed in [true, false] {
-                    events.push(egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: egui::Modifiers::NONE,
-                    });
+                events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                if pressed {
+                    target = Some((pos, false));
+                } else {
+                    before_release(repos);
                 }
             }
             let raw = egui::RawInput {
@@ -1940,17 +1959,18 @@ mod tests {
                 .iter()
                 .filter_map(|(_, n)| n.label().or(n.value()).map(str::to_string))
                 .collect();
-            if let Some(&next) = pending.front() {
+            if let Some(&next) = pending.front().filter(|_| target.is_none()) {
                 let found = update
                     .nodes
                     .iter()
-                    .find(|(_, n)| n.label() == Some(next))
-                    .and_then(|(_, n)| n.bounds());
+                    .filter(|(_, n)| n.label() == Some(next))
+                    .filter_map(|(_, n)| n.bounds())
+                    .min_by(|a, b| a.y0.total_cmp(&b.y0));
                 let center = found.map(|b| {
                     egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
                 });
                 if center.is_some() && center == seen {
-                    target = center;
+                    target = center.map(|pos| (pos, true));
                     seen = None;
                     pending.pop_front();
                 } else {
@@ -1960,7 +1980,7 @@ mod tests {
             output.drop_without_applying_deltas();
         }
         assert!(
-            pending.is_empty(),
+            pending.is_empty() && target.is_none(),
             "nicht gefunden: {pending:?} in {labels:?}"
         );
         (all, labels)
@@ -2101,6 +2121,49 @@ mod tests {
             assert!(!labels
                 .iter()
                 .any(|label| matches!(label.as_str(), "Start" | "Build" | "Rebuild")));
+        }
+    }
+
+    #[test]
+    fn project_press_does_not_transfer_to_another_repo_or_solution_on_release() {
+        let config = card_config();
+        let repos = ["/code/a", "/code/b"].map(|path| {
+            let mut repo = RepoInfo::new(path.into(), "main".into(), false, false);
+            repo.selected_solution = Some(repo.path.join("App.sln"));
+            repo
+        });
+        let projects = ["/code/a/App.sln", "/code/b/App.sln", "/code/a/Other.sln"]
+            .map(|file| {
+                (
+                    PathBuf::from(file),
+                    Status {
+                        available: vec!["App.exe".into()],
+                        ..Default::default()
+                    },
+                )
+            })
+            .into();
+        let cx = RepoListContext {
+            projects: &projects,
+            ..RepoListContext::empty()
+        };
+        for label in ["Build", "Rebuild", "Start"] {
+            let (all, _) =
+                drive_with_press(1400., &mut repos.clone(), &config, &cx, &[label], |repos| {
+                    repos.swap(0, 1);
+                });
+            assert!(
+                all.iter().all(|a| a.project.is_none()),
+                "{label} after reorder"
+            );
+            let (all, _) =
+                drive_with_press(1400., &mut repos.clone(), &config, &cx, &[label], |repos| {
+                    repos[0].selected_solution = Some("/code/a/Other.sln".into());
+                });
+            assert!(
+                all.iter().all(|a| a.project.is_none()),
+                "{label} after solution change"
+            );
         }
     }
 

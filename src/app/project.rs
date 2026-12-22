@@ -42,28 +42,71 @@ enum Outcome {
 impl Outcome {
     fn built(repo: &Path, file: &Path, outputs: Vec<PathBuf>, selection: Option<u64>) -> Self {
         // Während des Builds verwirft die Oberfläche ältere Prozessabfragen.
+        let paths = outputs
+            .iter()
+            .map(|path| BuildTarget {
+                path: path.clone(),
+                resolved: path.canonicalize().ok(),
+            })
+            .collect();
         let target = (repo.to_owned(), file.to_owned(), outputs);
-        let running = project::detect(std::slice::from_ref(&target)).remove(file);
-        Self::Built(
-            BuildOutputs {
-                paths: target.2,
-                selection,
-            },
-            running,
-        )
+        let running = project::detect(&[target]).remove(file);
+        Self::Built(BuildOutputs { paths, selection }, running)
+    }
+}
+
+#[derive(Clone)]
+struct BuildTarget {
+    path: PathBuf,
+    resolved: Option<PathBuf>,
+}
+
+impl BuildTarget {
+    fn verified(&self) -> Option<&Path> {
+        let resolved = self.resolved.as_deref()?;
+        (self.path.canonicalize().ok()? == resolved && resolved.is_file()).then_some(resolved)
     }
 }
 
 #[derive(Clone)]
 struct BuildOutputs {
-    paths: Vec<PathBuf>,
+    paths: Vec<BuildTarget>,
     selection: Option<u64>,
 }
 
 impl BuildOutputs {
+    fn reported(&self, exe: &Path) -> Option<&BuildTarget> {
+        let key = project::path_key(exe);
+        self.paths
+            .iter()
+            .find(|p| project::path_key(&p.path) == key)
+    }
+
     fn current(&self, repo: &Path, file: &Path) -> bool {
         self.selection.is_some() && self.selection == project::selection_key(repo, file)
     }
+}
+
+// Auch eine bereits geöffnete Auswahl kann nach einer Änderung des
+// Solution-Filters oder einer Pfadumleitung noch alte Treffer enthalten.
+fn launch_path<'a>(
+    repo: &Path,
+    file: &Path,
+    exe: &'a Path,
+    built: Option<&'a BuildOutputs>,
+) -> Option<&'a Path> {
+    if let Some(outputs) = built {
+        if let Some(program) = outputs.reported(exe) {
+            if !outputs.current(repo, file) {
+                return None;
+            }
+            return program.verified();
+        }
+    }
+    project::discover(repo, file)
+        .iter()
+        .any(|p| p == exe)
+        .then_some(exe)
 }
 
 struct Job {
@@ -97,14 +140,20 @@ fn inspect(
 
     targets.par_iter_mut().for_each(|(repo, file, known)| {
         if let Some(built) = &discovery {
-            if let Some(outputs) = built.get(file).filter(|b| b.current(repo, file)) {
-                known.extend(outputs.paths.iter().filter(|p| p.is_file()).cloned());
+            let outputs = built.get(file);
+            if let Some(outputs) = outputs.filter(|b| b.current(repo, file)) {
+                known.extend(
+                    outputs
+                        .paths
+                        .iter()
+                        .filter(|p| p.verified().is_some())
+                        .map(|p| p.path.clone()),
+                );
             }
             for path in project::discover(repo, file) {
-                if !known
-                    .iter()
-                    .any(|p| AppConfig::path_key(p) == AppConfig::path_key(&path))
-                {
+                // Eine ungültige Meldung darf nicht über die statische Suche
+                // nach gleichnamigen Standardausgaben zurückkehren.
+                if outputs.and_then(|b| b.reported(&path)).is_none() {
                     known.push(path);
                 }
             }
@@ -191,27 +240,27 @@ impl Projects {
             return;
         }
         status.building = Some(Action::Start);
-        let target = (
-            request.repo.clone(),
-            request.file.clone(),
-            vec![exe.clone()],
-        );
+        let mut known = status.available.clone();
+        if !known.contains(&exe) {
+            known.push(exe.clone());
+        }
+        let target = (request.repo.clone(), request.file.clone(), known);
         let built = self.built.get(&request.file).cloned();
         let result = background(ctx, move || {
-            // Auch eine bereits geöffnete Auswahl kann nach einer Änderung
-            // des Solution-Filters noch alte Treffer enthalten.
-            let (repo, file, _) = &target;
-            let reported = built.is_some_and(|b| b.paths.contains(&exe) && b.current(repo, file));
-            if !exe.is_file() || (!reported && !project::discover(repo, file).contains(&exe)) {
-                return Ok(Outcome::Missing(exe));
-            }
             // Zwischen dem letzten Poll und der Auswahl kann die IDE
             // das Programm bereits gestartet haben.
-            if let Some(path) = project::detect(&[target]).into_values().next() {
+            if let Some(path) = project::detect(std::slice::from_ref(&target))
+                .into_values()
+                .next()
+            {
                 return Ok(Outcome::AlreadyRunning(path));
             }
-            let mut cmd = Command::new(&exe);
-            if let Some(dir) = exe.parent() {
+            let (repo, file, _) = &target;
+            let Some(resolved) = launch_path(repo, file, &exe, built.as_ref()) else {
+                return Ok(Outcome::Missing(exe));
+            };
+            let mut cmd = Command::new(resolved);
+            if let Some(dir) = resolved.parent() {
                 cmd.current_dir(dir);
             }
             cmd.spawn_locked()
@@ -407,7 +456,7 @@ impl MyApp {
                 ));
             }
             Ok(Outcome::Built(built, running)) => {
-                let outputs = built.paths.clone();
+                let outputs: Vec<_> = built.paths.iter().map(|p| p.path.clone()).collect();
                 if !self.projects.children.contains_key(file) {
                     status.running = running;
                 }
@@ -840,6 +889,73 @@ mod tests {
         let outcome = job.result.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(outcome, Ok(Outcome::Missing(_))));
         assert!(discover(&mut app).is_empty());
+    }
+
+    #[test]
+    fn stale_build_output_is_not_rediscovered_or_launched_after_an_import_change() {
+        check_stale_build_output(|repo| {
+            std::fs::write(repo.join("Directory.Build.props"),
+                "<Project><PropertyGroup><AssemblyName>Other</AssemblyName></PropertyGroup></Project>").unwrap();
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redirected_build_output_is_not_rediscovered_or_launched() {
+        check_stale_build_output(|repo| {
+            let other = repo.parent().unwrap().join("other");
+            std::fs::create_dir(&other).unwrap();
+            std::fs::write(other.join("App.exe"), "").unwrap();
+            std::fs::rename(repo.join("bin/Debug"), repo.join("old")).unwrap();
+            std::os::unix::fs::symlink(other, repo.join("bin/Debug")).unwrap();
+        });
+    }
+
+    fn check_stale_build_output(change: impl FnOnce(&Path)) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let file = repo.join("App.csproj");
+        let exe = repo.join("bin/Debug/App.exe");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(
+            &file,
+            "<Project><PropertyGroup><OutputType>Exe</OutputType></PropertyGroup></Project>",
+        )
+        .unwrap();
+        std::fs::write(&exe, "").unwrap();
+        let Outcome::Built(built, _) = Outcome::built(
+            &repo,
+            &file,
+            vec![exe.clone()],
+            project::selection_key(&repo, &file),
+        ) else {
+            unreachable!()
+        };
+        let mut projects = Projects::default();
+        projects.built.insert(file.clone(), built);
+        let discover = || {
+            let targets = vec![(repo.clone(), file.clone(), vec![])];
+            inspect(targets, Some(projects.built.clone()))
+                .remove(&file)
+                .unwrap()
+                .available
+        };
+        assert_eq!(discover(), std::slice::from_ref(&exe));
+        assert_eq!(
+            launch_path(&repo, &file, &exe, projects.built.get(&file)),
+            Some(exe.canonicalize().unwrap().as_path())
+        );
+        change(&repo);
+        assert!(discover().is_empty());
+        let req = Request {
+            repo,
+            file,
+            choose: false,
+        };
+        projects.launch(&egui::Context::default(), req, exe, false);
+        let job = projects.jobs.pop().unwrap();
+        let result = job.result.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(result, Ok(Outcome::Missing(_))));
     }
 
     #[test]

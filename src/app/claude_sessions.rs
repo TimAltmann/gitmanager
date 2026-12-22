@@ -1259,12 +1259,20 @@ mod tests {
         poll(&mut app);
         assert!(app.claude.session_target(&key).is_none());
         std::fs::create_dir(&dir).unwrap();
-        let lock = std::fs::File::create(dir.join(format!("{id}.lock"))).unwrap();
+        let path = dir.join(format!("{id}.lock"));
+        let lock = std::fs::File::create(&path).unwrap();
         lock.lock().unwrap();
         poll(&mut app);
         assert!(app.claude.codex.writer_locked(&key));
         assert!(app.claude.session_target("codex:other").is_some());
         drop(lock);
+        // Auch bei lesbarem Ordner kann eine einzelne Sperre unprüfbar sein.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        poll(&mut app);
+        assert!(app.claude.codex.writer_locked(&key));
+        assert!(app.claude.session_target(&key).is_none());
+        assert!(app.claude.session_target("codex:other").is_none());
         std::fs::remove_dir_all(&dir).unwrap();
         poll(&mut app);
         assert!(app.claude.codex.writer_locked(&key));

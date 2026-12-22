@@ -557,9 +557,9 @@ pub fn get_repo_info(path: PathBuf) -> Option<RepoInfo> {
     info.remotes = read_remotes(&repo);
     info.common_dir = canonical_key_path(repo.commondir());
     info.dirty_files = dirty_files;
-    // Ein unlesbarer Worktree soll die Repo-Karte nicht ausblenden.
+    // Beim Scan nur den jeweils unlesbaren Worktree auslassen.
     // Vor einem Wechsel wird die Prüfung mit Fehlerweitergabe wiederholt.
-    info.worktrees = other_worktrees(&repo).unwrap_or_default();
+    info.worktrees = other_worktrees(&repo).filter_map(Result::ok).collect();
     info.is_linked_worktree = repo.is_worktree();
     info.state = repo_state_of(&repo, dirty_files);
     info.last_commit = last_commit_of(&repo);
@@ -570,30 +570,29 @@ pub fn get_repo_info(path: PathBuf) -> Option<RepoInfo> {
 /// verknüpften Worktree der Haupt-Worktree (nicht bei Bare), dazu die
 /// verknüpften außer dem eigenen, nach Admin-Ordner sortiert. Verwaiste Einträge
 /// (Ordner gelöscht, nicht gesperrt) fehlen wie bei `git worktree prune`.
-fn other_worktrees(repo: &Repository) -> anyhow::Result<Vec<WorktreeHead>> {
+/// Fehler je Eintrag liefern, damit der Scan die übrigen Treffer behält.
+fn other_worktrees(repo: &Repository) -> impl Iterator<Item = anyhow::Result<WorktreeHead>> {
     let common = repo.commondir();
     let mut heads = Vec::new();
     if repo.is_worktree() {
-        let main = Repository::open(common)?;
-        if let Some(workdir) = main.workdir() {
-            heads.push(WorktreeHead {
-                // Ohne abschließenden Separator (`…/c1/` → `…/c1`)
-                path: workdir.components().collect(),
-                branch: head_branch(&main)?,
-            });
-        }
+        heads.extend(main_worktree_head(common).transpose());
     }
     let entries = match std::fs::read_dir(common.join("worktrees")) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(heads),
-        Err(e) => return Err(e.into()),
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                heads.push(Err(e.into()));
+            }
+            return heads.into_iter();
+        }
     };
     let mut admins = Vec::new();
     for entry in entries {
-        let entry = entry?;
         // Normale Dateien wie desktop.ini sind keine Worktree-Einträge.
-        if !entry.file_type()?.is_file() {
-            admins.push(entry.path());
+        match entry.and_then(|e| Ok((e.file_type()?, e.path()))) {
+            Ok((kind, path)) if !kind.is_file() => admins.push(path),
+            Ok(_) => {}
+            Err(e) => heads.push(Err(e.into())),
         }
     }
     admins.sort();
@@ -603,14 +602,31 @@ fn other_worktrees(repo: &Repository) -> anyhow::Result<Vec<WorktreeHead>> {
         if canon(&admin) == own {
             continue;
         }
-        if let Some(path) = linked_worktree_path(&admin)? {
-            heads.push(WorktreeHead {
-                path,
-                branch: head_branch(&Repository::open(&admin)?)?,
-            });
-        }
+        heads.extend(linked_worktree_head(&admin).transpose());
     }
-    Ok(heads)
+    heads.into_iter()
+}
+
+fn main_worktree_head(common: &Path) -> anyhow::Result<Option<WorktreeHead>> {
+    let main = Repository::open(common)?;
+    let Some(workdir) = main.workdir() else {
+        return Ok(None);
+    };
+    Ok(Some(WorktreeHead {
+        // Ohne abschließenden Separator (`…/c1/` → `…/c1`)
+        path: workdir.components().collect(),
+        branch: head_branch(&main)?,
+    }))
+}
+
+fn linked_worktree_head(admin: &Path) -> anyhow::Result<Option<WorktreeHead>> {
+    let Some(path) = linked_worktree_path(admin)? else {
+        return Ok(None);
+    };
+    Ok(Some(WorktreeHead {
+        path,
+        branch: head_branch(&Repository::open(admin)?)?,
+    }))
 }
 
 /// Kanonischer Pfad als Vergleichsschlüssel (`RepoInfo.common_dir`). libgit2

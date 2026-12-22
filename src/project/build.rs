@@ -1,6 +1,7 @@
 //! MSBuild baut die Auswahl selbst, einschließlich Solution-Filtern.
 //! Jede Projektausgabe meldet sich erst nach ihrem eigenen Build.
 
+use super::running::{key, projects};
 use crate::process::{self, Keep, Limits};
 use anyhow::{bail, Context, Result};
 use std::fs;
@@ -21,7 +22,7 @@ const TARGETS: &str = r#"<Project xmlns="http://schemas.microsoft.com/developer/
     </PropertyGroup>
     <WriteLinesToFile Condition="'$(_GitManagerExe)' != '' and Exists('$(_GitManagerExe)')"
                       File="$(MSBuildThisFileDirectory)$([System.Guid]::NewGuid()).path"
-                      Lines="$(_GitManagerExe)" Encoding="UTF-8" />
+                      Lines="$(MSBuildProjectFullPath);$(_GitManagerExe)" Encoding="UTF-8" />
   </Target>
 </Project>"#;
 
@@ -48,6 +49,13 @@ pub(super) fn build(file: &Path, rebuild: bool) -> Result<Vec<PathBuf>> {
 
 fn build_with(mut cmd: Command, file: &Path, rebuild: bool) -> Result<Vec<PathBuf>> {
     let file = std::path::absolute(file)?;
+    // Der globale Hook läuft auch für transitive ProjectReferences.
+    // Nur explizit ausgewählte Projekte dürfen Startziele liefern.
+    let selected: std::collections::HashSet<_> = projects(&file)
+        .unwrap_or_default()
+        .iter()
+        .map(|path| key(path))
+        .collect();
     let dir = tempfile::tempdir()?;
     let hook = dir.path().join("GitManager.targets");
     {
@@ -95,8 +103,13 @@ fn build_with(mut cmd: Command, file: &Path, rebuild: bool) -> Result<Vec<PathBu
         let report = entry?.path();
         if report.extension().is_some_and(|ext| ext == "path") {
             let text = fs::read_to_string(report)?;
-            let path = PathBuf::from(text.trim_start_matches('\u{feff}').trim_end());
-            if path.is_absolute() && path.is_file() {
+            let mut lines = text.trim_start_matches('\u{feff}').lines();
+            let (Some(project), Some(exe), None) = (lines.next(), lines.next(), lines.next())
+            else {
+                continue;
+            };
+            let path = PathBuf::from(exe);
+            if selected.contains(&key(Path::new(project))) && path.is_absolute() && path.is_file() {
                 targets.push(path);
             }
         }
@@ -120,6 +133,11 @@ mod tests {
     fn filter_is_passed_verbatim_and_only_reported_outputs_are_returned() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("Apps & Tools.slnf");
+        fs::write(
+            &file,
+            r#"{"solution":{"path":"src\\All.sln","projects":["App 1.csproj","App 2.csproj"]}}"#,
+        )
+        .unwrap();
         for name in ["App 1.exe", "App 2.exe", "Excluded.exe"] {
             std::fs::write(dir.path().join(name), "").unwrap();
         }
@@ -132,17 +150,39 @@ mod tests {
             test -s "$hook"
             test "$hook" -ot "$PWD/App 1.exe"
             out=${hook%/*}
-            printf '\357\273\277%s\r\n' "$PWD/App 2.exe" > "$out/a.path"
-            echo "$PWD/App 1.exe" > "$out/b.path"
-            echo "$PWD/App 1.exe" > "$out/c.path"
-            echo "$PWD/Missing.exe" > "$out/d.path"
-            echo "Excluded.exe" > "$out/e.path"
+            printf '\357\273\277%s\r\n%s\r\n' "$PWD/src/App 2.csproj" "$PWD/App 2.exe" > "$out/a.path"
+            printf '%s\n' "$PWD/src/App 1.csproj" "$PWD/App 1.exe" > "$out/b.path"
+            cp "$out/b.path" "$out/c.path"
+            printf '%s\n' "$PWD/src/App 1.csproj" "$PWD/Missing.exe" > "$out/d.path"
+            printf '%s\n' "$PWD/src/Tool.csproj" "$PWD/Excluded.exe" > "$out/e.path"
+            printf '%s\n' "$PWD/src/App 1.csproj" "Excluded.exe" > "$out/f.path"
+            echo "$PWD/Excluded.exe" > "$out/g.path"
             "#,
         );
         assert_eq!(
             build_with(cmd, &file, true).unwrap(),
             [dir.path().join("App 1.exe"), dir.path().join("App 2.exe")]
         );
+    }
+
+    #[test]
+    fn building_a_library_does_not_offer_its_code_generator() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Library.csproj");
+        fs::write(
+            &file,
+            r#"<Project><ItemGroup><ProjectReference Include="Tool.csproj"/></ItemGroup></Project>"#,
+        )
+        .unwrap();
+        let cmd = fake_msbuild(
+            r#"
+            hook=${4#-property:CustomAfterMicrosoftCommonTargets=}
+            grep -Fq 'Lines="$(MSBuildProjectFullPath);$(_GitManagerExe)"' "$hook"
+            touch "$PWD/Tool.exe"
+            printf '%s\n' "$PWD/Tool.csproj" "$PWD/Tool.exe" > "${hook%/*}/tool.path"
+            "#,
+        );
+        assert!(build_with(cmd, &file, false).unwrap().is_empty());
     }
 
     #[test]

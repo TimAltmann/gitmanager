@@ -56,7 +56,7 @@ fn settings_tabs(lang: Language) -> Vec<(SettingsTab, String)> {
 
 pub struct SettingsState {
     pub draft: AppConfig,
-    /// Nur neue Importe gehören dem Entwurf. Beim Abbrechen löscht TempPath sie.
+    /// Nur neue Importe gehören dem Entwurf.
     imported_icons: Vec<tempfile::TempPath>,
     pub error: Option<String>,
     pub success: Option<String>,
@@ -75,6 +75,20 @@ pub struct SettingsState {
     prev_ide_args: std::collections::HashMap<String, Vec<String>>,
     /// Tab „Merge Requests“ (Token-Formular, erste Prüfung)
     mr: merge_requests::MrSettingsState,
+}
+
+/// TempPath löscht die Datei beim Drop. Auch beim Abbrechen und beim
+/// Schließen über das Fensterkreuz muss das außerhalb des UI-Threads laufen.
+fn discard_icons(icons: Vec<tempfile::TempPath>) {
+    if !icons.is_empty() {
+        rayon::spawn(move || drop(icons));
+    }
+}
+
+impl Drop for SettingsState {
+    fn drop(&mut self) {
+        discard_icons(std::mem::take(&mut self.imported_icons));
+    }
 }
 
 fn import_icon(
@@ -404,10 +418,12 @@ impl SettingsState {
     }
 
     pub fn take_icons(&mut self) -> Vec<tempfile::TempPath> {
-        self.imported_icons
+        let (used, unused) = self
+            .imported_icons
             .drain(..)
-            .filter(|path| self.draft.uses_icon(path))
-            .collect()
+            .partition(|path| self.draft.uses_icon(path));
+        discard_icons(unused);
+        used
     }
 
     pub fn select_work_week_tab(&mut self) {
@@ -1172,7 +1188,13 @@ mod tests {
     }
 
     #[test]
-    fn closing_settings_discards_only_uncommitted_icons() {
+    fn closing_settings_discards_only_uncommitted_icons_in_background() {
+        // Der einzige Worker führt die Löschaufträge erst bei yield_local aus.
+        // So lässt sich synchrones Löschen ohne Zeitmessung erkennen.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let saved = dir.path().join("saved.png");
         std::fs::write(&saved, "original").unwrap();
@@ -1191,8 +1213,14 @@ mod tests {
             let unused = replaced.to_path_buf();
             state.imported_icons.extend([replaced, import]);
             state.draft.agents[0].icon = Some(path.display().to_string());
-            let imports = save.then(|| state.take_icons());
-            drop(state);
+            let imports = pool.install(|| {
+                let imports = save.then(|| state.take_icons());
+                drop(state);
+                assert!(path.exists());
+                assert!(unused.exists());
+                while rayon::yield_local() == Some(rayon::Yield::Executed) {}
+                imports
+            });
             assert_eq!(path.exists(), save);
             assert!(!unused.exists());
             drop(imports);

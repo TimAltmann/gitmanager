@@ -2062,12 +2062,17 @@ impl MyApp {
 
     /// Merkt die gewählte Solution des Repos.
     fn select_solution(&mut self, repo_path: &Path, sln_path: PathBuf) {
-        self.config.get_repo_state_mut(repo_path).selected_solution = Some(sln_path.clone());
-        self.save_config();
-        if let Some(repo) = self.repos.iter_mut().find(|r| r.path == repo_path) {
-            repo.selected_solution = Some(sln_path);
-            self.projects.refresh();
+        // Die Tray-Auswahl kann noch aus einem früheren Scan stammen.
+        let Some(repo) = self.repos.iter_mut().find(|r| r.path == repo_path) else {
+            return;
+        };
+        if !repo.solutions.iter().any(|s| s.path == sln_path) {
+            return;
         }
+        repo.selected_solution = Some(sln_path.clone());
+        self.config.get_repo_state_mut(repo_path).selected_solution = Some(sln_path);
+        self.save_config();
+        self.projects.refresh();
         self.set_status(tr_fmt(
             self.config.language,
             "solution_selected",
@@ -3582,6 +3587,23 @@ mod tests {
         app.scan_tx.send(ScanResult::Repos(vec![repo])).unwrap();
         app.poll_scan(&egui::Context::default());
         assert_eq!(app.repos[0].selected_solution, Some(selected));
+    }
+
+    #[test]
+    fn select_solution_ignores_stale_tray_choice_after_rescan() {
+        let mut app = test_app();
+        let path = PathBuf::from("/repo");
+        let mut repo = RepoInfo::new(path.clone(), "main".into(), false, false);
+        let local = path.join("Main.sln");
+        repo.solutions.push(crate::git::SolutionFile {
+            path: local.clone(),
+            relative: "Main.sln".into(),
+        });
+        repo.selected_solution = Some(local.clone());
+        app.repos.push(repo);
+        app.select_solution(&path, path.join(".worktrees/wt/App.sln"));
+        assert_eq!(app.repos[0].selected_solution, Some(local));
+        assert!(app.config.get_repo_state(&path).is_none());
     }
 
     #[test]

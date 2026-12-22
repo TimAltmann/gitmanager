@@ -15,10 +15,15 @@ use std::time::{Duration, Instant};
 const VERSION_CHECK: Duration = Duration::from_secs(10);
 
 #[cfg(windows)]
-fn locked(mut file: File) -> bool {
+fn locked(path: &Path) -> Option<bool> {
+    let mut file = File::open(path).ok()?;
     // Ein Leseversuch im exklusiv gesperrten Bereich liefert selbst bei
     // Dateigröße 0 ERROR_LOCK_VIOLATION. Keine eigene Sperre anfordern.
-    matches!(file.read(&mut [0]), Err(e) if e.raw_os_error() == Some(33))
+    match file.read(&mut [0]) {
+        Ok(_) => Some(false),
+        Err(e) if e.raw_os_error() == Some(33) => Some(true),
+        Err(_) => None,
+    }
 }
 
 // flock und POSIX-Recordsperren sind unter Linux unabhängig. F_GETLK
@@ -90,24 +95,22 @@ fn mount_dev(mountinfo: &str, dir: &Path) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn writer_held(entry: &std::fs::DirEntry, locks: &HashSet<&str>, mount: Option<&str>) -> bool {
+fn writer_held(entry: &std::fs::DirEntry, locks: &HashSet<&str>, mount: &str) -> Option<bool> {
     use std::os::unix::fs::MetadataExt;
-    entry.metadata().is_ok_and(|m| {
-        let own = format!("{:02x}:{:02x}", libc::major(m.dev()), libc::minor(m.dev()));
-        let held = [Some(own.as_str()), mount]
-            .into_iter()
-            .flatten()
-            .any(|dev| locks.contains(format!("{dev}:{}", m.ino()).as_str()));
-        held
-    })
+    let m = entry.metadata().ok()?;
+    let own = format!("{:02x}:{:02x}", libc::major(m.dev()), libc::minor(m.dev()));
+    let held = [own.as_str(), mount]
+        .into_iter()
+        .any(|dev| locks.contains(format!("{dev}:{}", m.ino()).as_str()));
+    Some(held)
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-fn locked(_file: File) -> bool {
+fn locked(_path: &Path) -> Option<bool> {
     // Ohne abfragbare flock-Tabelle ließe sich die Sperre nur durch eine
     // eigene prüfen. Die könnte den nicht blockierenden Codex-Start
     // scheitern lassen. Codex Sessions erscheinen dort nur im Verlauf.
-    false
+    None
 }
 
 #[cfg(windows)]
@@ -118,11 +121,11 @@ pub fn terminal_window(key: &str) -> Option<isize> {
         .join(format!("{id}.lock"));
     // Das eigene Handle vor der Abfrage schließen. Die Erstellungszeit
     // der leeren Datei kann von einer früheren Sitzung stammen.
-    if !locked(File::open(&path).ok()?) {
+    if !locked(&path)? {
         return None;
     }
     let hwnd = crate::claude_live::codex_window(&path)?;
-    locked(File::open(path).ok()?).then_some(hwnd)
+    locked(&path)?.then_some(hwnd)
 }
 
 #[cfg(not(windows))]
@@ -305,9 +308,20 @@ impl Snapshot {
         Some((self.cwd_mismatch, open))
     }
 
+    /// Nur eine vollständige Sperrprüfung ersetzt den letzten Stand.
+    /// Bei `None` bleiben bekannte Sperren erhalten und Fortsetzen gesperrt.
     pub fn poll(&self, home: &Path, targets: &Targets) -> Option<Self> {
-        let mut next = Self::default();
         let entries = std::fs::read_dir(home.join("thread-writer-locks")).ok()?;
+        self.poll_entries(home, targets, entries)
+    }
+
+    fn poll_entries(
+        &self,
+        home: &Path,
+        targets: &Targets,
+        entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+    ) -> Option<Self> {
+        let mut next = Self::default();
         #[cfg(target_os = "linux")]
         let table = std::fs::read_to_string("/proc/locks").ok()?;
         #[cfg(target_os = "linux")]
@@ -317,7 +331,8 @@ impl Snapshot {
             .ok()
             .zip(home.join("thread-writer-locks").canonicalize().ok())
             .and_then(|(info, dir)| mount_dev(&info, &dir));
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = entry.ok()?;
             let path = entry.path();
             let Some(id) = path
                 .file_name()
@@ -326,13 +341,16 @@ impl Snapshot {
             else {
                 continue;
             };
-            if !valid_id(id) || !entry.file_type().is_ok_and(|t| t.is_file()) {
+            if !valid_id(id) {
                 continue;
             }
+            if !entry.file_type().ok()?.is_file() {
+                return None;
+            }
             #[cfg(target_os = "linux")]
-            let held = writer_held(&entry, &locks, mount.as_deref());
+            let held = writer_held(&entry, &locks, mount.as_deref()?)?;
             #[cfg(not(target_os = "linux"))]
-            let held = File::open(&path).is_ok_and(locked);
+            let held = locked(&path)?;
             if !held {
                 continue;
             }
@@ -439,6 +457,30 @@ mod tests {
         );
         assert_eq!(dev("/home/me/.codex").as_deref(), Some("00:2d"));
         assert_eq!(dev("/etc").as_deref(), Some("00:15"));
+    }
+
+    #[test]
+    fn directory_iteration_error_invalidates_the_poll() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join("thread-writer-locks")).unwrap();
+        let entries = std::iter::once(Err(std::io::ErrorKind::PermissionDenied.into()));
+        assert!(Snapshot::default()
+            .poll_entries(home.path(), &Targets::default(), entries)
+            .is_none());
+    }
+
+    #[test]
+    fn lock_disappearing_after_enumeration_invalidates_the_poll() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("thread-writer-locks");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join(format!("{ID}.lock"));
+        File::create(&path).unwrap();
+        let entry = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(Snapshot::default()
+            .poll_entries(home.path(), &Targets::default(), std::iter::once(Ok(entry)))
+            .is_none());
     }
 
     #[test]

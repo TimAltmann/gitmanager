@@ -151,15 +151,6 @@ pub(super) fn detect(targets: &[Watch]) -> HashMap<PathBuf, PathBuf> {
 
 fn detect_in(targets: &[Watch], images: Vec<PathBuf>) -> HashMap<PathBuf, PathBuf> {
     let images: BTreeMap<_, _> = images.into_iter().map(|p| (key(&p), p)).collect();
-    // Vor dem ersten Build nur typische .NET-Ausgaben berücksichtigen.
-    let candidates: Vec<_> = images
-        .keys()
-        .filter(|p| {
-            p.extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-        })
-        .filter(|p| p.iter().any(|c| c == "bin"))
-        .collect();
     let mut running = HashMap::new();
     for (repo, file, known) in targets {
         let exact = known
@@ -167,33 +158,20 @@ fn detect_in(targets: &[Watch], images: Vec<PathBuf>) -> HashMap<PathBuf, PathBu
             .chain(std::iter::once(file))
             .find_map(|p| images.get(&key(p)));
         let found = exact.or_else(|| {
-            let root = key(repo);
-            let local: Vec<_> = candidates
-                .iter()
-                .copied()
-                .filter(|p| p.starts_with(&root))
-                .collect();
-            if local.is_empty() || !super::supported(file) {
+            // Nur wenn noch keine Ausgaben bekannt sind, die gleichen
+            // Projekt-, Framework- und Runtime-Pfade wie für „Start“ prüfen.
+            if !known.is_empty() || !super::supported(file) {
                 return None;
             }
-            let projects = projects(file)?;
-            projects
+            let root = key(repo);
+            if !images.keys().any(|p| {
+                p.starts_with(&root) && p.extension().is_some_and(|s| s.eq_ignore_ascii_case("exe"))
+            }) {
+                return None;
+            }
+            discover(repo, file)
                 .iter()
-                .filter(|p| is_project(p))
-                .find_map(|project| {
-                    let bin = key(&project.parent()?.join("bin"));
-                    let mut possible = local
-                        .iter()
-                        .copied()
-                        .filter(|p| p.starts_with(&bin))
-                        .peekable();
-                    possible.peek()?;
-                    let text = std::fs::read_to_string(project).ok()?;
-                    let doc = roxmltree::Document::parse(&text).ok()?;
-                    let name = key(Path::new(assembly(project, &doc)?));
-                    let exe = possible.find(|p| p.file_stem() == Some(name.as_os_str()))?;
-                    images.get(exe)
-                })
+                .find_map(|p| images.get(&key(p)))
         });
         if let Some(exe) = found {
             running.insert(file.clone(), exe.clone());
@@ -203,7 +181,7 @@ fn detect_in(targets: &[Watch], images: Vec<PathBuf>) -> HashMap<PathBuf, PathBu
 }
 
 // Keine Dateisystemabfrage pro Prozess. Solution-Verweise können „..“ enthalten.
-fn key(path: &Path) -> PathBuf {
+pub(crate) fn key(path: &Path) -> PathBuf {
     #[cfg(windows)]
     let path = PathBuf::from(
         crate::git::strip_verbatim(path)
@@ -229,32 +207,119 @@ fn is_project(file: &Path) -> bool {
     })
 }
 
-/// MSBuild kann Ausgaben außerhalb von bin melden. Ihre Zuordnung gilt
-/// nur für die Solution, den Filter und die Projektdateien dieses Builds.
+// Bei dynamischen Importpfaden konservativ die versionierten Build-Dateien
+// einbeziehen. Der Index liefert die Namen ohne rekursiven Verzeichnisscan.
+fn add_build_files(repo: &Path, inputs: &mut Vec<PathBuf>) -> Option<()> {
+    let git = match git2::Repository::open(crate::git::strip_verbatim(repo)) {
+        Ok(git) => git,
+        Err(e) if e.code() == git2::ErrorCode::NotFound => return Some(()),
+        Err(_) => return None,
+    };
+    let spec = git2::Pathspec::new(["*.props", "*.targets"]).ok()?;
+    let files = spec
+        .match_index(&git.index().ok()?, git2::PathspecFlags::IGNORE_CASE)
+        .ok()?;
+    for path in files.entries() {
+        inputs.push(repo.join(std::str::from_utf8(path).ok()?));
+    }
+    Some(())
+}
+
+/// Liefert true, wenn für einen Import erst MSBuild den Pfad auflösen kann.
+fn add_imports(path: &Path, contents: &[u8], inputs: &mut Vec<PathBuf>) -> bool {
+    let Ok(text) = std::str::from_utf8(contents) else {
+        return true;
+    };
+    let Ok(doc) = roxmltree::Document::parse(text) else {
+        return true;
+    };
+    let mut dynamic = false;
+    for name in doc
+        .descendants()
+        .filter(|node| node.has_tag_name("Import"))
+        .filter_map(|node| node.attribute("Project"))
+    {
+        let name = name
+            .strip_prefix("$(MSBuildThisFileDirectory)")
+            .unwrap_or(name);
+        if name.contains(['$', '*', '?']) {
+            dynamic = true;
+        } else {
+            inputs.push(path.with_file_name(name.replace('\\', "/")));
+        }
+    }
+    dynamic
+}
+
+/// MSBuild kann Ausgaben außerhalb von bin melden. Auch ein geänderter
+/// Import kann AssemblyName oder OutputPath der Auswahl ändern.
 pub(crate) fn selection_key(repo: &Path, file: &Path) -> Option<u64> {
+    use std::collections::HashSet;
     use std::hash::{DefaultHasher, Hash, Hasher};
 
+    let repo = repo.canonicalize().ok()?;
+    let root = key(&repo);
+    let file = file.canonicalize().ok()?;
+    if !key(&file).starts_with(&root) {
+        return None;
+    }
     let mut hash = DefaultHasher::new();
-    let contents = std::fs::read(file).ok()?;
-    contents.hash(&mut hash);
-    if !is_project(file) {
-        let root = key(&repo.canonicalize().ok()?);
-        let text = std::str::from_utf8(&contents).ok()?;
-        let file = file.canonicalize().ok()?;
-        for path in solution_projects(&file, text)?
-            .iter()
-            .filter(|p| is_project(p) && key(p).starts_with(&root))
-        {
-            let project = path.canonicalize().ok()?;
-            if key(&project).starts_with(&root) && project.is_file() {
-                std::fs::read(project).ok()?.hash(&mut hash);
+    let mut inputs = if is_project(&file) {
+        vec![file]
+    } else {
+        let contents = std::fs::read_to_string(&file).ok()?;
+        contents.hash(&mut hash);
+        solution_projects(&file, &contents)?
+    };
+    inputs.retain(|p| is_project(p) && key(p).starts_with(&root));
+
+    // Auch neu angelegte oder entfernte Directory.Build-Dateien beachten.
+    let mut dirs = HashSet::new();
+    for project in &mut inputs {
+        *project = project.canonicalize().ok()?;
+        for dir in project.parent()?.ancestors() {
+            if !key(dir).starts_with(&root) || !dirs.insert(dir.to_owned()) {
+                break;
             }
+        }
+    }
+    for dir in dirs {
+        inputs.push(dir.join("Directory.Build.props"));
+        inputs.push(dir.join("Directory.Build.targets"));
+    }
+    inputs.sort();
+
+    // Lokale Imports transitiv lesen, ohne MSBuild während eines Polls
+    // auszuführen. Ein Import kann über mehrere Projekte erreichbar sein.
+    let mut seen = HashSet::new();
+    let mut checked_index = false;
+    while let Some(path) = inputs.pop() {
+        if !key(&path).starts_with(&root) {
+            continue;
+        }
+        let path = match path.canonicalize() {
+            Ok(path) => path,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        if !key(&path).starts_with(&root) || !seen.insert(path.clone()) {
+            continue;
+        }
+        if !path.is_file() {
+            return None;
+        }
+        path.hash(&mut hash);
+        let contents = std::fs::read(&path).ok()?;
+        contents.hash(&mut hash);
+        if add_imports(&path, &contents, &mut inputs) && !checked_index {
+            add_build_files(&repo, &mut inputs)?;
+            checked_index = true;
         }
     }
     Some(hash.finish())
 }
 
-fn projects(file: &Path) -> Option<Vec<PathBuf>> {
+pub(super) fn projects(file: &Path) -> Option<Vec<PathBuf>> {
     if is_project(file) {
         return Some(vec![file.to_owned()]);
     }
@@ -375,7 +440,14 @@ mod tests {
     fn project(root: &Path) {
         let project = root.join("src/Shop/Shop.csproj");
         fs::create_dir_all(project.parent().unwrap()).unwrap();
-        fs::write(&project, "<Project><PropertyGroup><AssemblyName>Shop.UI</AssemblyName></PropertyGroup></Project>").unwrap();
+        fs::write(
+            &project,
+            "<Project><PropertyGroup><OutputType>Exe</OutputType>
+            <AssemblyName>Shop.UI</AssemblyName><TargetFramework>net8.0</TargetFramework>
+        </PropertyGroup></Project>",
+        )
+        .unwrap();
+        write(root, "src/Shop/bin/Debug/net8.0/Shop.UI.exe", "");
     }
 
     fn write(root: &Path, relative: &str, content: &str) -> PathBuf {
@@ -560,6 +632,99 @@ mod tests {
     }
 
     #[test]
+    fn process_matches_only_selected_output_directories_and_frameworks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let file = write(
+            root,
+            "App.csproj",
+            "<Project><PropertyGroup><OutputType>Exe</OutputType>
+              <OutputPath>bin/custom</OutputPath><TargetFramework>net9.0</TargetFramework>
+            </PropertyGroup></Project>",
+        );
+        let exe = write(root, "bin/custom/net9.0/App.exe", "");
+        for known in [vec![], vec![exe.clone()]] {
+            let targets = [(root.to_owned(), file.clone(), known)];
+            for other in [
+                "bin/backup/App.exe",
+                "bin/Debug/net9.0/App.exe",
+                "bin/custom/net8.0/App.exe",
+            ] {
+                let path = write(root, other, "");
+                assert!(detect_in(&targets, vec![path]).is_empty(), "{other}");
+            }
+            assert_eq!(
+                detect_in(&targets, vec![exe.clone()]).get(&file),
+                Some(&exe)
+            );
+        }
+    }
+
+    #[test]
+    fn selection_includes_directory_build_files_and_nested_imports() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let project = write(
+            root,
+            "src/App.csproj",
+            r#"<Project><Import Project="../custom.props"/></Project>"#,
+        );
+        let solution = write(
+            root,
+            "App.slnx",
+            r#"<Solution><Project Path="src/App.csproj"/></Solution>"#,
+        );
+        write(
+            root,
+            "custom.props",
+            r#"<Project><Import Project="nested.targets"/></Project>"#,
+        );
+        let keys = || [&project, &solution].map(|file| selection_key(root, file).unwrap());
+        for name in [
+            "Directory.Build.props",
+            "src/Directory.Build.targets",
+            "nested.targets",
+        ] {
+            let before = keys();
+            let path = write(root, name, "<Project/>");
+            let created = keys();
+            write(root, name, "<Project><PropertyGroup><AssemblyName>Other</AssemblyName></PropertyGroup></Project>");
+            let changed = keys();
+            for i in 0..2 {
+                assert_ne!(before[i], created[i], "created {name}");
+                assert_ne!(created[i], changed[i], "changed {name}");
+            }
+            fs::remove_file(path).unwrap();
+            assert_eq!(keys(), before);
+        }
+    }
+
+    #[test]
+    fn selection_includes_versioned_build_files_for_dynamic_imports() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repo = git2::Repository::init(root).unwrap();
+        let project = write(
+            root,
+            "App.csproj",
+            r#"<Project><PropertyGroup><Settings>build</Settings></PropertyGroup>
+               <Import Project="$(Settings)/*.props"/></Project>"#,
+        );
+        let path = "build/outputs.props";
+        write(root, path, "<Project/>");
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new(path)).unwrap();
+        index.write().unwrap();
+        let before = selection_key(root, &project).unwrap();
+        write(
+            root,
+            path,
+            "<Project><PropertyGroup><OutputPath>other</OutputPath></PropertyGroup></Project>",
+        );
+        assert_ne!(before, selection_key(root, &project).unwrap());
+    }
+
+    #[test]
     fn same_solution_and_exe_in_two_worktrees_only_marks_the_running_one() {
         let dir = tempfile::tempdir().unwrap();
         let mut targets = Vec::new();
@@ -602,7 +767,7 @@ mod tests {
         )
         .unwrap();
         let targets = [(root.to_owned(), filter.clone(), vec![])];
-        let exe = root.join("src/Shop/bin/Shop.UI.exe");
+        let exe = root.join("src/Shop/bin/Debug/net8.0/Shop.UI.exe");
         assert_eq!(
             detect_in(&targets, vec![exe.clone()]).get(&filter),
             Some(&exe)
@@ -622,8 +787,12 @@ mod tests {
         let file = root.join("Code.slnx");
         let project = root.join("Demo.App.fsproj");
         fs::write(&file, r#"<Solution><Folder Name="/App/"><Project Path="Demo.App.fsproj"/></Folder></Solution>"#).unwrap();
-        fs::write(&project, "<Project/>").unwrap();
-        let exe = root.join("bin/Release/Demo.App.exe");
+        fs::write(
+            &project,
+            "<Project><PropertyGroup><OutputType>Exe</OutputType></PropertyGroup></Project>",
+        )
+        .unwrap();
+        let exe = write(root, "bin/Release/Demo.App.exe", "");
         for selected in [file, project, exe.clone()] {
             let targets = [(root.to_owned(), selected.clone(), vec![])];
             assert_eq!(

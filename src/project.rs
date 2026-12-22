@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 mod build;
 mod running;
 
-pub(crate) use running::selection_key;
+pub(crate) use running::{key as path_key, selection_key};
 
 pub type Watch = (PathBuf, PathBuf, Vec<PathBuf>);
 
@@ -20,7 +20,7 @@ pub fn discover(repo: &Path, file: &Path) -> Vec<PathBuf> {
     running::discover(repo, file)
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum Action {
     Build,
     Rebuild,

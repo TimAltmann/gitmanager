@@ -99,21 +99,28 @@ pub fn scan_repos(config: &AppConfig) -> Vec<RepoInfo> {
 /// Einträge unter `root` bis `max_depth` (Wurzel = 0), ohne Abstieg in
 /// `.git` und ignorierte Ordner (`is_ignored_dir`); Links werden nicht
 /// verfolgt, unlesbare Einträge übersprungen. Versteckte Ordner bleiben
-/// drin: Repos liegen auch dort.
-fn walk_dirs(root: &Path, max_depth: usize) -> impl Iterator<Item = walkdir::DirEntry> {
+/// drin: Repos liegen auch dort. `descend` kann weitere Teilbäume ausschließen.
+fn walk_dirs(
+    root: &Path,
+    max_depth: usize,
+    descend: impl Fn(&Path) -> bool,
+) -> impl Iterator<Item = walkdir::DirEntry> {
     WalkDir::new(root)
         .max_depth(max_depth)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| {
+        .filter_entry(move |e| {
             if e.depth() == 0 {
                 return true;
             }
-            match e.file_name().to_str() {
-                Some(".git") => false,
-                Some(name) => !(e.file_type().is_dir() && is_ignored_dir(name)),
-                None => true,
+            if e.file_name() == ".git" {
+                return false;
             }
+            if !e.file_type().is_dir() {
+                return true;
+            }
+            !e.file_name().to_str().is_some_and(is_ignored_dir)
+                && (e.depth() == max_depth || descend(e.path()))
         })
         .filter_map(|e| e.ok())
 }
@@ -122,7 +129,10 @@ fn walk_dirs(root: &Path, max_depth: usize) -> impl Iterator<Item = walkdir::Dir
 pub fn scan_solutions_for_repo(repo_path: &Path, profile: &LanguageProfile) -> Vec<SolutionFile> {
     let depth = profile.max_scan_depth.min(4);
     let mut solutions = Vec::new();
-    for entry in walk_dirs(repo_path, depth) {
+    // Ein eigenes .git (Ordner oder Datei) trennt auch verschachtelte
+    // Worktrees und Submodule von den Solutions des übergeordneten Repos.
+    let same_repo = |dir: &Path| matches!(dir.join(".git").try_exists(), Ok(false));
+    for entry in walk_dirs(repo_path, depth, same_repo) {
         if !entry.file_type().is_file() {
             continue;
         }
@@ -150,7 +160,7 @@ pub fn scan_solutions_for_repo(repo_path: &Path, profile: &LanguageProfile) -> V
 }
 
 fn scan_single_root(root: &Path, max_depth: usize) -> Vec<RepoInfo> {
-    let candidates: Vec<_> = walk_dirs(root, max_depth)
+    let candidates: Vec<_> = walk_dirs(root, max_depth, |_| true)
         .filter(|entry| entry.file_type().is_dir())
         .map(walkdir::DirEntry::into_path)
         .collect();
@@ -440,6 +450,42 @@ mod tests {
             repos3[0].selected_solution,
             Some(repos3[0].solutions[0].path.clone())
         );
+    }
+
+    #[test]
+    fn scan_solutions_stops_at_nested_repos_and_worktrees() {
+        let tmp = tempdir().unwrap();
+        let main = tmp.path();
+        init_repo(main);
+        let nested = main.join("library");
+        init_repo(&nested);
+        let worktree = main.join(".worktrees/wt");
+        fs::create_dir(main.join(".worktrees")).unwrap();
+        Repository::open(main)
+            .unwrap()
+            .worktree("wt", &worktree, None)
+            .unwrap();
+        fs::write(main.join("Main.sln"), "").unwrap();
+        fs::write(nested.join("Library.sln"), "").unwrap();
+        fs::write(worktree.join("App.sln"), "").unwrap();
+
+        let mut cfg = AppConfig {
+            roots: vec![main.to_path_buf()],
+            max_depth: 2,
+            ..Default::default()
+        };
+        cfg.get_repo_state_mut(main).selected_solution = Some(worktree.join("App.sln"));
+        let repos = scan_repos(&cfg);
+        assert_eq!(repos.len(), 3);
+        for (root, file) in [
+            (main, "Main.sln"),
+            (nested.as_path(), "Library.sln"),
+            (worktree.as_path(), "App.sln"),
+        ] {
+            let repo = repos.iter().find(|r| r.path == root).unwrap();
+            assert_eq!(repo.solutions.len(), 1, "{:?}", repo.solutions);
+            assert_eq!(repo.selected_solution, Some(root.join(file)));
+        }
     }
 
     #[test]

@@ -114,6 +114,7 @@ pub(crate) fn branch_checked_out_elsewhere(
     branch: &str,
 ) -> Result<Option<PathBuf>, CheckoutError> {
     let worktrees = other_worktrees(repo)
+        .collect::<anyhow::Result<Vec<_>>>()
         .map_err(|e| CheckoutError::Git(format!("Worktrees konnten nicht geprüft werden: {e}")))?;
     Ok(worktrees
         .into_iter()

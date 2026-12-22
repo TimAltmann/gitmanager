@@ -130,9 +130,9 @@ After building: double-click `gitmanager.exe`. On first launch go to `⚙ Settin
 Select a solution or solution filter in **Repositories**. The top right of the card shows **Build**, **Rebuild** and **Start**. To select individual .NET projects, add `*.csproj,*.vbproj,*.fsproj` to the file patterns under **Settings → Profiles**.
 
 - **Start** runs an existing executable without building. The button stays greyed out until GitManager finds an executable for this selection. GitManager checks project output paths in the background and verifies the file again before launch.
-- **Build** builds the selection and starts the program on success. **Rebuild** cleans the outputs first, then builds and starts the program.
+- **Build** builds the selection and starts the program on success. Only the selected project or projects listed in the selected solution or filter can launch. Tools built solely as dependencies are excluded. **Rebuild** cleans the outputs first, then builds and starts the program.
 - If several programs are available, GitManager asks which one to run and remembers the choice for this solution in this worktree. **Shift-click Start** to choose again.
-- The blue **Running** badge appears beside the Git status while the application is open. Hover for the executable path. On Windows, GitManager also checks for apps started elsewhere by matching known build outputs and typical project `bin` paths. An open IDE alone does not count.
+- The blue **Running** badge appears beside the Git status while the application is open. Hover for the executable path. On Windows, GitManager also checks for apps started elsewhere by matching known build outputs. Before the first build, it checks the output paths and target frameworks declared by the selected projects.
 - A failed build never launches an older executable. The error dialog lets you copy the diagnostics.
 
 GitManager uses MSBuild from Visual Studio when available, then looks for `msbuild` or `dotnet msbuild`. Install the project's SDK and targeting packs. Only build repositories you trust. Builds can run project-defined commands.

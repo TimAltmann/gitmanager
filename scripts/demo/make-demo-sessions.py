@@ -27,6 +27,8 @@ def main():
     # Nur in einem frischen Demo-Home schreiben, nie einen Verlauf ergänzen.
     (HOME / ".claude").mkdir()
     (HOME / ".codex").mkdir()
+    # Die Arbeitswoche bietet Fortsetzen erst nach erfolgreicher Sperrprüfung an.
+    (HOME / ".codex/thread-writer-locks").mkdir()
 
     now = datetime.now(timezone.utc)
     today = now.date()
