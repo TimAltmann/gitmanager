@@ -3,6 +3,8 @@
 # Videos nach /out/*.mp4). Aufruf: record.sh <szene>; Szenen siehe unten.
 set -euo pipefail
 DIR=$(dirname "$0")
+# make-demo-repos.sh legt das startbare Projekt nur für „build“ an.
+export DEMO_SCENE=${1:-}
 export DISPLAY=:99 WIDTH=${WIDTH:-1280} HEIGHT=${HEIGHT:-800}
 bash "$DIR/session.sh" >/tmp/session.log 2>&1 &
 for _ in $(seq 100); do [ -s /tmp/wid ] && break; sleep 0.2; done
@@ -72,6 +74,12 @@ scene_shots() {
   click 1095 95; sleep 4; move 640 760; shot cleanup
 }
 
+scene_build() {
+  # Startet die Beispiel-EXE der ersten Karte und zeigt den Laufstatus.
+  sleep 2; click 1225 169; sleep 2; move 900 780
+  sleep 0.6; import -window root -crop 1264x130+8+142 +repage -strip /out/repo-build.png
+}
+
 scene_week() {
   # Zwischen den Karten starten, damit die erste Ansicht frei von Tooltips ist.
   click "${TAB_AI[@]}"; move 585 126; sleep 0.6
@@ -121,4 +129,4 @@ scene_mrs() {
   rec_stop
 }
 
-"scene_${1:?Szene fehlt (shots|repos|mrs|week)}"
+"scene_${1:?Szene fehlt (shots|build|repos|mrs|week)}"

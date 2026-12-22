@@ -1,7 +1,7 @@
 //! Tab „Profile“ (Sprachprofile, IDEs, Konfigurations-Selektoren).
 
 use super::SettingsState;
-use crate::config::{IdeConfig, LanguageProfile};
+use crate::config::{AppConfig, IdeConfig, LanguageProfile};
 use crate::i18n::tr;
 use crate::ui::icons::{
     ide_icon_for, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_FOLDER, ICON_PLUS, ICON_TRASH,
@@ -499,12 +499,15 @@ pub(super) fn show_profiles_tab(ui: &mut egui::Ui, state: &mut SettingsState) {
                                             )
                                             .pick_file()
                                         {
-                                            state.error = super::import_icon(
-                                                &src,
-                                                &mut ide.icon,
-                                                &mut state.imported_icons,
-                                            )
-                                            .err();
+                                            super::start_icon_import(
+                                                ui.ctx(),
+                                                super::IconTarget::Ide {
+                                                    profile: profile.id.clone(),
+                                                    ide: ide.id.clone(),
+                                                },
+                                                &mut state.icon_imports,
+                                                move || AppConfig::copy_icon_to_storage(&src),
+                                            );
                                         }
                                     }
                                     if is_custom

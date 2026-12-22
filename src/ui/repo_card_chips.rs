@@ -298,11 +298,12 @@ fn project_chips(
     actions: &mut RepoListActions,
 ) {
     let text = ui.visuals().text_color();
-    if let Some(exe) = &status.running {
+    if !status.running.is_empty() {
+        let programs: Vec<_> = status.running.iter().map(|p| p.to_string_lossy()).collect();
         let label = tr(lang, "repo_running");
         let mut atoms = Atoms::new(chip_text(DIRTY_DOT, p.run_icon).size(14.));
         atoms.push_right(chip_text(&label, p.reviewer_text));
-        chip(ui, atoms, p.run_icon, &label, &exe.to_string_lossy(), false);
+        chip(ui, atoms, p.run_icon, &label, &programs.join("\n"), false);
     }
     if let Some(action) = status.building {
         let key = if action == crate::project::Action::Start {
@@ -826,7 +827,7 @@ mod tests {
     #[test]
     fn running_chip_uses_blue_accent_in_every_theme() {
         let status = crate::project::Status {
-            running: Some("Shop.exe".into()),
+            running: vec!["Shop.exe".into()],
             ..Default::default()
         };
         for theme in crate::config::Theme::all() {

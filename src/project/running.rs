@@ -1,6 +1,6 @@
 //! Bestehende .NET-Ausgaben finden und laufende Programme per Pfad zuordnen.
 use super::Watch;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Vor dem ersten Build nur statisch zuordenbare Ausgaben im Worktree anbieten.
@@ -52,18 +52,133 @@ fn assembly<'a>(project: &'a Path, doc: &'a roxmltree::Document<'_>) -> Option<&
         .filter(|s| !s.contains(['/', '\\', ':', '$']))
 }
 
+/// Eigenschaften, die Name, Art oder Ordner der EXE bestimmen.
+const OUTPUT_PROPERTIES: [&str; 15] = [
+    "AssemblyName",
+    "TargetName",
+    "OutputType",
+    "UseAppHost",
+    "OutputPath",
+    "BaseOutputPath",
+    "OutDir",
+    "ArtifactsPath",
+    "UseArtifactsOutput",
+    "TargetFramework",
+    "TargetFrameworks",
+    "RuntimeIdentifier",
+    "RuntimeIdentifiers",
+    "AppendTargetFrameworkToOutputPath",
+    "AppendRuntimeIdentifierToOutputPath",
+];
+
+fn defines(doc: &roxmltree::Document<'_>, name: &'static str) -> bool {
+    properties(doc, name).next().is_some()
+}
+
+/// Steht die Ausgabe allein in der Projektdatei? Bestimmen gemeinsame
+/// Build-Dateien sie mit, kennt erst MSBuild den Pfad. Eine EXE im
+/// Standardordner kann dann ein Überrest eines früheren Builds sein.
+fn output_is_static(project: &Path, root: &Path, doc: &roxmltree::Document<'_>) -> bool {
+    if [
+        "TargetName",
+        "BaseOutputPath",
+        "OutDir",
+        "ArtifactsPath",
+        "UseArtifactsOutput",
+    ]
+    .iter()
+    .any(|name| defines(doc, name))
+    {
+        return false;
+    }
+    let dirs: Vec<_> = project
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| key(dir).starts_with(root))
+        .collect();
+    let nearest = |name: &str| dirs.iter().map(|d| d.join(name)).find(|p| p.is_file());
+    let mut imports = Vec::new();
+    let mut dynamic = add_imports(project, doc, &mut imports);
+    // MSBuild liest .props vor dem Projekt und .targets danach. Nur
+    // Vorgaben aus .props kann das Projekt selbst überschreiben.
+    let mut files: Vec<_> = imports.into_iter().map(|path| (path, false)).collect();
+    files.extend(nearest("Directory.Build.targets").map(|path| (path, false)));
+    files.extend(nearest("Directory.Build.props").map(|path| (path, true)));
+    let mut checked_index = false;
+    let mut seen = HashSet::new();
+    loop {
+        if dynamic && !checked_index {
+            checked_index = true;
+            let (Some(repo), mut versioned) = (dirs.last(), Vec::new()) else {
+                return false;
+            };
+            if add_build_files(repo, &mut versioned).is_none() {
+                return false;
+            }
+            // Directory.Build-Dateien gelten nur unterhalb ihres Ordners.
+            versioned.retain(|path| {
+                !path
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("Directory."))
+                    || path.parent().is_some_and(|dir| project.starts_with(dir))
+            });
+            files.extend(versioned.into_iter().map(|path| (path, false)));
+        }
+        let Some((path, before_project)) = files.pop() else {
+            return true;
+        };
+        let Ok(path) = path.canonicalize() else {
+            continue;
+        };
+        if !key(&path).starts_with(root) || !seen.insert(path.clone()) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return false;
+        };
+        let Ok(shared) = roxmltree::Document::parse(text.trim_start_matches('\u{feff}')) else {
+            return false;
+        };
+        if OUTPUT_PROPERTIES
+            .iter()
+            .any(|name| defines(&shared, name) && !(before_project && defines(doc, name)))
+        {
+            return false;
+        }
+        let mut nested = Vec::new();
+        dynamic |= add_imports(&path, &shared, &mut nested);
+        files.extend(nested.into_iter().map(|path| (path, before_project)));
+    }
+}
+
+fn is_test_project(doc: &roxmltree::Document<'_>) -> bool {
+    match properties(doc, "IsTestProject").last() {
+        Some(value) => value.eq_ignore_ascii_case("true"),
+        // Das Paket setzt OutputType=Exe und IsTestProject=true.
+        None => doc
+            .descendants()
+            .filter(|n| n.has_tag_name("PackageReference"))
+            .filter_map(|n| n.attribute("Include"))
+            .any(|name| name.eq_ignore_ascii_case("Microsoft.NET.Test.Sdk")),
+    }
+}
+
 fn discover_project(project: &Path, root: &Path, found: &mut Vec<PathBuf>) {
     let Ok(text) = std::fs::read_to_string(project) else {
         return;
     };
-    let Ok(doc) = roxmltree::Document::parse(&text) else {
+    let Ok(doc) = roxmltree::Document::parse(text.trim_start_matches('\u{feff}')) else {
         return;
     };
     let executable = match properties(&doc, "OutputType").next() {
         Some(kind) => kind.eq_ignore_ascii_case("Exe") || kind.eq_ignore_ascii_case("WinExe"),
         None => doc.root_element().attribute("Sdk") == Some("Microsoft.NET.Sdk.Web"),
     };
-    if !executable || properties(&doc, "UseAppHost").any(|s| s.eq_ignore_ascii_case("false")) {
+    if !executable
+        || properties(&doc, "UseAppHost").any(|s| s.eq_ignore_ascii_case("false"))
+        || is_test_project(&doc)
+        || !output_is_static(project, root, &doc)
+    {
         return;
     }
     let Some(name) = assembly(project, &doc) else {
@@ -71,10 +186,18 @@ fn discover_project(project: &Path, root: &Path, found: &mut Vec<PathBuf>) {
     };
     let exe = format!("{name}.exe");
     let Some(base) = project.parent() else { return };
-    let mut dirs: Vec<_> = properties(&doc, "OutputPath")
-        .filter(|s| !s.contains('$'))
-        .map(|s| base.join(s.replace('\\', "/")))
-        .collect();
+    let mut dirs = Vec::new();
+    for path in properties(&doc, "OutputPath") {
+        for configuration in ["Debug", "Release"] {
+            let path = path.replace("$(Configuration)", configuration);
+            // Andere Variablen kann nur MSBuild auflösen. Der Standardordner
+            // enthält dann höchstens eine veraltete EXE.
+            if path.contains('$') {
+                return;
+            }
+            dirs.push(base.join(path.replace('\\', "/")));
+        }
+    }
     if dirs.is_empty() {
         dirs.extend([base.join("bin/Debug"), base.join("bin/Release")]);
     }
@@ -142,39 +265,49 @@ fn discover_project(project: &Path, root: &Path, found: &mut Vec<PathBuf>) {
     }
 }
 
-pub(super) fn detect(targets: &[Watch]) -> HashMap<PathBuf, PathBuf> {
+/// Laufende Programme mit einer EXE unterhalb von `dir`.
+pub(super) fn running_below(dir: &Path) -> Vec<PathBuf> {
+    let Ok(dir) = dir.canonicalize() else {
+        return vec![];
+    };
+    let dir = key(&dir);
+    let mut found = process_images();
+    found.retain(|exe| key(exe).starts_with(&dir));
+    found.sort();
+    found.dedup();
+    found
+}
+
+pub(super) fn detect(targets: &[Watch]) -> HashMap<PathBuf, Vec<PathBuf>> {
     if targets.is_empty() {
         return HashMap::new();
     }
     detect_in(targets, process_images())
 }
 
-fn detect_in(targets: &[Watch], images: Vec<PathBuf>) -> HashMap<PathBuf, PathBuf> {
+fn detect_in(targets: &[Watch], images: Vec<PathBuf>) -> HashMap<PathBuf, Vec<PathBuf>> {
     let images: BTreeMap<_, _> = images.into_iter().map(|p| (key(&p), p)).collect();
     let mut running = HashMap::new();
     for (repo, file, known) in targets {
-        let exact = known
-            .iter()
-            .chain(std::iter::once(file))
-            .find_map(|p| images.get(&key(p)));
-        let found = exact.or_else(|| {
-            // Nur wenn noch keine Ausgaben bekannt sind, die gleichen
-            // Projekt-, Framework- und Runtime-Pfade wie für „Start“ prüfen.
-            if !known.is_empty() || !super::supported(file) {
-                return None;
-            }
+        let matching = |paths: &mut dyn Iterator<Item = &PathBuf>| {
+            let mut found: Vec<_> = paths.filter_map(|p| images.get(&key(p))).cloned().collect();
+            found.sort();
+            found.dedup();
+            found
+        };
+        let mut found = matching(&mut known.iter().chain(std::iter::once(file)));
+        // Nur wenn noch keine Ausgaben bekannt sind, die gleichen
+        // Projekt-, Framework- und Runtime-Pfade wie für „Start“ prüfen.
+        if found.is_empty() && known.is_empty() && super::supported(file) {
             let root = key(repo);
-            if !images.keys().any(|p| {
+            if images.keys().any(|p| {
                 p.starts_with(&root) && p.extension().is_some_and(|s| s.eq_ignore_ascii_case("exe"))
             }) {
-                return None;
+                found = matching(&mut discover(repo, file).iter());
             }
-            discover(repo, file)
-                .iter()
-                .find_map(|p| images.get(&key(p)))
-        });
-        if let Some(exe) = found {
-            running.insert(file.clone(), exe.clone());
+        }
+        if !found.is_empty() {
+            running.insert(file.clone(), found);
         }
     }
     running
@@ -225,19 +358,23 @@ fn add_build_files(repo: &Path, inputs: &mut Vec<PathBuf>) -> Option<()> {
     Some(())
 }
 
+// Importe der installierten Werkzeuge liegen außerhalb des Repos.
+const TOOL_IMPORTS: [&str; 5] = [
+    "$(MSBuildToolsPath",
+    "$(MSBuildExtensionsPath",
+    "$(MSBuildBinPath",
+    "$(MSBuildFrameworkToolsPath",
+    "$(VSToolsPath",
+];
+
 /// Liefert true, wenn für einen Import erst MSBuild den Pfad auflösen kann.
-fn add_imports(path: &Path, contents: &[u8], inputs: &mut Vec<PathBuf>) -> bool {
-    let Ok(text) = std::str::from_utf8(contents) else {
-        return true;
-    };
-    let Ok(doc) = roxmltree::Document::parse(text) else {
-        return true;
-    };
+fn add_imports(path: &Path, doc: &roxmltree::Document<'_>, inputs: &mut Vec<PathBuf>) -> bool {
     let mut dynamic = false;
     for name in doc
         .descendants()
-        .filter(|node| node.has_tag_name("Import"))
+        .filter(|node| node.tag_name().name() == "Import")
         .filter_map(|node| node.attribute("Project"))
+        .filter(|name| !TOOL_IMPORTS.iter().any(|tool| name.starts_with(tool)))
     {
         let name = name
             .strip_prefix("$(MSBuildThisFileDirectory)")
@@ -251,10 +388,24 @@ fn add_imports(path: &Path, contents: &[u8], inputs: &mut Vec<PathBuf>) -> bool 
     dynamic
 }
 
+/// Stand der Dateien, aus denen MSBuild die Ausgaben ableitet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SelectionKey {
+    /// Auswahl und Projektdateien, die ein Build normalerweise nicht ändert.
+    projects: u64,
+    /// Importierte Dateien. Ein Build kann sie selbst erzeugen.
+    imports: u64,
+}
+
+impl SelectionKey {
+    pub fn same_projects(&self, other: &Self) -> bool {
+        self.projects == other.projects
+    }
+}
+
 /// MSBuild kann Ausgaben außerhalb von bin melden. Auch ein geänderter
 /// Import kann AssemblyName oder OutputPath der Auswahl ändern.
-pub(crate) fn selection_key(repo: &Path, file: &Path) -> Option<u64> {
-    use std::collections::HashSet;
+pub(crate) fn selection_key(repo: &Path, file: &Path) -> Option<SelectionKey> {
     use std::hash::{DefaultHasher, Hash, Hasher};
 
     let repo = repo.canonicalize().ok()?;
@@ -264,6 +415,7 @@ pub(crate) fn selection_key(repo: &Path, file: &Path) -> Option<u64> {
         return None;
     }
     let mut hash = DefaultHasher::new();
+    let mut import_hash = DefaultHasher::new();
     let mut inputs = if is_project(&file) {
         vec![file]
     } else {
@@ -283,6 +435,7 @@ pub(crate) fn selection_key(repo: &Path, file: &Path) -> Option<u64> {
             }
         }
     }
+    let projects: HashSet<_> = inputs.iter().cloned().collect();
     for dir in dirs {
         inputs.push(dir.join("Directory.Build.props"));
         inputs.push(dir.join("Directory.Build.targets"));
@@ -308,15 +461,27 @@ pub(crate) fn selection_key(repo: &Path, file: &Path) -> Option<u64> {
         if !path.is_file() {
             return None;
         }
-        path.hash(&mut hash);
+        let hash = if projects.contains(&path) {
+            &mut hash
+        } else {
+            &mut import_hash
+        };
+        path.hash(hash);
         let contents = std::fs::read(&path).ok()?;
-        contents.hash(&mut hash);
-        if add_imports(&path, &contents, &mut inputs) && !checked_index {
+        contents.hash(hash);
+        let dynamic = std::str::from_utf8(&contents)
+            .ok()
+            .and_then(|text| roxmltree::Document::parse(text.trim_start_matches('\u{feff}')).ok())
+            .is_none_or(|doc| add_imports(&path, &doc, &mut inputs));
+        if dynamic && !checked_index {
             add_build_files(&repo, &mut inputs)?;
             checked_index = true;
         }
     }
-    Some(hash.finish())
+    Some(SelectionKey {
+        projects: hash.finish(),
+        imports: import_hash.finish(),
+    })
 }
 
 pub(super) fn projects(file: &Path) -> Option<Vec<PathBuf>> {
@@ -354,11 +519,25 @@ fn solution_projects(file: &Path, text: &str) -> Option<Vec<PathBuf>> {
             let solution = &filter["solution"];
             let path = join(base, solution["path"].as_str()?);
             let folder = path.parent()?;
+            // MSBuild baut nur Projekte, die auch in der Solution stehen.
+            let extension = path.extension()?;
+            if !["sln", "slnx"]
+                .iter()
+                .any(|s| extension.eq_ignore_ascii_case(s))
+            {
+                return None;
+            }
+            let text = std::fs::read_to_string(&path).ok()?;
+            let included: HashSet<_> = solution_projects(&path, &text)?
+                .iter()
+                .map(|project| key(project))
+                .collect();
             solution["projects"]
                 .as_array()?
                 .iter()
                 .filter_map(|v| v.as_str())
                 .map(|project| join(folder, project))
+                .filter(|project| included.contains(&key(project)))
                 .collect()
         }
         _ => return None,
@@ -450,6 +629,8 @@ mod tests {
         write(root, "src/Shop/bin/Debug/net8.0/Shop.UI.exe", "");
     }
 
+    const SHOP_SLN: &str = r#"Project("{abc}") = "Shop", "Shop\Shop.csproj", "{def}""#;
+
     fn write(root: &Path, relative: &str, content: &str) -> PathBuf {
         let file = root.join(relative);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -473,6 +654,7 @@ mod tests {
                 <TargetFrameworks>net8.0;net9.0</TargetFrameworks>
                 <RuntimeIdentifier>win-x64</RuntimeIdentifier>
             </PropertyGroup></Project>");
+            write(&root, "App.sln", SHOP_SLN);
             write(&root, "Shop/bin/Debug/net8.0/win-x64/Helper.exe", "");
             write(&root, "Shop/bin/Debug/net8.0/win-x64/Shop.exe", "");
             write(&root, "Shop/bin/Debug/backup/Shop.UI.exe", "");
@@ -491,6 +673,152 @@ mod tests {
         assert!(discover(&first, &filter).is_empty());
         assert_eq!(discover(&second, &other), [expected]);
         assert!(discover(&first, &other).is_empty());
+    }
+
+    #[test]
+    fn filter_only_offers_projects_of_an_existing_solution() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let filter = write(
+            root,
+            "Only.slnf",
+            r#"{"solution":{"path":"App.sln","projects":["Shop\\Shop.csproj"]}}"#,
+        );
+        write(root, "Shop/Shop.csproj", EXE);
+        let exe = write(root, "Shop/bin/Debug/Shop.exe", "");
+        assert!(discover(root, &filter).is_empty(), "missing solution");
+        assert!(selection_key(root, &filter).is_none());
+        let solution = write(root, "App.sln", "");
+        assert!(discover(root, &filter).is_empty(), "project not included");
+        fs::write(&solution, SHOP_SLN).unwrap();
+        assert_eq!(discover(root, &filter), [exe]);
+        assert!(selection_key(root, &filter).is_some());
+    }
+
+    const EXE: &str =
+        "<Project><PropertyGroup><OutputType>Exe</OutputType></PropertyGroup></Project>";
+
+    #[test]
+    fn dynamic_output_path_never_falls_back_to_an_old_default_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "bin/Debug/App.exe", "old");
+        let current = write(root, "artifacts/Debug/App.exe", "");
+        let configure = |path: &str| {
+            write(
+                root,
+                "App.csproj",
+                &EXE.replace(
+                    "</PropertyGroup>",
+                    &format!("<OutputPath>{path}</OutputPath></PropertyGroup>"),
+                ),
+            )
+        };
+        let file = configure(r"artifacts\$(Configuration)\");
+        assert_eq!(discover(root, &file), [current]);
+        let file = configure(r"$(Artifacts)\$(Configuration)\");
+        assert!(discover(root, &file).is_empty());
+    }
+
+    #[test]
+    fn output_properties_in_shared_build_files_require_a_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let project = "src/App.csproj";
+        let file = write(root, project, EXE);
+        let exe = write(root, "src/bin/Debug/App.exe", "");
+        let shared = |property: &str| {
+            format!("<Project><PropertyGroup><{property}>x</{property}></PropertyGroup></Project>")
+        };
+        for name in ["Directory.Build.props", "src/Directory.Build.targets"] {
+            for property in ["AssemblyName", "OutDir", "UseArtifactsOutput"] {
+                let path = write(root, name, &shared(property));
+                assert!(discover(root, &file).is_empty(), "{property} in {name}");
+                fs::remove_file(path).unwrap();
+            }
+            let path = write(root, name, &shared("Version"));
+            assert_eq!(discover(root, &file), std::slice::from_ref(&exe), "{name}");
+            fs::remove_file(path).unwrap();
+        }
+        // Das Projekt überschreibt vorher importierte Vorgaben,
+        // später importierte .targets überschreiben dagegen das Projekt.
+        write(
+            root,
+            project,
+            &EXE.replace(
+                "</PropertyGroup>",
+                "<AssemblyName>App</AssemblyName></PropertyGroup>",
+            ),
+        );
+        let path = write(root, "Directory.Build.props", &shared("AssemblyName"));
+        assert_eq!(discover(root, &file), std::slice::from_ref(&exe));
+        fs::remove_file(path).unwrap();
+        write(root, "Directory.Build.targets", &shared("AssemblyName"));
+        assert!(discover(root, &file).is_empty());
+    }
+
+    #[test]
+    fn output_properties_in_imported_files_require_a_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let import = |name: &str| {
+            write(
+                root,
+                "App.csproj",
+                &EXE.replace(
+                    "<Project>",
+                    &format!(r#"<Project><Import Project="{name}"/>"#),
+                ),
+            )
+        };
+        let exe = write(root, "bin/Debug/App.exe", "");
+        write(
+            root,
+            "custom.props",
+            "<Project><PropertyGroup><OutputPath>out</OutputPath></PropertyGroup></Project>",
+        );
+        assert!(discover(root, &import("custom.props")).is_empty());
+        // Importe der installierten Werkzeuge liegen nicht im Repo.
+        let file = import(r"$(MSBuildToolsPath)\Microsoft.CSharp.targets");
+        assert_eq!(discover(root, &file), [exe]);
+    }
+
+    #[test]
+    fn test_projects_are_not_offered_as_programs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let exe = write(root, "bin/Debug/App.exe", "");
+        for (extra, offered) in [
+            (
+                "<PropertyGroup><IsTestProject>true</IsTestProject></PropertyGroup>",
+                false,
+            ),
+            (
+                r#"<ItemGroup><PackageReference Include="Microsoft.NET.Test.Sdk"/></ItemGroup>"#,
+                false,
+            ),
+            (
+                r#"<PropertyGroup><IsTestProject>false</IsTestProject></PropertyGroup>
+                <ItemGroup><PackageReference Include="Microsoft.NET.Test.Sdk"/></ItemGroup>"#,
+                true,
+            ),
+            (
+                r#"<ItemGroup><PackageReference Include="Serilog"/></ItemGroup>"#,
+                true,
+            ),
+        ] {
+            let file = write(
+                root,
+                "App.csproj",
+                &EXE.replace("</Project>", &format!("{extra}</Project>")),
+            );
+            let expected = if offered {
+                std::slice::from_ref(&exe)
+            } else {
+                &[]
+            };
+            assert_eq!(discover(root, &file), expected, "{extra}");
+        }
     }
 
     #[test]
@@ -655,7 +983,7 @@ mod tests {
             }
             assert_eq!(
                 detect_in(&targets, vec![exe.clone()]).get(&file),
-                Some(&exe)
+                Some(&vec![exe.clone()])
             );
         }
     }
@@ -743,7 +1071,7 @@ mod tests {
         let exe = root.join("src/Shop/bin/Debug/net8.0/Shop.UI.exe");
         assert_eq!(
             detect_in(&targets, vec![exe.clone()]),
-            HashMap::from([(solution.clone(), exe)])
+            HashMap::from([(solution.clone(), vec![exe])])
         );
         for wrong in [
             "src/Shop/bin/Shop.exe",
@@ -759,6 +1087,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         project(root);
+        write(
+            root,
+            "Shop.sln",
+            r#"Project("{abc}") = "Shop", "src\Shop\Shop.csproj", "{def}""#,
+        );
         fs::create_dir(root.join("filters")).unwrap();
         let filter = root.join("filters/Only.slnf");
         fs::write(
@@ -770,7 +1103,7 @@ mod tests {
         let exe = root.join("src/Shop/bin/Debug/net8.0/Shop.UI.exe");
         assert_eq!(
             detect_in(&targets, vec![exe.clone()]).get(&filter),
-            Some(&exe)
+            Some(&vec![exe.clone()])
         );
         fs::write(
             &filter,
@@ -797,7 +1130,7 @@ mod tests {
             let targets = [(root.to_owned(), selected.clone(), vec![])];
             assert_eq!(
                 detect_in(&targets, vec![exe.clone()]).get(&selected),
-                Some(&exe)
+                Some(&vec![exe.clone()])
             );
         }
     }
@@ -809,6 +1142,6 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         let selected = dir.path().join("Custom.vbproj");
         let targets = [(dir.path().to_owned(), selected.clone(), vec![exe.clone()])];
-        assert_eq!(detect(&targets).get(&selected), Some(&exe));
+        assert_eq!(detect(&targets).get(&selected), Some(&vec![exe]));
     }
 }

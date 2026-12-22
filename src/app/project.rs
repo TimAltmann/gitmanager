@@ -3,12 +3,12 @@ use super::{MainView, MyApp};
 use crate::config::AppConfig;
 use crate::i18n::{tr, tr_fmt};
 use crate::process::SpawnLocked;
-use crate::project::{self, Action, Status};
+use crate::project::{self, Action, SelectionKey, Status};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
 // Seltener nach neuen externen Builds suchen. Bekannte Ausgaben werden
@@ -33,35 +33,63 @@ enum Dialog {
 }
 
 enum Outcome {
-    Built(BuildOutputs, Option<PathBuf>),
+    Built(BuildOutputs, Vec<PathBuf>),
     Missing(PathBuf),
     AlreadyRunning(PathBuf),
     Launched(PathBuf, Child, bool),
 }
 
 impl Outcome {
-    fn built(repo: &Path, file: &Path, outputs: Vec<PathBuf>, selection: Option<u64>) -> Self {
+    fn built(
+        repo: &Path,
+        file: &Path,
+        outputs: Vec<PathBuf>,
+        before: Option<SelectionKey>,
+    ) -> Self {
+        // Ein Build kann seine eigenen Importe erzeugen (z. B. version.props).
+        // Solange Auswahl und Projekte gleich blieben, gilt der neue Stand.
+        let selection = before.map(|before| {
+            project::selection_key(repo, file)
+                .filter(|after| after.same_projects(&before))
+                .unwrap_or(before)
+        });
         // Während des Builds verwirft die Oberfläche ältere Prozessabfragen.
-        let paths = outputs
-            .iter()
-            .map(|path| BuildTarget {
-                path: path.clone(),
-                resolved: path.canonicalize().ok(),
-            })
-            .collect();
-        let target = (repo.to_owned(), file.to_owned(), outputs);
-        let running = project::detect(&[target]).remove(file);
+        let paths: Vec<_> = outputs.into_iter().map(BuildTarget::new).collect();
+        let known = paths.iter().map(|p| p.path.clone()).collect();
+        let target = (repo.to_owned(), file.to_owned(), known);
+        let running = project::detect(&[target]).remove(file).unwrap_or_default();
         Self::Built(BuildOutputs { paths, selection }, running)
     }
 }
 
 #[derive(Clone)]
 struct BuildTarget {
+    /// Ohne Verzeichnislinks, wie bei der Suche und in der Prozessliste.
     path: PathBuf,
     resolved: Option<PathBuf>,
+    stamp: Option<(SystemTime, u64)>,
+}
+
+fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = path.metadata().ok()?;
+    Some((meta.modified().ok()?, meta.len()))
 }
 
 impl BuildTarget {
+    fn new(path: PathBuf) -> Self {
+        let resolved = path.canonicalize().ok();
+        Self {
+            path: resolved.as_deref().map_or(path, crate::git::strip_verbatim),
+            stamp: resolved.as_deref().and_then(file_stamp),
+            resolved,
+        }
+    }
+
+    /// Hat z. B. die IDE die Datei seit dem eigenen Build ersetzt?
+    fn rebuilt(&self) -> bool {
+        file_stamp(&self.path).is_some_and(|stamp| Some(stamp) != self.stamp)
+    }
+
     fn verified(&self) -> Option<&Path> {
         let resolved = self.resolved.as_deref()?;
         (self.path.canonicalize().ok()? == resolved && resolved.is_file()).then_some(resolved)
@@ -71,7 +99,7 @@ impl BuildTarget {
 #[derive(Clone)]
 struct BuildOutputs {
     paths: Vec<BuildTarget>,
-    selection: Option<u64>,
+    selection: Option<SelectionKey>,
 }
 
 impl BuildOutputs {
@@ -97,10 +125,12 @@ fn launch_path<'a>(
 ) -> Option<&'a Path> {
     if let Some(outputs) = built {
         if let Some(program) = outputs.reported(exe) {
-            if !outputs.current(repo, file) {
+            if outputs.current(repo, file) {
+                return program.verified();
+            }
+            if !program.rebuilt() {
                 return None;
             }
-            return program.verified();
         }
     }
     project::discover(repo, file)
@@ -109,9 +139,62 @@ fn launch_path<'a>(
         .then_some(exe)
 }
 
+/// Programme für „Start“. Was MSBuild für den aktuellen Stand gemeldet hat,
+/// geht vor: Im Standardordner kann noch eine alte EXE liegen.
+fn programs(repo: &Path, file: &Path, built: Option<&BuildOutputs>) -> Vec<PathBuf> {
+    let Some(built) = built else {
+        return project::discover(repo, file);
+    };
+    let current = built.current(repo, file);
+    if current {
+        let verified: Vec<_> = built
+            .paths
+            .iter()
+            .filter(|p| p.verified().is_some())
+            .map(|p| p.path.clone())
+            .collect();
+        if built.paths.is_empty() || !verified.is_empty() {
+            return verified;
+        }
+    }
+    // Eine ungültige Meldung darf nicht über die statische Suche nach
+    // gleichnamigen Standardausgaben zurückkehren. Hat sich das Projekt
+    // geändert, zählt eine seither außerhalb neu gebaute Datei aber wieder.
+    let mut found = project::discover(repo, file);
+    found.retain(|path| {
+        built
+            .reported(path)
+            .is_none_or(|program| !current && program.rebuilt())
+    });
+    found
+}
+
 struct Job {
     request: Request,
     result: Receiver<Result<Outcome, String>>,
+}
+
+/// Von GitManager gestartetes Programm.
+struct Program {
+    exe: PathBuf,
+    child: Child,
+    started: Instant,
+}
+
+type Children = HashMap<PathBuf, Vec<Program>>;
+
+/// Erkannte Prozesse um die selbst gestarteten ergänzen.
+fn with_children(children: &Children, file: &Path, mut running: Vec<PathBuf>) -> Vec<PathBuf> {
+    running.extend(
+        children
+            .get(file)
+            .into_iter()
+            .flatten()
+            .map(|p| p.exe.clone()),
+    );
+    running.sort();
+    running.dedup();
+    running
 }
 
 #[derive(Default)]
@@ -120,7 +203,7 @@ pub(super) struct Projects {
     /// Auch projektspezifische MSBuild-Pfade außerhalb der üblichen bin-Ordner.
     built: HashMap<PathBuf, BuildOutputs>,
     jobs: Vec<Job>,
-    children: HashMap<PathBuf, (Child, Instant)>,
+    children: Children,
     dialogs: VecDeque<Dialog>,
     poll: Option<Receiver<HashMap<PathBuf, Programs>>>,
     last_poll: Option<Instant>,
@@ -129,7 +212,7 @@ pub(super) struct Projects {
 
 struct Programs {
     available: Vec<PathBuf>,
-    running: Option<PathBuf>,
+    running: Vec<PathBuf>,
 }
 
 fn inspect(
@@ -140,23 +223,7 @@ fn inspect(
 
     targets.par_iter_mut().for_each(|(repo, file, known)| {
         if let Some(built) = &discovery {
-            let outputs = built.get(file);
-            if let Some(outputs) = outputs.filter(|b| b.current(repo, file)) {
-                known.extend(
-                    outputs
-                        .paths
-                        .iter()
-                        .filter(|p| p.verified().is_some())
-                        .map(|p| p.path.clone()),
-                );
-            }
-            for path in project::discover(repo, file) {
-                // Eine ungültige Meldung darf nicht über die statische Suche
-                // nach gleichnamigen Standardausgaben zurückkehren.
-                if outputs.and_then(|b| b.reported(&path)).is_none() {
-                    known.push(path);
-                }
-            }
+            *known = programs(repo, file, built.get(file));
         } else {
             known.retain(|p| p.is_file());
         }
@@ -165,7 +232,7 @@ fn inspect(
     targets
         .into_iter()
         .map(|(_, file, available)| {
-            let active = running.remove(&file);
+            let active = running.remove(&file).unwrap_or_default();
             (
                 file,
                 Programs {
@@ -236,24 +303,21 @@ impl Projects {
 
     fn launch(&mut self, ctx: &egui::Context, request: Request, exe: PathBuf, remember: bool) {
         let status = self.status.entry(request.file.clone()).or_default();
-        if status.running.is_some() {
+        if status.is_running(&exe) {
             return;
         }
         status.building = Some(Action::Start);
-        let mut known = status.available.clone();
-        if !known.contains(&exe) {
-            known.push(exe.clone());
-        }
-        let target = (request.repo.clone(), request.file.clone(), known);
+        let target = (
+            request.repo.clone(),
+            request.file.clone(),
+            vec![exe.clone()],
+        );
         let built = self.built.get(&request.file).cloned();
         let result = background(ctx, move || {
             // Zwischen dem letzten Poll und der Auswahl kann die IDE
             // das Programm bereits gestartet haben.
-            if let Some(path) = project::detect(std::slice::from_ref(&target))
-                .into_values()
-                .next()
-            {
-                return Ok(Outcome::AlreadyRunning(path));
+            if !project::detect(std::slice::from_ref(&target)).is_empty() {
+                return Ok(Outcome::AlreadyRunning(exe));
             }
             let (repo, file, _) = &target;
             let Some(resolved) = launch_path(repo, file, &exe, built.as_ref()) else {
@@ -275,12 +339,11 @@ impl Projects {
             match rx.try_recv() {
                 Ok(found) => {
                     for (file, programs) in found {
-                        if !self.children.contains_key(&file) {
-                            let status = self.status.entry(file).or_default();
-                            if status.building.is_none() {
-                                status.running = programs.running;
-                                status.available = programs.available;
-                            }
+                        let running = with_children(&self.children, &file, programs.running);
+                        let status = self.status.entry(file).or_default();
+                        if status.building.is_none() {
+                            status.running = running;
+                            status.available = programs.available;
                         }
                     }
                 }
@@ -304,11 +367,10 @@ impl Projects {
             .iter()
             .filter_map(|repo| {
                 let file = repo.selected_solution.as_ref()?;
-                if self.children.contains_key(file)
-                    || !(project::supported(file)
-                        || file
-                            .extension()
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")))
+                if !(project::supported(file)
+                    || file
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")))
                 {
                     return None;
                 }
@@ -367,7 +429,7 @@ impl MyApp {
             self.set_status(tr(self.config.language, "project_busy"));
             return;
         }
-        if action == Action::Start && status.running.is_some() {
+        if action == Action::Start && status.all_running() {
             self.set_status(tr(self.config.language, "project_already_running"));
             return;
         }
@@ -398,18 +460,26 @@ impl MyApp {
     }
 
     fn choose_program(&mut self, ctx: &egui::Context, request: Request, outputs: Vec<PathBuf>) {
-        let saved = self
-            .config
-            .get_repo_state(&request.repo)
-            .and_then(|state| state.startup_programs.get(&request.key()))
-            .map(|path| request.repo.join(path));
+        // Laufende Programme stehen nicht noch einmal zur Wahl.
+        let mut outputs = outputs;
+        if let Some(status) = self.projects.status.get(&request.file) {
+            outputs.retain(|exe| !status.is_running(exe));
+        }
+        let saved = self.saved_program(&request);
         if let Some(exe) = program_to_start(&outputs, saved.as_deref(), request.choose) {
             self.projects.launch(ctx, request, exe.to_owned(), false);
-        } else {
+        } else if !outputs.is_empty() {
             self.projects
                 .dialogs
                 .push_back(Dialog::Choose(request, outputs));
         }
+    }
+
+    fn saved_program(&self, request: &Request) -> Option<PathBuf> {
+        self.config
+            .get_repo_state(&request.repo)
+            .and_then(|state| state.startup_programs.get(&request.key()))
+            .map(|path| request.repo.join(path))
     }
 
     fn project_result(
@@ -420,6 +490,7 @@ impl MyApp {
     ) {
         let lang = self.config.language;
         let file = &request.file;
+        let saved = self.saved_program(&request);
         let status = self.projects.status.entry(file.clone()).or_default();
         status.building = None;
         match result {
@@ -433,14 +504,22 @@ impl MyApp {
                 self.set_status(tr(lang, "project_missing_exe"));
             }
             Ok(Outcome::AlreadyRunning(exe)) => {
-                status.running = Some(exe);
+                if !status.is_running(&exe) {
+                    status.running.push(exe);
+                }
                 self.set_status(tr(lang, "project_already_running"));
             }
             Ok(Outcome::Launched(exe, child, remember)) => {
-                status.running = Some(exe.clone());
+                status.running.push(exe.clone());
                 self.projects
                     .children
-                    .insert(file.clone(), (child, Instant::now()));
+                    .entry(file.clone())
+                    .or_default()
+                    .push(Program {
+                        exe: exe.clone(),
+                        child,
+                        started: Instant::now(),
+                    });
                 if remember {
                     let path = exe.strip_prefix(&request.repo).unwrap_or(&exe);
                     self.config
@@ -457,9 +536,7 @@ impl MyApp {
             }
             Ok(Outcome::Built(built, running)) => {
                 let outputs: Vec<_> = built.paths.iter().map(|p| p.path.clone()).collect();
-                if !self.projects.children.contains_key(file) {
-                    status.running = running;
-                }
+                status.running = with_children(&self.projects.children, file, running);
                 // Keine alte Ausgabe als Ersatz verwenden, falls ein Build
                 // keine EXE geliefert hat. Auch ein älterer Poll darf den
                 // gerade ermittelten Stand nicht wieder überschreiben.
@@ -467,9 +544,14 @@ impl MyApp {
                 status.last = Some(Ok(outputs.len()));
                 self.projects.built.insert(file.clone(), built);
                 status.available = outputs.clone();
+                // Läuft bereits ein Programm, nur eine eindeutige Auswahl
+                // zusätzlich starten. Weitere bietet „Start“ an.
+                let running = !status.running.is_empty()
+                    && program_to_start(&outputs, saved.as_deref(), false)
+                        .is_none_or(|exe| status.is_running(exe));
                 if outputs.is_empty() {
-                    self.projects.fail(request.file, tr(lang, "project_no_exe"));
-                } else if status.running.is_some() {
+                    self.set_status(tr(lang, "project_no_exe"));
+                } else if running {
                     self.set_status(tr(lang, "project_already_running"));
                 } else {
                     self.choose_program(ctx, request, outputs);
@@ -500,24 +582,32 @@ impl MyApp {
         }
         let state = &mut self.projects;
         let mut errors = Vec::new();
-        state.children.retain(|file, (child, started)| {
-            let failure = match child.try_wait() {
-                Ok(None) => return true,
-                Ok(Some(exit))
-                    if !exit.success() && started.elapsed() < Duration::from_secs(10) =>
-                {
-                    Some(exit.to_string())
+        state.children.retain(|file, programs| {
+            programs.retain_mut(|program| {
+                let failure = match program.child.try_wait() {
+                    Ok(None) => return true,
+                    Ok(Some(exit))
+                        if !exit.success()
+                            && program.started.elapsed() < Duration::from_secs(10) =>
+                    {
+                        Some(exit.to_string())
+                    }
+                    Err(error) => Some(error.to_string()),
+                    _ => None,
+                };
+                if let Some(status) = state.status.get_mut(file) {
+                    status.running.retain(|exe| exe != &program.exe);
                 }
-                Err(error) => Some(error.to_string()),
-                _ => None,
-            };
-            if let Some(status) = state.status.get_mut(file) {
-                if let (Some(path), Some(error)) = (status.running.take(), failure) {
-                    errors.push((file.clone(), format!("{}\n{error}", path.display())));
+                if let Some(error) = failure {
+                    let exe = program.exe.display();
+                    errors.push((file.clone(), format!("{exe}\n{error}")));
                 }
-            }
-            state.last_poll = None;
-            false
+                // Eine laufende Abfrage kennt das Programm noch als aktiv.
+                state.poll = None;
+                state.last_poll = None;
+                false
+            });
+            !programs.is_empty()
         });
         for (file, error) in errors {
             state.fail(file, error);
@@ -595,7 +685,14 @@ impl MyApp {
             if let (Some(Dialog::Choose(request, _)), Some(exe)) =
                 (self.projects.dialogs.pop_front(), chosen)
             {
-                self.projects.launch(ctx, request, exe, true);
+                // Ein zusätzliches Programm ersetzt die gemerkte Auswahl nicht.
+                let remember = request.choose
+                    || self
+                        .projects
+                        .status
+                        .get(&request.file)
+                        .is_none_or(|status| status.running.is_empty());
+                self.projects.launch(ctx, request, exe, remember);
             }
         }
     }
@@ -715,10 +812,7 @@ mod tests {
             request(),
             Ok(built(vec![request().repo.join("other.exe"), exe.clone()])),
         );
-        assert_eq!(
-            app.projects.status[&request().file].running.as_ref(),
-            Some(&exe)
-        );
+        assert_eq!(app.projects.status[&request().file].running, [exe]);
         assert!(app.projects.dialogs.is_empty());
     }
 
@@ -731,9 +825,9 @@ mod tests {
         let exe = req.repo.join("exited.exe");
         let status = app.projects.status.entry(file.clone()).or_default();
         status.building = Some(Action::Build);
-        status.running = Some(exe.clone());
+        status.running = vec![exe.clone()];
         app.project_result(&ctx, req, Ok(built(vec![exe])));
-        assert!(app.projects.status[&file].running.is_none());
+        assert!(app.projects.status[&file].running.is_empty());
         assert_eq!(app.projects.status[&file].building, Some(Action::Start));
     }
 
@@ -758,7 +852,7 @@ mod tests {
     }
 
     #[test]
-    fn start_never_uses_previous_output_on_error_or_library_build() {
+    fn failed_build_never_uses_previous_output() {
         let mut app = crate::app::tests::test_app();
         let ctx = app.ctx.clone();
         let file = request().file;
@@ -767,15 +861,206 @@ mod tests {
             .entry(file.clone())
             .or_default()
             .available = vec!["old.exe".into()];
-        for result in [Err("compiler failure".into()), Ok(built(vec![]))] {
-            app.project_result(&ctx, request(), result);
-            assert!(app.projects.jobs.is_empty());
-            assert!(matches!(
-                app.projects.dialogs.pop_front(),
-                Some(Dialog::Failed(_, _))
-            ));
-            assert!(matches!(app.projects.status[&file].last, Some(Err(_))));
+        app.project_result(&ctx, request(), Err("compiler failure".into()));
+        assert!(app.projects.jobs.is_empty());
+        assert!(matches!(
+            app.projects.dialogs.pop_front(),
+            Some(Dialog::Failed(_, _))
+        ));
+        assert!(matches!(app.projects.status[&file].last, Some(Err(_))));
+    }
+
+    #[test]
+    fn library_build_succeeds_without_starting_a_previous_output() {
+        let mut app = crate::app::tests::test_app();
+        let ctx = app.ctx.clone();
+        let file = request().file;
+        app.projects
+            .status
+            .entry(file.clone())
+            .or_default()
+            .available = vec!["old.exe".into()];
+        app.project_result(&ctx, request(), Ok(built(vec![])));
+        assert!(app.projects.jobs.is_empty());
+        assert!(app.projects.dialogs.is_empty());
+        assert_eq!(app.projects.status[&file].last, Some(Ok(0)));
+        assert!(app.projects.status[&file].available.is_empty());
+        assert_eq!(
+            app.status_message,
+            Some(tr(app.config.language, "project_no_exe"))
+        );
+    }
+
+    const EXE: &str = "<Project><PropertyGroup><OutputType>Exe</OutputType><Version>1</Version></PropertyGroup></Project>";
+
+    fn write(path: &Path, content: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    /// Projekt `App` mit einer von MSBuild gemeldeten Ausgabe.
+    fn built_app(root: &Path, project: &str, output: &str) -> (PathBuf, PathBuf, BuildOutputs) {
+        let file = root.join("App.csproj");
+        let exe = root.join(output);
+        write(&file, project);
+        write(&exe, "built");
+        let key = project::selection_key(root, &file);
+        let Outcome::Built(outputs, _) = Outcome::built(root, &file, vec![exe.clone()], key) else {
+            unreachable!()
+        };
+        (file, exe, outputs)
+    }
+
+    #[test]
+    fn reported_output_replaces_an_old_default_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write(&root.join("bin/Debug/App.exe"), "old");
+        let (file, exe, outputs) = built_app(&root, EXE, "artifacts/App.exe");
+        assert_eq!(programs(&root, &file, Some(&outputs)), [exe]);
+    }
+
+    #[test]
+    fn external_rebuild_after_a_project_change_can_be_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (file, exe, outputs) = built_app(&root, EXE, "bin/Debug/App.exe");
+        write(&file, &EXE.replace("<Version>1", "<Version>2"));
+        assert!(programs(&root, &file, Some(&outputs)).is_empty());
+        assert_eq!(launch_path(&root, &file, &exe, Some(&outputs)), None);
+        write(&exe, "rebuilt by the IDE");
+        assert_eq!(
+            programs(&root, &file, Some(&outputs)),
+            std::slice::from_ref(&exe)
+        );
+        assert_eq!(
+            launch_path(&root, &file, &exe, Some(&outputs)),
+            Some(exe.as_path())
+        );
+    }
+
+    #[test]
+    fn import_generated_by_the_build_keeps_its_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let project = EXE.replace("<Project>", r#"<Project><Import Project="version.props"/>"#);
+        let (file, exe, _) = built_app(&root, &project, "bin/Debug/App.exe");
+        let build = |change: &Path, content: &str| {
+            let before = project::selection_key(&root, &file);
+            write(change, content);
+            let Outcome::Built(outputs, _) =
+                Outcome::built(&root, &file, vec![exe.clone()], before)
+            else {
+                unreachable!()
+            };
+            outputs.current(&root, &file)
+        };
+        assert!(build(&root.join("version.props"), "<Project/>"));
+        // Eine währenddessen geänderte Projektdatei gilt nicht als gebaut.
+        assert!(!build(&file, &project.replace("<Version>1", "<Version>2")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repository_behind_a_directory_link_offers_each_program_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let link = root.join("link");
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), &link).unwrap();
+        let (file, _, outputs) = built_app(&link, EXE, "bin/Debug/App.exe");
+        let exe = [root.join("real/bin/Debug/App.exe")];
+        assert_eq!(programs(&link, &file, Some(&outputs)), exe);
+        assert_eq!(programs(&link, &file, None), exe);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn second_program_starts_while_the_first_one_is_running() {
+        let mut app = crate::app::tests::test_app();
+        let ctx = app.ctx.clone();
+        let req = request();
+        let file = req.file.clone();
+        let [api, web, tool] = ["Api.exe", "Web.exe", "Tool.exe"].map(|n| req.repo.join(n));
+        let mut info = crate::git::RepoInfo::new(req.repo.clone(), "main".into(), false, false);
+        info.selected_solution = Some(file.clone());
+        app.repos.push(info);
+        app.projects
+            .status
+            .entry(file.clone())
+            .or_default()
+            .available = vec![api.clone(), web.clone(), tool.clone()];
+        let child = Command::new("sleep").arg("30").spawn_locked().unwrap();
+        app.project_result(
+            &ctx,
+            request(),
+            Ok(Outcome::Launched(api.clone(), child, true)),
+        );
+
+        // Nur die übrigen Programme anbieten.
+        app.start_project(req.repo.clone(), file.clone(), Action::Start, false);
+        let Some(Dialog::Choose(choice, others)) = app.projects.dialogs.pop_front() else {
+            panic!("picker")
+        };
+        assert_eq!(others, [web.clone(), tool.clone()]);
+        app.projects.launch(&ctx, choice, web.clone(), false);
+        assert_eq!(app.projects.jobs.len(), 1);
+        app.projects.jobs.clear();
+
+        // Ein Branch-Wechsel aktualisiert die Auswahl trotz laufendem Programm.
+        let status = app.projects.status.get_mut(&file).unwrap();
+        status.building = None;
+        app.projects.refresh();
+        app.projects.refresh_running(&ctx, &app.repos);
+        let found = app.projects.poll.take().expect("Abfrage trotz Kindprozess");
+        drop(found);
+        let (tx, rx) = mpsc::channel();
+        tx.send(HashMap::from([(
+            file.clone(),
+            Programs {
+                available: vec![web.clone()],
+                running: vec![],
+            },
+        )]))
+        .unwrap();
+        app.projects.poll = Some(rx);
+        app.projects.refresh_running(&ctx, &app.repos);
+        let status = &app.projects.status[&file];
+        assert_eq!(status.available, [web]);
+        assert_eq!(status.running, [api]);
+        assert!(!status.all_running());
+
+        let mut program = app.projects.children.remove(&file).unwrap().remove(0);
+        program.child.kill().unwrap();
+        program.child.wait().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_of_one_program_keeps_the_others_running() {
+        let mut app = crate::app::tests::test_app();
+        let ctx = app.ctx.clone();
+        let file = request().file;
+        for (exe, script) in [("a.exe", "exit 0"), ("b.exe", "sleep 30")] {
+            let mut child = Command::new("sh")
+                .args(["-c", script])
+                .spawn_locked()
+                .unwrap();
+            if exe == "a.exe" {
+                child.wait().unwrap();
+            }
+            app.project_result(
+                &ctx,
+                request(),
+                Ok(Outcome::Launched(exe.into(), child, false)),
+            );
         }
+        app.poll_projects(&ctx);
+        assert_eq!(app.projects.status[&file].running, [PathBuf::from("b.exe")]);
+        let mut program = app.projects.children.remove(&file).unwrap().remove(0);
+        assert_eq!(program.exe, Path::new("b.exe"));
+        program.child.kill().unwrap();
+        program.child.wait().unwrap();
     }
 
     #[test]
@@ -787,7 +1072,7 @@ mod tests {
         let Some(Dialog::Choose(req, choices)) = app.projects.dialogs.pop_front() else {
             panic!("choose")
         };
-        app.projects.status.get_mut(&req.file).unwrap().running = Some(choices[0].clone());
+        app.projects.status.get_mut(&req.file).unwrap().running = vec![choices[0].clone()];
         app.projects.launch(&ctx, req, choices[0].clone(), true);
         assert!(app.projects.jobs.is_empty());
     }
@@ -809,7 +1094,7 @@ mod tests {
             Ok(Outcome::Launched("App.exe".into(), child, false)),
         );
         app.poll_projects(&ctx);
-        assert!(app.projects.status[&file].running.is_none());
+        assert!(app.projects.status[&file].running.is_empty());
         let Some(Dialog::Failed(_, why)) = app.projects.dialogs.pop_front() else {
             panic!("error")
         };
@@ -848,6 +1133,12 @@ mod tests {
         for name in ["A", "B"] {
             std::fs::write(repo.join(format!("{name}.csproj")), "<Project/>").unwrap();
         }
+        std::fs::write(
+            repo.join("App.sln"),
+            "Project(\"{x}\") = \"A\", \"A.csproj\", \"{a}\"\n\
+             Project(\"{x}\") = \"B\", \"B.csproj\", \"{b}\"\n",
+        )
+        .unwrap();
         std::fs::write(&exe, "").unwrap();
         select("A");
         let mut app = crate::app::tests::test_app();
@@ -1001,7 +1292,7 @@ mod tests {
         let mut info = crate::git::RepoInfo::new(repo.clone(), "main".into(), false, false);
         info.selected_solution = Some(file.clone());
         app.repos.push(info);
-        app.projects.status.entry(file.clone()).or_default().running = Some(repo.join("App.exe"));
+        app.projects.status.entry(file.clone()).or_default().running = vec![repo.join("App.exe")];
         app.start_project(repo.clone(), file.clone(), Action::Start, false);
         assert_eq!(app.projects.status[&file].building, None);
         app.projects.status.get_mut(&file).unwrap().building = Some(Action::Build);
@@ -1098,12 +1389,12 @@ EndGlobal"#).unwrap();
             (action != Action::Start).then_some(Ok(1)),
             "{action:?}"
         );
-        assert_eq!(status.running.as_ref(), Some(&exe), "{action:?}");
-        assert_eq!(project::detect(&watch).get(&file), Some(&exe));
+        assert_eq!(status.running, std::slice::from_ref(&exe), "{action:?}");
+        assert_eq!(project::detect(&watch).get(&file), Some(&vec![exe.clone()]));
         fs::write(&exit, "").unwrap();
         wait(&mut app, |p| p.children.is_empty());
         assert_eq!(fs::read_to_string(&marker).unwrap(), "ok");
-        assert!(app.projects.status[&file].running.is_none());
+        assert!(app.projects.status[&file].running.is_empty());
         assert!(project::detect(&watch).is_empty());
         fs::remove_file(&marker).unwrap();
         fs::remove_file(&exit).unwrap();

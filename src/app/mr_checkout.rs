@@ -720,6 +720,11 @@ pub(super) fn checkout_error_text(lang: Language, error: &CheckoutError) -> Stri
         CheckoutError::TargetNotEmpty { path } => {
             tr_fmt(lang, "mr_folder_exists", &[&path.display().to_string()])
         }
+        CheckoutError::WorktreeUnreadable { path, reason } => tr_fmt(
+            lang,
+            "worktree_unreadable",
+            &[&path.display().to_string(), reason],
+        ),
         CheckoutError::Git(message) => message.clone(),
     }
 }

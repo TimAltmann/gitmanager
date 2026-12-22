@@ -475,7 +475,7 @@ fn card_header(
         if let Some(file) = repo.selected_solution.as_deref().filter(|f| supported(f)) {
             let status = cx.projects.get(file);
             let busy = status.is_some_and(|s| s.building.is_some());
-            let running = status.is_some_and(|s| s.running.is_some());
+            let running = status.is_some_and(Status::all_running);
             let available = status.is_some_and(|s| !s.available.is_empty());
             ui.spacing_mut().item_spacing.x = 5.0;
             for action in [Action::Start, Action::Rebuild, Action::Build] {
@@ -2021,7 +2021,7 @@ mod tests {
             let projects = HashMap::from([(
                 file,
                 Status {
-                    running: Some(repo.path.join("App.exe")),
+                    running: vec![repo.path.join("App.exe")],
                     ..Default::default()
                 },
             )]);
@@ -2270,7 +2270,7 @@ mod tests {
         assert!(!labels.iter().any(|l| l == "Starten …"));
         let status = projects.get_mut(&file).unwrap();
         status.building = None;
-        status.running = Some(file.with_extension("exe"));
+        status.running = vec![file.with_extension("exe")];
         let (all, labels) = check(&mut repos, &projects, &["Start", "Build", "Rebuild"]);
         assert!(labels.iter().any(|l| l == "Läuft"));
         let clicks: Vec<_> = all
@@ -2278,6 +2278,14 @@ mod tests {
             .filter_map(|a| a.project.map(|(_, _, action)| action))
             .collect();
         assert_eq!(clicks, [Action::Build, Action::Rebuild]);
+        // Ein weiteres Programm derselben Solution bleibt startbar.
+        let status = projects.get_mut(&file).unwrap();
+        status.available.push(file.with_file_name("Web.exe"));
+        let (all, labels) = check(&mut repos, &projects, &["Start"]);
+        assert!(labels.iter().any(|l| l == "Läuft"));
+        assert!(all
+            .iter()
+            .any(|a| matches!(a.project, Some((_, _, Action::Start)))));
         repos[0].selected_solution = Some(repos[0].path.join("Other.sln"));
         let (_, labels) = check(&mut repos, &projects, &[]);
         assert!(!labels.iter().any(|l| l == "Läuft"));

@@ -278,14 +278,17 @@ impl ClaudeViewState {
             return Some(SessionTarget::Open(live));
         }
         let index = *self.entry_by_id.get(id)?;
-        // Scan und Live-Abfrage laufen parallel. Eine bekannte Sperre wird
-        // erst mit dem nächsten Poll nach dem Scan zur Live-Session.
-        if Provider::from_key(id) == Provider::Codex
-            && (!self.codex_checked || self.codex.writer_locked(id))
-        {
+        if self.resume_blocked(id) {
             return None;
         }
         Some(SessionTarget::Resume(&self.scan.entries[index]))
+    }
+
+    /// Scan und Live-Abfrage laufen parallel. Eine bekannte Sperre wird
+    /// erst mit dem nächsten Poll nach dem Scan zur Live-Session.
+    fn resume_blocked(&self, id: &str) -> bool {
+        Provider::from_key(id) == Provider::Codex
+            && (!self.codex_checked || self.codex.writer_locked(id))
     }
 
     pub(super) fn live_sessions(&self) -> impl Iterator<Item = &LiveSession> {
@@ -773,7 +776,14 @@ impl MyApp {
             self.config.toggle_favorite_session(&id);
             self.save_config();
         }
-        if let Some(entry) = actions.resume {
+        let resume = actions.resume.filter(|entry| {
+            let blocked = self.claude.resume_blocked(&entry.session.id);
+            if blocked {
+                self.set_status(tr(self.config.language, "codex_resume_blocked"));
+            }
+            !blocked
+        });
+        if let Some(entry) = resume {
             self.record_usage(&entry.repo_path, super::UsageType::Open);
             let session = entry.session;
             let agent_id = Provider::from_key(&session.id).agent_id();
@@ -1256,8 +1266,12 @@ mod tests {
                 codex: app.claude.codex.poll(home.path(), &app.claude.targets),
             });
         };
+        // Codex legt den Ordner erst mit der ersten Sperre an.
         poll(&mut app);
-        assert!(app.claude.session_target(&key).is_none());
+        assert!(matches!(
+            app.claude.session_target(&key),
+            Some(SessionTarget::Resume(_))
+        ));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join(format!("{id}.lock"));
         let lock = std::fs::File::create(&path).unwrap();
@@ -1798,8 +1812,31 @@ mod tests {
     }
 
     #[test]
+    fn ai_sessions_do_not_resume_codex_while_its_lock_is_unresolved() {
+        let mut app = test_app();
+        let resume = |app: &mut MyApp, id: &str| {
+            app.status_message = None;
+            app.config.repo_usage.clear();
+            app.apply_claude_actions(ClaudeSessionActions {
+                resume: Some(entry(id)),
+                ..Default::default()
+            });
+            !app.config.repo_usage.is_empty()
+        };
+        assert!(!resume(&mut app, "codex:b"));
+        assert_eq!(
+            app.status_message,
+            Some(tr(app.config.language, "codex_resume_blocked"))
+        );
+        assert!(resume(&mut app, "claude-session"));
+        app.claude.codex_checked = true;
+        assert!(resume(&mut app, "codex:b"));
+    }
+
+    #[test]
     fn codex_resume_records_the_assigned_worktree_once() {
         let mut app = test_app();
+        app.claude.codex_checked = true;
         let mut session = entry("codex:019b1122-aabb-7ccd-8eff-000011112222");
         session.repo_path = PathBuf::from("worktree");
         session.is_worktree = true;

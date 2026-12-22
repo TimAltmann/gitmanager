@@ -311,8 +311,18 @@ impl Snapshot {
     /// Nur eine vollständige Sperrprüfung ersetzt den letzten Stand.
     /// Bei `None` bleiben bekannte Sperren erhalten und Fortsetzen gesperrt.
     pub fn poll(&self, home: &Path, targets: &Targets) -> Option<Self> {
-        let entries = std::fs::read_dir(home.join("thread-writer-locks")).ok()?;
-        self.poll_entries(home, targets, entries)
+        // Ohne abfragbare Sperren wie bisher nur den Verlauf anbieten.
+        if !cfg!(any(windows, target_os = "linux")) {
+            return Some(Self::default());
+        }
+        match std::fs::read_dir(home.join("thread-writer-locks")) {
+            Ok(entries) => self.poll_entries(home, targets, entries),
+            // Codex legt den Ordner erst mit der ersten Sperre an.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && self.held.is_empty() => {
+                Some(Self::default())
+            }
+            Err(_) => None,
+        }
     }
 
     fn poll_entries(

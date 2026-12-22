@@ -326,12 +326,12 @@ pub(super) fn show_agents_tab(ui: &mut egui::Ui, state: &mut SettingsState) {
                                 .add_filter("Icon", &["svg", "png", "ico", "jpg", "jpeg"])
                                 .pick_file()
                             {
-                                state.error = super::import_icon(
-                                    &src,
-                                    &mut agent.icon,
-                                    &mut state.imported_icons,
-                                )
-                                .err();
+                                super::start_icon_import(
+                                    ui.ctx(),
+                                    super::IconTarget::Agent(agent.id.clone()),
+                                    &mut state.icon_imports,
+                                    move || crate::config::AppConfig::copy_icon_to_storage(&src),
+                                );
                             }
                         }
                         if is_custom

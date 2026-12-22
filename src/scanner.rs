@@ -150,8 +150,13 @@ pub fn scan_solutions_for_repo(repo_path: &Path, profile: &LanguageProfile) -> V
         }
     }
     // Root zuerst, dann je Ebene alphabetisch. Den Schlüssel je Datei nur einmal bilden.
+    // Filter stehen am Ende: Sie zeigen nur einen Teil der Solution und
+    // dürfen weder die Vorauswahl noch die begrenzten Plätze übernehmen.
     solutions.sort_by_cached_key(|s| {
         (
+            s.path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("slnf")),
             s.relative.matches(std::path::MAIN_SEPARATOR).count(),
             s.relative.to_lowercase(),
         )
@@ -743,6 +748,31 @@ mod tests {
             sols[2].relative,
             format!("sub{}c.sln", std::path::MAIN_SEPARATOR)
         );
+    }
+
+    #[test]
+    fn filters_never_replace_a_solution_as_the_default() {
+        let tmp = tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        fs::create_dir(repo.join("src")).unwrap();
+        for name in ["Backend.slnf", "Main.sln", "src/Nested.slnx"] {
+            fs::write(repo.join(name), "").unwrap();
+        }
+        for i in 0..20 {
+            fs::write(repo.join(format!("A{i}.slnf")), "").unwrap();
+        }
+        let config = AppConfig {
+            roots: vec![tmp.path().to_path_buf()],
+            ..Default::default()
+        };
+        let info = scan_repos(&config).remove(0);
+        assert_eq!(info.selected_solution, Some(repo.join("Main.sln")));
+        assert!(info
+            .solutions
+            .iter()
+            .any(|s| s.path.ends_with("Nested.slnx")));
+        assert_eq!(info.solutions.len(), 20);
     }
 
     #[test]

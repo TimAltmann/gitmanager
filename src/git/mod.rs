@@ -571,17 +571,26 @@ pub fn get_repo_info(path: PathBuf) -> Option<RepoInfo> {
 /// verknüpften außer dem eigenen, nach Admin-Ordner sortiert. Verwaiste Einträge
 /// (Ordner gelöscht, nicht gesperrt) fehlen wie bei `git worktree prune`.
 /// Fehler je Eintrag liefern, damit der Scan die übrigen Treffer behält.
-fn other_worktrees(repo: &Repository) -> impl Iterator<Item = anyhow::Result<WorktreeHead>> {
+fn other_worktrees(repo: &Repository) -> impl Iterator<Item = Result<WorktreeHead, CheckoutError>> {
     let common = repo.commondir();
+    let unreadable = |path: &Path, e: anyhow::Error| CheckoutError::WorktreeUnreadable {
+        path: path.to_path_buf(),
+        reason: format!("{e:#}"),
+    };
     let mut heads = Vec::new();
     if repo.is_worktree() {
-        heads.extend(main_worktree_head(common).transpose());
+        heads.extend(
+            main_worktree_head(common)
+                .map_err(|e| unreadable(common, e))
+                .transpose(),
+        );
     }
-    let entries = match std::fs::read_dir(common.join("worktrees")) {
+    let admin_root = common.join("worktrees");
+    let entries = match std::fs::read_dir(&admin_root) {
         Ok(entries) => entries,
         Err(e) => {
             if e.kind() != std::io::ErrorKind::NotFound {
-                heads.push(Err(e.into()));
+                heads.push(Err(unreadable(&admin_root, e.into())));
             }
             return heads.into_iter();
         }
@@ -592,7 +601,7 @@ fn other_worktrees(repo: &Repository) -> impl Iterator<Item = anyhow::Result<Wor
         match entry.and_then(|e| Ok((e.file_type()?, e.path()))) {
             Ok((kind, path)) if !kind.is_file() => admins.push(path),
             Ok(_) => {}
-            Err(e) => heads.push(Err(e.into())),
+            Err(e) => heads.push(Err(unreadable(&admin_root, e.into()))),
         }
     }
     admins.sort();
@@ -602,7 +611,11 @@ fn other_worktrees(repo: &Repository) -> impl Iterator<Item = anyhow::Result<Wor
         if canon(&admin) == own {
             continue;
         }
-        heads.extend(linked_worktree_head(&admin).transpose());
+        heads.extend(
+            linked_worktree_head(&admin)
+                .map_err(|e| unreadable(&admin, e))
+                .transpose(),
+        );
     }
     heads.into_iter()
 }

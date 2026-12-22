@@ -1816,6 +1816,23 @@ fn reftable_checkout_preserves_both_worktrees_and_their_branches() {
 }
 
 #[test]
+fn worktree_entry_without_gitdir_only_blocks_while_locked() {
+    // Wie `git worktree prune`: ohne `gitdir` verwaist, außer `git worktree
+    // add` legt den Eintrag gerade an und hat ihn deshalb gesperrt.
+    let base = tempdir().unwrap();
+    let main = base.path().join("main");
+    init_repo_with_commit(&main, "main");
+    git_cmd(&main, &["branch", "free"]);
+    let admin = main.join(".git/worktrees/stale");
+    fs::create_dir_all(&admin).unwrap();
+    fs::write(admin.join("locked"), "initializing").unwrap();
+    assert!(checkout_branch(&main, "free").is_err());
+    fs::remove_file(admin.join("locked")).unwrap();
+    checkout_branch(&main, "free").unwrap();
+    assert_eq!(head_target(&main), "refs/heads/free");
+}
+
+#[test]
 fn branch_checked_out_elsewhere_reads_all_worktrees() {
     // E15: Haupt-Worktree und verknüpfte Worktrees, der eigene zählt nicht.
     let base = tempdir().unwrap();
@@ -2823,7 +2840,8 @@ fn get_repo_info_keeps_healthy_worktrees_when_an_admin_is_broken() {
     repo.worktree("a", &first, None).unwrap();
     repo.worktree("z", &last, None).unwrap();
     git_cmd(&main, &["branch", "free"]);
-    fs::create_dir(main.join(".git/worktrees/broken")).unwrap();
+    let broken = main.join(".git/worktrees/broken");
+    fs::create_dir_all(broken.join("gitdir")).unwrap();
 
     let heads = |root: &Path| {
         get_repo_info(root.to_path_buf())
@@ -2841,11 +2859,23 @@ fn get_repo_info_keeps_healthy_worktrees_when_an_admin_is_broken() {
         heads(&first),
         [(canon(&main), "main".into()), (canon(&last), "z".into())]
     );
-    // Beim Wechsel muss die unvollständige Prüfung weiterhin abbrechen.
+    // Beim Wechsel muss die unvollständige Prüfung weiterhin abbrechen
+    // und den defekten Eintrag nennen.
     let err = checkout_branch(&main, "free").unwrap_err();
+    assert!(err.to_string().contains("broken"), "{err}");
+    let german = crate::app::branch_switch_error_detail(crate::i18n::Language::De, &err);
+    let english = crate::app::branch_switch_error_detail(crate::i18n::Language::En, &err);
+    assert!(
+        german.contains("nicht geprüft") && german.contains("broken"),
+        "{german}"
+    );
+    assert!(
+        english.contains("Could not check") && english.contains("broken"),
+        "{english}"
+    );
     assert!(matches!(
         err.downcast_ref::<CheckoutError>(),
-        Some(CheckoutError::Git(_))
+        Some(CheckoutError::WorktreeUnreadable { .. })
     ));
     assert_eq!(head_target(&main), "refs/heads/main");
 }

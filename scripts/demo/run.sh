@@ -1,5 +1,5 @@
 #!/bin/bash
-# Aufruf aus dem Repo-Wurzelordner: scripts/demo/run.sh [shots|repos|mrs|week …]
+# Aufruf aus dem Repo-Wurzelordner: scripts/demo/run.sh [shots|build|repos|mrs|week …]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 out=${DEMO_OUT:-assets/media}
@@ -16,10 +16,10 @@ cp scripts/demo/{record.sh,session.sh,config.json,make-demo-repos.sh,make-demo-s
 
 capture() {
   docker run --rm --network none --user "$(id -u):$(id -g)" \
-    --tmpfs /home/demo:rw,mode=1777 -v "$stage/input:/demo:ro" -v "$stage/out:/out" \
+    --tmpfs /home/demo:rw,exec,mode=1777 -v "$stage/input:/demo:ro" -v "$stage/out:/out" \
     gm-capture-isolated "$@"
 }
-for scene in "${@:-shots repos mrs week}"; do
+for scene in "${@:-shots build repos mrs week}"; do
   for s in $scene; do
     echo "== $s"
     capture bash /demo/record.sh "$s"

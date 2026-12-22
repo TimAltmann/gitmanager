@@ -36,6 +36,7 @@ enum RemoveMsg {
         path: PathBuf,
         safety: Option<BranchSafety>,
         head_unreachable: bool,
+        programs: Vec<PathBuf>,
     },
     /// Der Zustand hat sich seit dem Öffnen geändert: nichts entfernt, der
     /// Dialog zeigt den neuen Stand und will eine neue Bestätigung
@@ -70,6 +71,9 @@ pub(super) struct RemoveDialog {
     pub safety: Option<BranchSafety>,
     pub delete_branch: bool,
     pub claude_running: bool,
+    /// Aus dem Ordner laufende Programme. Windows sperrt deren Dateien,
+    /// das Entfernen bliebe dann unvollständig.
+    pub programs: Vec<PathBuf>,
     /// `safety` und `head_unreachable` werden noch im Worker ermittelt
     /// (Graph-Läufe, bei vielen Refs oder langsamer Platte spürbar)
     pub checking: bool,
@@ -90,6 +94,7 @@ impl RemoveDialog {
             safety: None,
             delete_branch: false,
             claude_running,
+            programs: vec![],
             checking: true,
             running: false,
         }
@@ -102,6 +107,7 @@ impl RemoveDialog {
         let (safety, head_unreachable) = dialog.inspect();
         dialog.safety = safety;
         dialog.head_unreachable = head_unreachable;
+        dialog.programs = crate::project::running_below(&dialog.path);
         dialog.checking = false;
         dialog
     }
@@ -142,6 +148,8 @@ impl RemoveDialog {
             || fresh.ahead != self.ahead
             || fresh.head_unreachable != self.head_unreachable
             || fresh.safety != self.safety
+            // Beendete Programme brauchen keine neue Bestätigung.
+            || fresh.programs.iter().any(|exe| !self.programs.contains(exe))
     }
 }
 
@@ -210,10 +218,12 @@ impl MyApp {
             // löschbar, Entfernen nur mit „Trotzdem“
             let (safety, head_unreachable) =
                 catch_unwind(AssertUnwindSafe(|| probe.inspect())).unwrap_or((None, true));
+            let programs = crate::project::running_below(&probe.path);
             let _ = tx.send(RemoveMsg::Checked {
                 path: probe.path,
                 safety,
                 head_unreachable,
+                programs,
             });
             ctx.request_repaint();
         });
@@ -261,6 +271,17 @@ impl MyApp {
                     if dialog.claude_running {
                         ui.label(
                             RichText::new(tr(lang, "rm_wt_claude"))
+                                .color(crate::ui::theme::COLOR_WARN),
+                        );
+                    }
+                    if !dialog.programs.is_empty() {
+                        let names: Vec<_> = dialog
+                            .programs
+                            .iter()
+                            .map(|exe| exe.file_name().unwrap_or(exe.as_os_str()).to_string_lossy())
+                            .collect();
+                        ui.label(
+                            RichText::new(tr_fmt(lang, "rm_wt_program", &[&names.join(", ")]))
                                 .color(crate::ui::theme::COLOR_WARN),
                         );
                     }
@@ -370,6 +391,7 @@ impl MyApp {
                     path,
                     safety,
                     head_unreachable,
+                    programs,
                 } => {
                     // Nur der noch offene, ungeprüfte Dialog dieses Ordners
                     if let Some(d) = self
@@ -380,6 +402,7 @@ impl MyApp {
                     {
                         d.safety = safety;
                         d.head_unreachable = head_unreachable;
+                        d.programs = programs;
                         d.checking = false;
                     }
                 }
@@ -471,6 +494,7 @@ mod tests {
             safety: None,
             delete_branch: false,
             claude_running: false,
+            programs: vec![],
             checking: false,
             running: false,
         }
@@ -501,6 +525,45 @@ mod tests {
         assert!(dialog(2, 0, false).needs_force());
         assert!(dialog(0, 1, false).needs_force());
         assert!(dialog(0, 0, true).needs_force());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dialog_lists_programs_running_from_the_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("wt");
+        std::fs::create_dir_all(wt.join("bin")).unwrap();
+        let exe = wt.join("bin/App.exe");
+        // Per `cp`: Ein eigener Schreib-Deskriptor könnte in gleichzeitig
+        // gestartete Kinder anderer Tests gelangen (ETXTBSY).
+        let copied = std::process::Command::new("cp")
+            .arg("/bin/sh")
+            .arg(&exe)
+            .status();
+        assert!(copied.unwrap().success());
+        let mut app = test_app();
+        let mut info = RepoInfo::new(wt.clone(), "feat".into(), false, false);
+        info.is_linked_worktree = true;
+        info.common_dir = tmp.path().join("main/.git");
+        app.repos = vec![info.clone()];
+        // `read` läuft in der Shell selbst und wartet auf die offene Pipe.
+        let mut child = std::process::Command::new(&exe)
+            .args(["-c", "read line"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        app.open_remove_worktree(&wt);
+        settle(&mut app);
+        let confirmed = app.remove_ui.dialog.take().unwrap();
+        assert_eq!(confirmed.programs, [exe.canonicalize().unwrap()]);
+        let before = dialog(0, 0, false);
+        let mut started = before.clone();
+        started.programs.clone_from(&confirmed.programs);
+        assert!(before.differs_from(&started), "neu gestartet");
+        assert!(!started.differs_from(&before), "inzwischen beendet");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(RemoveDialog::new(&info, false).programs.is_empty());
     }
 
     #[test]

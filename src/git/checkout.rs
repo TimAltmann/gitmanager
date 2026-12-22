@@ -113,9 +113,7 @@ pub(crate) fn branch_checked_out_elsewhere(
     repo: &Repository,
     branch: &str,
 ) -> Result<Option<PathBuf>, CheckoutError> {
-    let worktrees = other_worktrees(repo)
-        .collect::<anyhow::Result<Vec<_>>>()
-        .map_err(|e| CheckoutError::Git(format!("Worktrees konnten nicht geprüft werden: {e}")))?;
+    let worktrees = other_worktrees(repo).collect::<Result<Vec<_>, _>>()?;
     Ok(worktrees
         .into_iter()
         .find(|w| w.branch.as_deref() == Some(branch))
@@ -124,11 +122,16 @@ pub(crate) fn branch_checked_out_elsewhere(
 
 /// Ordner eines verknüpften Worktrees aus `<admin>/gitdir` (zeigt auf
 /// `<wt>/.git`, relativ zum Admin-Ordner bei `worktree.useRelativePaths`).
-/// `None` bei verwaistem Eintrag: Ziel fehlt und kein `locked`.
+/// `None` bei verwaistem Eintrag wie bei `git worktree prune`: `gitdir`
+/// oder dessen Ziel fehlt und kein `locked`.
 pub(super) fn linked_worktree_path(admin: &Path) -> std::io::Result<Option<PathBuf>> {
-    let raw = std::fs::read_to_string(admin.join("gitdir"))?;
+    let locked = || admin.join("locked").try_exists();
+    let raw = match std::fs::read_to_string(admin.join("gitdir")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !locked()? => return Ok(None),
+        raw => raw?,
+    };
     let gitfile = admin.join(raw.trim());
-    if !gitfile.try_exists()? && !admin.join("locked").try_exists()? {
+    if !gitfile.try_exists()? && !locked()? {
         return Ok(None);
     }
     // Lexikalisch normalisieren (kein canonicalize → kein `\\?\` unter

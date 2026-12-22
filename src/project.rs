@@ -4,12 +4,16 @@ use std::path::{Path, PathBuf};
 mod build;
 mod running;
 
-pub(crate) use running::{key as path_key, selection_key};
+pub(crate) use running::{key as path_key, selection_key, SelectionKey};
 
 pub type Watch = (PathBuf, PathBuf, Vec<PathBuf>);
 
-pub fn detect(targets: &[Watch]) -> std::collections::HashMap<PathBuf, PathBuf> {
+pub fn detect(targets: &[Watch]) -> std::collections::HashMap<PathBuf, Vec<PathBuf>> {
     running::detect(targets)
+}
+
+pub fn running_below(dir: &Path) -> Vec<PathBuf> {
+    running::running_below(dir)
 }
 
 pub fn compile(file: &Path, rebuild: bool) -> anyhow::Result<Vec<PathBuf>> {
@@ -32,8 +36,23 @@ pub struct Status {
     /// Vorhandene Programme für „Start“, im Hintergrund überprüft.
     pub available: Vec<PathBuf>,
     pub building: Option<Action>,
-    pub running: Option<PathBuf>,
+    /// Alle laufenden Programme der Auswahl.
+    pub running: Vec<PathBuf>,
     pub last: Option<Result<usize, String>>,
+}
+
+impl Status {
+    pub fn is_running(&self, exe: &Path) -> bool {
+        !self.running.is_empty() && {
+            let exe = path_key(exe);
+            self.running.iter().any(|p| path_key(p) == exe)
+        }
+    }
+
+    /// Läuft etwas und bleibt kein weiteres Programm zum Starten übrig?
+    pub fn all_running(&self) -> bool {
+        !self.running.is_empty() && self.available.iter().all(|exe| self.is_running(exe))
+    }
 }
 
 pub fn supported(file: &Path) -> bool {

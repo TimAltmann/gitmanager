@@ -213,7 +213,10 @@ pub fn branch_switch_error_detail(lang: Language, e: &anyhow::Error) -> String {
             "branch_checked_out_elsewhere",
             &[branch, &path.display().to_string()],
         ),
-        None => format!("{e:#}"),
+        None => match e.downcast_ref::<crate::git::CheckoutError>() {
+            Some(error) => mr_checkout::checkout_error_text(lang, error),
+            None => format!("{e:#}"),
+        },
     }
 }
 

@@ -57,6 +57,16 @@ track "$W" feature/checkout-redesign
 commit "$W" src/Checkout/CheckoutPage.cs "Redesign checkout summary"
 commit "$W" src/Checkout/CheckoutPage.cs "Show delivery estimate"
 git -C "$R" worktree add -q "$CODE/review/shop-backend-mr-134" feature/region-prices
+if [[ ${DEMO_SCENE:-} == build ]]; then
+  # Startbares Beispielprogramm nur für die Aufnahme von „Start“ und „Running“
+  mkdir -p "$W/src/ShopBackend/bin/Debug/net8.0"
+  printf 'Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ShopBackend", "src\\ShopBackend\\ShopBackend.csproj", "{22222222-2222-2222-2222-222222222222}"\nEndProject\n' >> "$W/ShopBackend.sln"
+  printf '<Project Sdk="Microsoft.NET.Sdk">\n  <PropertyGroup>\n    <OutputType>Exe</OutputType>\n    <TargetFramework>net8.0</TargetFramework>\n  </PropertyGroup>\n</Project>\n' > "$W/src/ShopBackend/ShopBackend.csproj"
+  echo "bin/" >> "$W/.git/info/exclude"
+  printf '#!/bin/sh\nexec sleep 600\n' > "$W/src/ShopBackend/bin/Debug/net8.0/ShopBackend.exe"
+  chmod +x "$W/src/ShopBackend/bin/Debug/net8.0/ShopBackend.exe"
+  commit "$W" src/Checkout/CheckoutPage.cs "Show the total before checkout"
+fi
 
 # payment-service: main ist 3 Commits hinter origin/main
 R="$CODE/payment-service"

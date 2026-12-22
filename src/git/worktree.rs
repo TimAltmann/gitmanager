@@ -54,6 +54,8 @@ pub enum CheckoutError {
     BranchNameTaken { branch: String, fallback: String },
     /// Zielordner existiert und ist nicht leer
     TargetNotEmpty { path: PathBuf },
+    /// Defekter Worktree-Eintrag: unklar, welcher Branch dort liegt
+    WorktreeUnreadable { path: PathBuf, reason: String },
     /// Sonstiger git-Fehler (libgit2; der CLI-Fehler steht nur im Log)
     Git(String),
 }
@@ -74,6 +76,11 @@ impl std::fmt::Display for CheckoutError {
             Self::TargetNotEmpty { path } => write!(
                 f,
                 "Der Ordner {} existiert bereits und ist nicht leer",
+                path.display()
+            ),
+            Self::WorktreeUnreadable { path, reason } => write!(
+                f,
+                "Worktree-Eintrag {} konnte nicht geprüft werden: {reason}",
                 path.display()
             ),
             Self::Git(msg) => f.write_str(msg),

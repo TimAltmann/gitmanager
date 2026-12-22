@@ -15,7 +15,7 @@ use std::time::Duration;
 // über den AppHost, klassische .NET-Framework-Projekte direkt über TargetPath.
 const TARGETS: &str = r#"<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <Target Name="_GitManagerReportExecutable" AfterTargets="Build"
-          Condition="'$(IsCrossTargetingBuild)' != 'true' and ('$(OutputType)' == 'Exe' or '$(OutputType)' == 'WinExe')">
+          Condition="'$(IsCrossTargetingBuild)' != 'true' and ('$(OutputType)' == 'Exe' or '$(OutputType)' == 'WinExe') and '$(IsTestProject)' != 'true' and '$(IsTestingPlatformApplication)' != 'true'">
     <PropertyGroup>
       <_GitManagerExe Condition="'$(TargetExt)' == '.exe'">$(TargetPath)</_GitManagerExe>
       <_GitManagerExe Condition="'$(TargetExt)' == '.dll' and '$(UseAppHost)' == 'true'">$(TargetDir)$(AssemblyName)$(_NativeExecutableExtension)</_GitManagerExe>
@@ -78,6 +78,7 @@ fn build_with(mut cmd: Command, file: &Path, rebuild: bool) -> Result<Vec<PathBu
             hook.display()
         ))
         .args(["-nologo", "-verbosity:minimal", "-nodeReuse:false"])
+        .arg("-maxCpuCount")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -87,7 +88,7 @@ fn build_with(mut cmd: Command, file: &Path, rebuild: bool) -> Result<Vec<PathBu
         stdout: Keep::Tail(16 * 1024),
         stderr: Keep::Tail(16 * 1024),
     };
-    let out = process::output(&mut cmd, limits)
+    let out = process::output_tree(&mut cmd, limits)
         .map_err(|e| anyhow::anyhow!("{}: {e}", cmd.get_program().to_string_lossy()))?;
     if !out.status.success() {
         bail!(
@@ -138,6 +139,13 @@ mod tests {
             r#"{"solution":{"path":"src\\All.sln","projects":["App 1.csproj","App 2.csproj"]}}"#,
         )
         .unwrap();
+        fs::create_dir(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("src/All.sln"),
+            "Project(\"{a}\") = \"1\", \"App 1.csproj\", \"{b}\"\r\n\
+             Project(\"{a}\") = \"2\", \"App 2.csproj\", \"{c}\"\r\n",
+        )
+        .unwrap();
         for name in ["App 1.exe", "App 2.exe", "Excluded.exe"] {
             std::fs::write(dir.path().join(name), "").unwrap();
         }
@@ -148,6 +156,9 @@ mod tests {
             test "$3" = "-target:Rebuild"
             hook=${4#-property:CustomAfterMicrosoftCommonTargets=}
             test -s "$hook"
+            echo "$*" | grep -q -- ' -maxCpuCount'
+            grep -Fq "'\$(IsTestProject)' != 'true'" "$hook"
+            grep -Fq "'\$(IsTestingPlatformApplication)' != 'true'" "$hook"
             test "$hook" -ot "$PWD/App 1.exe"
             out=${hook%/*}
             printf '\357\273\277%s\r\n%s\r\n' "$PWD/src/App 2.csproj" "$PWD/App 2.exe" > "$out/a.path"

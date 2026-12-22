@@ -118,11 +118,32 @@ pub fn output(cmd: &mut Command, limits: Limits) -> Result<Output, RunError> {
     finish(child, None::<&[u8]>, limits)
 }
 
+/// Wie [`output`], beendet beim Abbruch aber auch die Kindprozesse
+/// (MSBuild verteilt Projekte auf eigene Prozesse).
+pub fn output_tree(cmd: &mut Command, limits: Limits) -> Result<Output, RunError> {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(cmd, 0);
+    let child = cmd.spawn().map_err(RunError::Spawn)?;
+    finish_with(child, None::<&[u8]>, limits, kill_tree)
+}
+
 /// Liest stdout und stderr parallel, schreibt `stdin` in einem eigenen
 /// Thread und wartet höchstens `limits.timeout`; danach `kill()` und
 /// Ernten. Nach dem Exit wartet es auf die Pipe-Leser wie bei [`Keep`]
 /// beschrieben.
-pub fn finish<B>(mut child: Child, stdin: Option<B>, limits: Limits) -> Result<Output, RunError>
+pub fn finish<B>(child: Child, stdin: Option<B>, limits: Limits) -> Result<Output, RunError>
+where
+    B: AsRef<[u8]> + Send + 'static,
+{
+    finish_with(child, stdin, limits, kill_and_reap)
+}
+
+fn finish_with<B>(
+    mut child: Child,
+    stdin: Option<B>,
+    limits: Limits,
+    abort: fn(&mut Child),
+) -> Result<Output, RunError>
 where
     B: AsRef<[u8]> + Send + 'static,
 {
@@ -142,11 +163,11 @@ where
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(POLL_INTERVAL),
             Ok(None) => {
-                kill_and_reap(&mut child);
+                abort(&mut child);
                 return Err(RunError::Timeout(limits.timeout));
             }
             Err(e) => {
-                kill_and_reap(&mut child);
+                abort(&mut child);
                 return Err(RunError::Wait(e));
             }
         }
@@ -177,6 +198,29 @@ where
         stdout,
         stderr,
     })
+}
+
+/// Der Hauptprozess ist noch nicht geerntet, seine ID also noch gültig.
+fn kill_tree(child: &mut Child) {
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut cmd = Command::new("taskkill");
+        cmd.args(["/T", "/F", "/PID", &child.id().to_string()]);
+        cmd
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut cmd = Command::new("kill");
+        cmd.args(["-KILL", "--", &format!("-{}", child.id())]);
+        cmd
+    };
+    set_creation_flags(&mut cmd, CREATE_NO_WINDOW);
+    let _ = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    kill_and_reap(child);
 }
 
 fn kill_and_reap(child: &mut Child) {
@@ -252,6 +296,22 @@ mod tests {
             stdout,
             stderr: Keep::Tail(8),
         }
+    }
+
+    /// Beim Abbruch eines Builds dürfen dessen Arbeitsprozesse nicht
+    /// weiterlaufen und Dateien im Worktree sperren.
+    #[test]
+    fn output_tree_also_kills_grandchildren_on_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("alive");
+        let script = format!("(sleep 1; touch '{}') & wait", marker.display());
+        let result = output_tree(
+            &mut sh(&script),
+            limits(Duration::from_millis(200), Keep::Tail(8)),
+        );
+        assert!(matches!(result, Err(RunError::Timeout(_))));
+        std::thread::sleep(Duration::from_millis(1300));
+        assert!(!marker.exists());
     }
 
     /// Ein hängender Prozess endet nach dem Timeout (`kill`) mit Fehler,
