@@ -152,6 +152,10 @@ fn run_remove(confirmed: &RemoveDialog) -> RemoveMsg {
     let path = confirmed.path.clone();
     if let Some(info) = git::get_repo_info(path.clone()) {
         let mut fresh = RemoveDialog::new(&info, confirmed.claude_running);
+        // Die Zustimmung zum Löschen gilt nur für den angezeigten Branch.
+        if fresh.main != confirmed.main || fresh.branch != confirmed.branch {
+            return RemoveMsg::Changed(Box::new(fresh));
+        }
         if confirmed.differs_from(&fresh) {
             fresh.delete_branch = confirmed.delete_branch && fresh.can_delete_branch();
             return RemoveMsg::Changed(Box::new(fresh));
@@ -229,7 +233,7 @@ impl MyApp {
         let red = crate::ui::theme::COLOR_ERROR;
 
         egui::Window::new(tr(lang, "rm_wt_title"))
-            .id(egui::Id::new("remove_worktree_dialog"))
+            .id(egui::Id::unique("remove_worktree_dialog"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -623,6 +627,28 @@ mod tests {
             app.status_message,
             Some(tr(app.config.language, "rm_wt_changed"))
         );
+    }
+
+    #[test]
+    fn confirm_requires_new_consent_after_switching_branches_at_same_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, main, wt) = setup(tmp.path());
+        git(&main, &["update-ref", "refs/remotes/origin/main", "main"]);
+        app.open_remove_worktree(&wt);
+        settle(&mut app);
+        let dialog = app.remove_ui.dialog.as_mut().unwrap();
+        assert!(dialog.can_delete_branch());
+        dialog.delete_branch = true;
+
+        git(&wt, &["switch", "-q", "-c", "other"]);
+        app.confirm_remove_worktree();
+        settle(&mut app);
+
+        assert!(wt.exists(), "Gewechselter Worktree muss erhalten bleiben");
+        git(&main, &["rev-parse", "--verify", "feat"]);
+        let dialog = app.remove_ui.dialog.as_ref().unwrap();
+        assert_eq!(dialog.branch.as_deref(), Some("other"));
+        assert!(!dialog.delete_branch, "Haken galt nur für feat");
     }
 
     #[test]

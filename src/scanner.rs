@@ -2,7 +2,7 @@ use crate::config::{AppConfig, LanguageProfile};
 use crate::git::{get_repo_info, RepoInfo, SolutionFile};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use walkdir::WalkDir;
 
 const IGNORED_DIRS: &[&str] = &[
@@ -62,31 +62,14 @@ pub fn scan_repos(config: &AppConfig) -> Vec<RepoInfo> {
     // Zweite Stufe: Solution-Dateien pro Repo scannen (parallel)
     all_repos.par_iter_mut().for_each(|repo| {
         let profile = config.get_effective_profile_for_repo(&repo.path);
-        let mut solutions = scan_solutions_for_repo(&repo.path, profile);
-        // Sortierung: Root-level zuerst, dann alphabetisch, Tiefe
-        solutions.sort_by(|a, b| {
-            let da = a.relative.matches(std::path::MAIN_SEPARATOR).count();
-            let db = b.relative.matches(std::path::MAIN_SEPARATOR).count();
-            da.cmp(&db)
-                .then_with(|| a.relative.to_lowercase().cmp(&b.relative.to_lowercase()))
-        });
-        if solutions.len() > 20 {
-            solutions.truncate(20);
-        }
-        // Aus repo_state wiederherstellen
-        let mut selected = None;
-        if let Some(state) = config.get_repo_state(&repo.path) {
-            if let Some(sel) = &state.selected_solution {
-                if solutions.iter().any(|s| &s.path == sel) {
-                    selected = Some(sel.clone());
-                }
-            }
-        }
-        if selected.is_none() && !solutions.is_empty() {
-            selected = Some(solutions[0].path.clone());
-        }
-        repo.solutions = solutions;
-        repo.selected_solution = selected;
+        repo.solutions = scan_solutions_for_repo(&repo.path, profile);
+        repo.solutions.truncate(20);
+        repo.selected_solution = config
+            .get_repo_state(&repo.path)
+            .and_then(|state| state.selected_solution.as_ref())
+            .filter(|path| repo.solutions.iter().any(|s| s.path == **path))
+            .or_else(|| repo.solutions.first().map(|s| &s.path))
+            .cloned();
         let mut cvals = HashMap::new();
         let mut cerrs = HashMap::new();
         for sel in &profile.config_selectors {
@@ -156,37 +139,26 @@ pub fn scan_solutions_for_repo(repo_path: &Path, profile: &LanguageProfile) -> V
             });
         }
     }
+    // Root zuerst, dann je Ebene alphabetisch. Den Schlüssel je Datei nur einmal bilden.
+    solutions.sort_by_cached_key(|s| {
+        (
+            s.relative.matches(std::path::MAIN_SEPARATOR).count(),
+            s.relative.to_lowercase(),
+        )
+    });
     solutions
 }
 
 fn scan_single_root(root: &Path, max_depth: usize) -> Vec<RepoInfo> {
-    // max_depth: 1 = direkte Kinder, 2 = Kinder+Enkel, etc.
-    // WalkDir max_depth ist relativ zu root: root=0, Kind=1, Enkel=2
-    let walk_max_depth = max_depth;
+    let candidates: Vec<_> = walk_dirs(root, max_depth)
+        .filter(|entry| entry.file_type().is_dir())
+        .map(walkdir::DirEntry::into_path)
+        .collect();
 
-    let mut candidates: Vec<PathBuf> = Vec::new();
-
-    for entry in walk_dirs(root, walk_max_depth) {
-        let path = entry.path().to_path_buf();
-        // Nur Verzeichnisse betrachten
-        if !entry.file_type().is_dir() {
-            continue;
-        }
-        // Depth 0 ist root selbst - auch prüfen ob root ein Repo ist
-        // Sonst nur Pfade mit depth >=1
-        candidates.push(path);
-    }
-
-    // Parallel prüfen welche Kandidaten Git-Repos sind
-    // Prefilter: nur Verzeichnisse mit .git Eintrag können Repos sein (Performance + verhindert Discovery-Bug)
     candidates
-        .par_iter()
-        .filter_map(|p| {
-            if !p.join(".git").exists() {
-                return None;
-            }
-            get_repo_info(p.clone())
-        })
+        .into_par_iter()
+        .filter(|path| path.join(".git").exists())
+        .filter_map(get_repo_info)
         .collect()
 }
 
@@ -718,13 +690,7 @@ mod tests {
             show_explorer: true,
             config_selectors: Vec::new(),
         };
-        let mut sols = scan_solutions_for_repo(&repo, &profile);
-        sols.sort_by(|a, b| {
-            let da = a.relative.matches(std::path::MAIN_SEPARATOR).count();
-            let db = b.relative.matches(std::path::MAIN_SEPARATOR).count();
-            da.cmp(&db)
-                .then_with(|| a.relative.to_lowercase().cmp(&b.relative.to_lowercase()))
-        });
+        let sols = scan_solutions_for_repo(&repo, &profile);
         assert_eq!(sols[0].relative, "a.sln");
         assert_eq!(sols[1].relative, "b.sln");
         assert_eq!(

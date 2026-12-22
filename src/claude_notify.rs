@@ -204,7 +204,7 @@ pub fn simple_toast_xml(toast: &SimpleToast, logo: Option<&Path>) -> String {
 #[cfg_attr(not(windows), allow(unused_variables))]
 pub fn show_simple_notification(
     toast: SimpleToast,
-    on_click: impl Fn(ToastClick) + Send + 'static,
+    on_click: impl Fn(ToastClick) + Send + Sync + 'static,
 ) {
     #[cfg(windows)]
     win::show_simple(toast, on_click);
@@ -229,7 +229,7 @@ pub fn snippet_of(items: &[PreviewItem]) -> Option<String> {
 /// Zeigt eine Benachrichtigung; `on_click` läuft beim Klick darauf (in
 /// einem fremden Thread). Außerhalb von Windows ohne Wirkung.
 #[cfg_attr(not(windows), allow(unused_variables))]
-pub fn show_notification(toast: Toast, on_click: impl Fn(ToastClick) + Send + 'static) {
+pub fn show_notification(toast: Toast, on_click: impl Fn(ToastClick) + Send + Sync + 'static) {
     #[cfg(windows)]
     win::show(toast, on_click);
 }
@@ -294,7 +294,7 @@ mod win {
         Some(path)
     }
 
-    pub fn show(toast: Toast, on_click: impl Fn(ToastClick) + Send + 'static) {
+    pub fn show(toast: Toast, on_click: impl Fn(ToastClick) + Send + Sync + 'static) {
         // WinRT-Aufrufe und Rendern des Logos nicht im UI-Thread
         std::thread::spawn(move || {
             if let Err(e) = show_now(&toast, on_click) {
@@ -303,7 +303,10 @@ mod win {
         });
     }
 
-    pub fn show_simple(toast: super::SimpleToast, on_click: impl Fn(ToastClick) + Send + 'static) {
+    pub fn show_simple(
+        toast: super::SimpleToast,
+        on_click: impl Fn(ToastClick) + Send + Sync + 'static,
+    ) {
         std::thread::spawn(move || {
             // Avatar statt App-Icon: hier hat ein Mensch etwas getan
             let logo = data_dir()
@@ -318,7 +321,7 @@ mod win {
 
     fn show_now(
         toast: &Toast,
-        on_click: impl Fn(ToastClick) + Send + 'static,
+        on_click: impl Fn(ToastClick) + Send + Sync + 'static,
     ) -> windows::core::Result<()> {
         let logo = data_dir()
             .and_then(|d| crate::claude_toast_art::toast_logo(&d.join("toast"), toast.kind));
@@ -327,7 +330,7 @@ mod win {
 
     fn show_xml(
         text: &str,
-        on_click: impl Fn(ToastClick) + Send + 'static,
+        on_click: impl Fn(ToastClick) + Send + Sync + 'static,
     ) -> windows::core::Result<()> {
         let xml = XmlDocument::new()?;
         xml.LoadXml(&HSTRING::from(text))?;
@@ -339,7 +342,7 @@ mod win {
                     .as_ref()
                     .and_then(|a| a.cast::<ToastActivatedEventArgs>().ok())
                     .and_then(|a| a.Arguments().ok())
-                    .map(|s| s.to_string())
+                    .map(|s| s.to_string_lossy())
                     .unwrap_or_default();
                 on_click(click_of(&action));
                 Ok(())

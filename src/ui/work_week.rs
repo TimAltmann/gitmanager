@@ -1,16 +1,57 @@
 //! Arbeitswoche: Wochenstreifen, Tagesjournal und weitere Zeiten für das gewählte Ticket.
-use crate::claude_sessions::Provider;
+use crate::claude_live::{LiveSession, TERMINAL_FOCUS};
+use crate::claude_sessions::{Provider, SessionEntry};
 use crate::config::AppConfig;
 use crate::i18n::{count_text, tr, tr_fmt, Language};
+use crate::ui::claude_sessions::ClaudeSessionActions;
 use crate::ui::icons::{ICON_CHEVRON_DOWN, ICON_GIT_BRANCH};
 use crate::ui::theme::{mr_palette, MrPalette};
 use crate::ui::widgets::icon_image;
 use crate::work_week::{Entry, Journal};
 use chrono::{Datelike, Days, NaiveDate, Timelike};
 use egui::{
-    pos2, vec2, Align2, Color32, FontId, Rect, RichText, Sense, Stroke, Ui, WidgetInfo, WidgetType,
+    pos2, vec2, Align2, Color32, FontId, Rect, RichText, Role, Sense, Stroke, Ui, WidgetInfo,
 };
 use std::collections::{HashMap, HashSet};
+
+pub enum SessionTarget<'a> {
+    Resume(&'a SessionEntry),
+    Open(&'a LiveSession),
+}
+
+impl SessionTarget<'_> {
+    fn button(self, ui: &mut Ui, lang: Language, actions: &mut ClaudeSessionActions) {
+        match self {
+            Self::Resume(entry) => {
+                let session = &entry.session;
+                let provider = Provider::from_key(&session.id);
+                if ui
+                    .button(tr(lang, "claude_resume"))
+                    .on_hover_text(tr_fmt(
+                        lang,
+                        "claude_resume_tt",
+                        &[session.resume_dir(), provider.label()],
+                    ))
+                    .clicked()
+                {
+                    actions.resume = Some(entry.clone());
+                }
+            }
+            Self::Open(live) if TERMINAL_FOCUS => {
+                if ui
+                    .button(tr(lang, "week_focus"))
+                    .on_hover_text(tr(lang, "claude_focus_tt"))
+                    .clicked()
+                {
+                    actions.focus_session(live);
+                }
+            }
+            Self::Open(_) => {
+                ui.weak(tr(lang, "codex_open"));
+            }
+        }
+    }
+}
 
 pub struct View {
     journal: Journal,
@@ -239,7 +280,7 @@ impl View {
                     .rotate(angle, vec2(0.5, 0.5));
                 let label = tr(lang, key);
                 let resp = ui.add(egui::Button::image(image).min_size(vec2(28., 26.)));
-                resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &label));
+                resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
                 if resp.on_hover_text(label).clicked() {
                     let delta = if prev { -7 } else { 7 };
                     self.select(self.selected + chrono::Duration::days(delta));
@@ -274,7 +315,14 @@ impl View {
         });
     }
 
-    pub fn show(&mut self, ui: &mut Ui, config: &AppConfig, loading: bool) {
+    pub fn show<'a>(
+        &mut self,
+        ui: &mut Ui,
+        config: &AppConfig,
+        loading: bool,
+        resolve: impl Fn(&str) -> Option<SessionTarget<'a>>,
+    ) -> ClaudeSessionActions {
+        let mut actions = ClaudeSessionActions::default();
         let lang = config.language;
         let p = mr_palette(&config.theme, ui.visuals());
         self.navigation(ui, lang, loading);
@@ -339,9 +387,16 @@ impl View {
                     });
                     return;
                 }
+                let is_selected = |e: &Entry| selected.is_some_and(|s| s.id == e.id);
+                let mut show_row = |ui: &mut Ui, entry: &Entry| {
+                    row(ui, entry, is_selected(entry), &p, |ui| {
+                        if let Some(target) = resolve(&entry.id) {
+                            target.button(ui, lang, &mut actions);
+                        }
+                    })
+                };
                 for group in groups(entries) {
                     let first = group[0];
-                    let is_selected = |e: &Entry| selected.is_some_and(|s| s.id == e.id);
                     if let Some(ticket) = first.ticket.as_deref().filter(|_| group.len() > 1) {
                         let expanded = self.expanded.contains(ticket);
                         let active = group.iter().any(|e| is_selected(e));
@@ -354,13 +409,13 @@ impl View {
                         if expanded {
                             ui.indent(ticket, |ui| {
                                 for entry in group {
-                                    if row(ui, entry, is_selected(entry), &p) {
+                                    if show_row(ui, entry) {
                                         clicked = Some((day, entry.id.clone()));
                                     }
                                 }
                             });
                         }
-                    } else if row(ui, first, is_selected(first), &p) {
+                    } else if show_row(ui, first) {
                         clicked = Some((day, first.id.clone()));
                     }
                     ui.add_space(5.);
@@ -405,6 +460,7 @@ impl View {
                 self.expanded.insert(ticket);
             }
         }
+        actions
     }
 
     fn day_card(
@@ -425,7 +481,7 @@ impl View {
             date(day, lang),
             count(lang, entries.len())
         );
-        resp.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, selected, &label));
+        resp.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, &label));
         let paint = ui.painter();
         let text = format!("{}  {:02}", weekday_short(day, lang), day.day());
         paint.text(
@@ -511,7 +567,9 @@ fn group_header(
     let sessions = count(lang, group.len());
     let duration = duration_text(total(group));
     let label = format!("{ticket} · {sessions} · {duration}");
-    resp.widget_info(|| WidgetInfo::selected(WidgetType::CollapsingHeader, true, expanded, &label));
+    resp.widget_info(|| WidgetInfo::labeled(Role::DisclosureTriangle, true, &label));
+    ui.ctx()
+        .accesskit_node_builder(resp.id, |node| node.set_expanded(expanded));
     if ui.is_rect_visible(r) {
         let y = r.center().y;
         let angle = if expanded {
@@ -554,7 +612,13 @@ fn group_header(
         .clicked()
 }
 
-fn row(ui: &mut Ui, e: &Entry, selected: bool, p: &MrPalette) -> bool {
+fn row(
+    ui: &mut Ui,
+    e: &Entry,
+    selected: bool,
+    p: &MrPalette,
+    action: impl FnOnce(&mut Ui),
+) -> bool {
     let accent = color(e, p);
     let (r, resp) = card(ui, vec2(ui.available_width(), 64.), selected, accent, p);
     let provider = Provider::from_key(&e.id);
@@ -566,8 +630,11 @@ fn row(ui: &mut Ui, e: &Entry, selected: bool, p: &MrPalette) -> bool {
         e.repo,
         provider.label()
     );
-    resp.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, selected, &label));
+    resp.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, &label));
     if ui.is_rect_visible(r) {
+        // Die Innenbereiche dürfen den Cursor der Liste nicht zurück auf
+        // die Unterkante des Anbieterlabels setzen.
+        let ui = &mut ui.new_child(egui::UiBuilder::new().id_salt(&e.id).max_rect(r));
         let paint = ui.painter();
         let y = r.center().y;
         paint.text(
@@ -590,7 +657,7 @@ fn row(ui: &mut Ui, e: &Entry, selected: bool, p: &MrPalette) -> bool {
             1.,
             accent,
         );
-        let right = r.right() - 115.;
+        let right = r.right() - 198.;
         let area = Rect::from_min_max(pos2(x + 12., y - 22.), pos2(right, y + 22.));
         ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
             ui.style_mut().interaction.selectable_labels = false;
@@ -642,12 +709,15 @@ fn row(ui: &mut Ui, e: &Entry, selected: bool, p: &MrPalette) -> bool {
             ui.style_mut().interaction.selectable_labels = false;
             crate::ui::claude_sessions::provider_label(ui, provider);
         });
-        icon_image(ICON_CHEVRON_DOWN, 13., p.text2)
-            .rotate(-std::f32::consts::FRAC_PI_2, vec2(0.5, 0.5))
-            .paint_at(
-                ui,
-                Rect::from_center_size(pos2(r.right() - 15., y), vec2(13., 13.)),
-            );
+        let area = Rect::from_center_size(pos2(r.right() - 58., y), vec2(92., 26.));
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(area)
+                .layout(egui::Layout::centered_and_justified(
+                    egui::Direction::TopDown,
+                )),
+            action,
+        );
     }
     resp.on_hover_text(format!(
         "{}\n{}  {}",
@@ -680,6 +750,18 @@ mod tests {
     }
 
     fn click(view: &mut View, label: &str) {
+        assert_eq!(
+            click_with(view, label, |_| None),
+            ClaudeSessionActions::default()
+        );
+    }
+
+    fn click_with<'a>(
+        view: &mut View,
+        label: &str,
+        resolve: impl Fn(&str) -> Option<SessionTarget<'a>>,
+    ) -> ClaudeSessionActions {
+        let mut actions = ClaudeSessionActions::default();
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         egui_extras::install_image_loaders(&ctx);
@@ -705,7 +787,10 @@ mod tests {
                     });
                 }
             }
-            let output = ctx.run_ui(input, |ui| view.show(ui, &config, false));
+            let mut output = ctx.run_ui(input, |ui| {
+                actions = view.show(ui, &config, false, &resolve);
+            });
+            output.textures_delta.clear();
             assert!(
                 output
                     .platform_output
@@ -716,6 +801,27 @@ mod tests {
                     .all(|b| b.x1 <= 921.0),
                 "Widget ragt rechts aus dem Fenster"
             );
+            let mut rows = output
+                .platform_output
+                .accesskit_update
+                .iter()
+                .flat_map(|u| &u.nodes)
+                .filter(|(_, node)| {
+                    node.label()
+                        .is_some_and(|s| s.contains("–") && s.contains("  ABC-1 "))
+                })
+                .filter_map(|(_, node)| node.bounds())
+                .collect::<Vec<_>>();
+            rows.sort_by(|a, b| a.y0.total_cmp(&b.y0));
+            if label == "Fortsetzen" {
+                assert_eq!(rows.len(), 2);
+            }
+            for pair in rows.windows(2) {
+                assert!(
+                    pair[0].y1 < pair[1].y0,
+                    "Session-Karten überlappen: {pair:?}"
+                );
+            }
             target = output
                 .platform_output
                 .accesskit_update
@@ -724,8 +830,49 @@ mod tests {
                 .find(|(_, n)| n.label().or(n.value()).is_some_and(|s| s.contains(label)))
                 .and_then(|(_, n)| n.bounds())
                 .map(|r| pos2(((r.x0 + r.x1) * 0.5) as f32, ((r.y0 + r.y1) * 0.5) as f32));
-            output.drop_without_applying_deltas();
         }
+        actions
+    }
+
+    #[test]
+    fn resume_button_keeps_day_and_row_selection() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        let mut view = View::new(Journal {
+            today,
+            days: [(
+                today,
+                vec![
+                    entry(today, 8, "one", "ABC-1"),
+                    entry(today, 9, "codex:two", "ABC-1"),
+                ],
+            )]
+            .into(),
+            unreadable: 0,
+            invalid_pattern: false,
+        });
+        view.expanded.insert("ABC-1".into());
+        view.session = Some("one".into());
+        let history = SessionEntry {
+            session: crate::claude_sessions::AiSession {
+                id: "codex:two".into(),
+                title: "Test".into(),
+                cwd: "/start".into(),
+                work_dirs: vec!["/repo".into()],
+                git_branch: None,
+                last_activity: 1,
+                last_prompt: None,
+                rollout: None,
+            },
+            repo_path: "/repo".into(),
+            repo_name: "repo".into(),
+            is_worktree: true,
+        };
+        let actions = click_with(&mut view, "Fortsetzen", |id| {
+            (id == history.session.id).then_some(SessionTarget::Resume(&history))
+        });
+        assert_eq!(actions.resume, Some(history));
+        assert_eq!(view.session.as_deref(), Some("one"));
+        assert!(view.expanded.contains("ABC-1"));
     }
 
     #[test]

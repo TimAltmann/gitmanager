@@ -26,6 +26,7 @@ use crate::ui::claude_sessions::{
     show_claude_sessions, ClaudeSessionActions, SessionFilters, ViewData,
 };
 use crate::ui::new_claude_session::{show_new_session_contents, DialogOutcome, NewSessionDialog};
+use crate::ui::work_week::SessionTarget;
 use egui::Ui;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -161,6 +162,8 @@ struct LivePoll {
 /// Zustand der Ansicht (nicht gespeichert).
 pub(super) struct ClaudeViewState {
     pub(super) scan: SessionScan,
+    /// Position im aktuellen Scan für Arbeitswoche und Session-Zähler.
+    entry_by_id: HashMap<String, usize>,
     pub(super) scanning: bool,
     /// Laufende Verzeichnisprüfung vor dem ersten automatischen Scan.
     dir_probe: Option<Receiver<bool>>,
@@ -220,6 +223,7 @@ impl ClaudeViewState {
         let (preview_tx, preview_rx) = mpsc::channel();
         Self {
             scan: SessionScan::default(),
+            entry_by_id: HashMap::new(),
             scanning: false,
             dir_probe: None,
             scanned_once: false,
@@ -258,17 +262,19 @@ impl ClaudeViewState {
 
     /// Sessions in Repos plus offene außerhalb davon (für den Umschalter).
     pub(super) fn session_count(&self) -> usize {
-        let in_repos: HashSet<&str> = self
-            .scan
-            .entries
-            .iter()
-            .map(|e| e.session.id.as_str())
-            .collect();
         let extra = self
             .live_sessions()
-            .filter(|l| !in_repos.contains(l.session_id.as_str()))
+            .filter(|l| !self.entry_by_id.contains_key(&l.session_id))
             .count();
         self.scan.entries.len() + extra
+    }
+
+    pub(super) fn session_target(&self, id: &str) -> Option<SessionTarget<'_>> {
+        if let Some(live) = self.live_sessions().find(|live| live.session_id == id) {
+            return Some(SessionTarget::Open(live));
+        }
+        let index = *self.entry_by_id.get(id)?;
+        Some(SessionTarget::Resume(&self.scan.entries[index]))
     }
 
     pub(super) fn live_sessions(&self) -> impl Iterator<Item = &LiveSession> {
@@ -374,6 +380,12 @@ impl MyApp {
             }
         }
         self.claude.targets = Arc::new(Targets::from_scan(&scan));
+        self.claude.entry_by_id = scan
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| (entry.session.id.clone(), index))
+            .collect();
         self.claude.scan = scan;
         self.work_week.invalidate();
         self.claude.live_backoff_until = None;
@@ -838,7 +850,7 @@ impl MyApp {
             "new_session_label",
             &[dialog.provider.label()],
         ))
-        .id(egui::Id::new((
+        .id(egui::Id::unique((
             "new_session_dialog",
             dialog.provider.agent_id(),
         )))
@@ -879,16 +891,7 @@ impl MyApp {
         });
     }
 
-    /// Vorlagedateien aus den Einstellungen in `dir` anlegen, soweit sie
-    /// dort fehlen; Rückgabe = Zusatz für die Statusmeldung.
-    pub(super) fn apply_folder_files(&mut self, dir: &std::path::Path) -> Option<String> {
-        if self.config.folder_files.is_empty() {
-            return None;
-        }
-        let res = crate::config::write_folder_files(&self.config.folder_files, dir);
-        self.folder_files_message(res)
-    }
-
+    /// Zusatz für die Statusmeldung, wenn der Worker Vorlagen angelegt hat oder Fehler meldet.
     pub(super) fn folder_files_message(
         &self,
         res: crate::config::FolderFilesResult,
@@ -1003,21 +1006,33 @@ mod tests {
     fn new_claude_session_writes_folder_files_if_missing() {
         let mut app = test_app();
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(
-            app.apply_folder_files(dir.path()),
-            None,
-            "ohne Einstellung nichts"
-        );
+        assert_eq!(app.folder_files_message(Default::default()), None);
         app.config.folder_files = vec![crate::config::FolderFile {
             path: "dev_config.xml".to_string(),
             content: "<vorlage/>".to_string(),
         }];
-        assert!(app.apply_folder_files(dir.path()).is_some());
+        let claude = app
+            .config
+            .agents
+            .iter()
+            .find(|a| a.id == "claude")
+            .unwrap()
+            .clone();
+        let mut start = || {
+            app.start_new_session(claude.clone(), dir.path().to_path_buf());
+            let ScanResult::SessionReady { files, .. } =
+                app.scan_rx.recv_timeout(Duration::from_secs(5)).unwrap()
+            else {
+                panic!("Session fehlt")
+            };
+            app.folder_files_message(files)
+        };
+        assert!(start().is_some());
         assert_eq!(
             std::fs::read_to_string(dir.path().join("dev_config.xml")).unwrap(),
             "<vorlage/>"
         );
-        assert_eq!(app.apply_folder_files(dir.path()), None, "schon vorhanden");
+        assert_eq!(start(), None, "schon vorhanden");
     }
 
     #[test]
@@ -1176,6 +1191,33 @@ mod tests {
         ];
         assert_eq!(app.claude.session_count(), 4);
         assert_eq!(app.claude.waiting_count(), 1);
+    }
+
+    #[test]
+    fn week_uses_live_target_or_latest_scan_and_ignores_stale_rows() {
+        let mut app = test_app();
+        let mut session = entry("codex:b");
+        session.session.work_dirs = vec![r"C:\updated".into()];
+        app.apply_claude_result(SessionScan {
+            entries: vec![entry("a"), session.clone()],
+            ..Default::default()
+        });
+        assert!(
+            matches!(app.claude.session_target("codex:b"), Some(SessionTarget::Resume(e)) if e == &session)
+        );
+        app.claude.live.push(live("a", LiveStatus::Busy));
+        Arc::get_mut(&mut app.claude.codex)
+            .unwrap()
+            .live
+            .push(live("codex:b", LiveStatus::Open));
+        for id in ["a", "codex:b"] {
+            assert!(
+                matches!(app.claude.session_target(id), Some(SessionTarget::Open(l)) if l.session_id == id)
+            );
+        }
+        app.claude.live.clear();
+        app.apply_claude_result(SessionScan::default());
+        assert!(app.claude.session_target("a").is_none());
     }
 
     #[test]

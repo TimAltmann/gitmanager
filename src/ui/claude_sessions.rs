@@ -1,7 +1,7 @@
 //! Ansicht „AI Sessions“: oben die offenen Sessions mit Live-Status,
 //! darunter alle übrigen in einer Liste, neueste zuerst.
 
-use crate::claude_live::{open_matches_search, LiveStatus, OpenSession};
+use crate::claude_live::{open_matches_search, LiveSession, LiveStatus, OpenSession};
 use crate::claude_preview::{PreviewItem, PreviewRole};
 use crate::claude_sessions::{session_matches_search, Provider, SessionEntry};
 use crate::config::AppConfig;
@@ -51,6 +51,15 @@ pub struct ClaudeSessionActions {
     pub toggle_favorite_solution: Option<(PathBuf, PathBuf)>,
 }
 
+impl ClaudeSessionActions {
+    pub(super) fn focus_session(&mut self, live: &LiveSession) {
+        match Provider::from_key(&live.session_id) {
+            Provider::Claude => self.focus = Some(live.pid),
+            Provider::Codex => self.focus_codex = Some(live.session_id.clone()),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct SessionFilters {
     provider: Option<Provider>,
@@ -64,6 +73,9 @@ impl SessionFilters {
         history: &mut Vec<&SessionEntry>,
         favorites: &[String],
     ) {
+        if self.provider.is_none() && !self.favorites_only {
+            return;
+        }
         let matches = |id: &String| {
             self.provider.is_none_or(|p| p == Provider::from_key(id))
                 && (!self.favorites_only || favorites.contains(id))
@@ -82,18 +94,22 @@ pub fn visible_lists<'a>(
     query: &str,
     favorites: &[String],
 ) -> (Vec<&'a OpenSession>, Vec<&'a SessionEntry>) {
+    let query = query.trim();
     let open_ids: HashSet<&str> = open.iter().map(|o| o.live.session_id.as_str()).collect();
     let open_hits = open
         .iter()
-        .filter(|o| open_matches_search(o, query))
+        .filter(|o| query.is_empty() || open_matches_search(o, query))
         .collect();
     let mut rest: Vec<&SessionEntry> = entries
         .iter()
         .filter(|e| !open_ids.contains(e.session.id.as_str()))
-        .filter(|e| session_matches_search(e, query))
+        .filter(|e| query.is_empty() || session_matches_search(e, query))
         .collect();
     // Stabil: Favoriten nach vorn, Reihenfolge sonst unverändert
-    rest.sort_by_key(|e| !favorites.contains(&e.session.id));
+    if !favorites.is_empty() {
+        let favorites: HashSet<_> = favorites.iter().collect();
+        rest.sort_by_key(|e| !favorites.contains(&e.session.id));
+    }
     (open_hits, rest)
 }
 
@@ -340,12 +356,12 @@ fn session_title(ui: &mut Ui, title: &str, id: &str, actions: &mut ClaudeSession
 
 /// Id der Klickfläche einer Session-Karte.
 pub(crate) fn card_id(entry: &SessionEntry) -> egui::Id {
-    egui::Id::new(("claude_card", &entry.session.cwd, &entry.session.id))
+    egui::Id::unique(("claude_card", &entry.session.cwd, &entry.session.id))
 }
 
 /// Id der Klickfläche einer offenen Karte.
 pub(crate) fn open_card_id(o: &OpenSession) -> egui::Id {
-    egui::Id::new(("claude_open_card", o.live.pid, &o.live.session_id))
+    egui::Id::unique(("claude_open_card", o.live.pid, &o.live.session_id))
 }
 
 /// Karte im Stil der Repo-Karte. Die Klickfläche wird VOR dem Inhalt
@@ -470,7 +486,7 @@ fn preview_toggle(
         .tint(ui.visuals().text_color());
     let tip = tr(lang, tip);
     let resp = ui.add(egui::Button::image(image)).on_hover_text(&tip);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &tip));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &tip));
     hover_outline(ui, &resp);
     if resp.clicked() {
         actions.toggle_preview = Some(id.to_string());
@@ -508,7 +524,7 @@ fn favorite_star(
     let resp = ui
         .add(egui::Button::image(image).frame(false))
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
     let clicked = resp.on_hover_text(&label).clicked();
     if clicked {
         actions.toggle_favorite = Some(id.to_string());
@@ -743,7 +759,7 @@ fn open_buttons(
         let resp = ui
             .add(egui::Button::image(crate::ui::icons::ide_image(ide, 18.0)))
             .on_hover_text(&tooltip);
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &tooltip));
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &tooltip));
         hover_outline(ui, &resp);
         let popup_id = Popup::default_response_id(&resp);
         // Im Frame des Klicks ist das Popup noch nicht offen (es öffnet
@@ -908,7 +924,7 @@ fn sln_menu_ui(
                         .add(egui::Button::image(star).frame(false))
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
                     star.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label)
+                        egui::WidgetInfo::labeled(egui::Role::Button, true, &label)
                     });
                     if star.on_hover_text(&label).clicked() {
                         actions.toggle_favorite_solution =
@@ -1001,10 +1017,7 @@ fn show_open_card(
             actions.toggle_preview = Some(o.live.session_id.clone());
             return;
         }
-        match provider {
-            Provider::Claude => actions.focus = Some(o.live.pid),
-            Provider::Codex => actions.focus_codex = Some(o.live.session_id.clone()),
-        }
+        actions.focus_session(&o.live);
     }
 }
 

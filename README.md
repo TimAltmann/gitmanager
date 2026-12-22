@@ -1,34 +1,48 @@
 # GitManager
 
-> Lightweight Git repository manager for Windows — written in Rust, ships as a single portable `.exe` (~15 MB, no installer). Keeps the overview over many repos, clones and worktrees, and shows your GitLab merge requests next to them.
+> Manage repositories and worktrees, review GitLab merge requests, and pick up Claude Code and Codex sessions by ticket or day. GitManager runs on Windows as a single portable executable (~15 MB).
 
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
-![Rust](https://img.shields.io/badge/rust-1.75%2B-orange.svg)
+![Rust](https://img.shields.io/badge/rust-stable-orange.svg)
 ![Platform: Windows](https://img.shields.io/badge/platform-Windows-blue.svg)
 [![Build](https://img.shields.io/github/actions/workflow/status/TimAltmann/gitmanager/ci.yml?branch=main&label=build)](https://github.com/TimAltmann/gitmanager/actions)
 
-**Language / Sprache:** the app supports **English and German** (switch in the top bar or `Settings → Language`, see [Language Settings](#-language-settings)). This README is in English.
+[AI sessions and work week](#ai-sessions-and-work-week) · [Download](#-download--installation) · [Merge requests](#-merge-requests) · [Configuration](#-configuration)
+
+GitManager supports **English and German**. Switch languages in the top bar or under **Settings → Language**.
 
 ## 🎬 Demo
 
-![Repository list](assets/media/repo-list.png)
-*Repository list: favorites pinned on top, branch and solution dropdowns, status chips (clean / changed / conflict, ↑ unpushed, ↓ behind with one-click fast-forward, the checked-out merge request with approvals and pipeline), the last commit, and one-click buttons for Explorer, shell, IDE and AI agents.*
+![Repository list with favorites, branch controls and GitLab status](assets/media/repo-list.png)
 
-**Branches & favorites** — search, switch, the `Stash & Switch` / `Force Discard` dialog when a repo has changes, and pinning a repo as favorite ([MP4](assets/media/demo-repos.mp4)):
+Pin a repository, [search its branches](assets/media/repo-branch-search.png) or open it in your IDE. The status chips show local changes, incoming and outgoing commits, and the merge request checked out in each folder.
 
-![Searching and switching branches](assets/media/demo-repos.gif)
+**[AI sessions and work week](#ai-sessions-and-work-week)** · [Watch the MP4](assets/media/demo-work-week.mp4)
 
-**Merge Requests** — approvals, filter chips, search, checkout menu and merged MRs ([MP4](assets/media/demo-merge-requests.mp4)):
+Preview a conversation, expand a ticket and find the **Resume** button for the session you want.
 
-![Merge Requests view](assets/media/demo-merge-requests.gif)
+![Preview a session and find its ticket in Work week](assets/media/demo-work-week.gif)
 
-| | |
+<details>
+<summary>Watch branch switching, favorites and merge requests</summary>
+
+**Branches and favorites** · [Watch the MP4](assets/media/demo-repos.mp4)
+
+![Search for a branch, review the local changes dialog and pin a favorite](assets/media/demo-repos.gif)
+
+**Merge requests** · [Watch the MP4](assets/media/demo-merge-requests.mp4)
+
+![Filter merge requests, inspect checkout options and browse merged work](assets/media/demo-merge-requests.gif)
+
+</details>
+
+| Browse and clean up | Review and check out |
 |---|---|
-| ![Card menu](assets/media/repo-card-menu.png)<br>*`⋯` menu of a worktree card: other IDEs, profile, copy path/branch, open in browser, remove worktree* | ![Clean up](assets/media/cleanup.png)<br>*`Clean up …`: worktrees with a merged MR or a deleted remote branch, local branches whose upstream is gone* |
-| ![Merge Requests](assets/media/merge-requests.png)<br>*My merge requests and those from others* | ![Checkout menu](assets/media/mr-checkout.png)<br>*Checkout into a worktree, a new clone or an existing clone* |
-| ![Merged merge requests](assets/media/mr-merged.png)<br>*Merged MRs of the last 7/30/90 days* | ![Settings → Merge Requests](assets/media/settings-merge-requests.png)<br>*`Settings → Merge Requests`: glab, token, repositories* |
+| ![Worktree menu](assets/media/repo-card-menu.png)<br>*Copy the path or branch, change the profile or remove a worktree.* | ![Merge Requests](assets/media/merge-requests.png)<br>*Review your own merge requests and those from others.* |
+| ![Clean up](assets/media/cleanup.png)<br>*Find worktrees from merged requests and branches whose upstream is gone.* | ![Checkout menu](assets/media/mr-checkout.png)<br>*Check out a branch in a worktree, a new clone or an existing clone.* |
+| ![Merged merge requests](assets/media/mr-merged.png)<br>*Browse work merged in the last 7, 30 or 90 days.* | ![Settings → Merge Requests](assets/media/settings-merge-requests.png)<br>*Check glab access and choose repositories.* |
 
-> All screenshots and videos use invented demo data (`gitlab.example.com`, `acme/*` projects, fictional people). They are recorded with the Linux build in Docker (see [Screenshots & videos](#screenshots--videos)), so paths look like `/home/demo/Code/…` — on Windows you see `C:\…` and the Windows title bar. The tray popup is Windows-only and therefore not shown.
+> All [recordings](#screenshots--videos) use fictional repositories, people, prompts and GitLab responses. The Linux build runs in an offline Docker container, so paths start with `/home/demo/Code/`. The tray popup and terminal focus require Windows.
 
 ---
 
@@ -39,7 +53,7 @@
 ### Option 1 — GitHub Releases (recommended)
 
 1. Go to **Releases** → https://github.com/TimAltmann/gitmanager/releases
-2. Download `gitmanager.exe` (or `gitmanager-msvc.exe` for MSVC build)
+2. Download `gitmanager-v<version>-windows-gnu.exe` from the release assets.
 3. Double-click to run — portable, no installer, no admin rights.
 
 > CI builds also publish the `.exe` as a workflow artifact on every push to `main` (see `Actions → CI → Artifacts`).
@@ -83,20 +97,20 @@ After building: double-click `gitmanager.exe`. On first launch go to `⚙ Settin
 
 | Area | What it does |
 |------|--------------|
-| **🔍 Fast scan** | Scans configurable root paths (1–10 depth) for Git repos. `WalkDir + rayon` → ~500 repos in <1s. |
+| **🔍 Fast scan** | Scans configured root folders in parallel. Set the search depth from 1 to 10. |
 | **🌿 Branch management** | Dropdown with search + `↻` refresh (local + remote `origin/*`). `git fetch --all` via button. Switch only when clean; if dirty: dialog `Stash & Switch` / `Force Discard`; if in merge/rebase: error only. Switching to a remote branch fast-forwards a local branch that is behind and never resets one with own commits. |
 | **🔎 Search & worktrees** | Search field above the list (`Ctrl+F`, `Esc` clears) filters by name, branch, path and — for worktrees — the main repository; several words must all match. The list is split into *Repositories* and *Worktrees* (linked worktrees, labelled *worktree of {repo}*), both collapsible. `+ New worktree` (toolbar, or `⋯ → New worktree …` on a repository card) creates a worktree from an existing local or remote branch (`origin/x` → local `x` with upstream) or from a new branch based on any branch; branches already checked out in a worktree are greyed out. The folder is suggested as `{default folder}\{repo}-{branch}` — default folder in `Settings → General → Default folder for new worktrees`, empty = next to the repository — and can be edited or picked with `Browse …`. |
 | **🔄 Fetch & behind indicator** | Background fetch of all repos every 10 min (`Settings → General → Auto-fetch interval`, 0 = off); worktrees of the same repository are fetched once. The `↓n` chip on the card shows *n commit(s) behind*. SSH uses the ssh-agent / Pageant or your keys in `%USERPROFILE%\.ssh`, HTTPS the Git credential manager; if that fails, the system `git` takes over. |
-| **🔀 Merge Requests** | Second view next to the repo list (switch in the top bar, badge = reviews waiting for you): *My merge requests* (most approvals first, open or merged) and *From others* (chips `Reviewer` / `Mentioned` / `All open`) with approval bar, pipeline (click opens it in the browser), threads and review state, plus a search per column. Data comes from the GitLab CLI `glab`. Check out a MR branch into a new worktree, a new clone or an existing clone, then open an agent, shell, Explorer or IDE. See [Merge Requests](#-merge-requests). |
+| **🔀 Merge Requests** | The badge counts reviews waiting for you. The view separates *My merge requests* (most approvals first, open or merged) and *From others* (chips `Reviewer` / `Mentioned` / `All open`) with approval bar, pipeline (click opens it in the browser), threads and review state, plus a search per column. Data comes from the GitLab CLI `glab`. Check out an MR branch into a new worktree, a new clone or an existing clone, then open an agent, shell, Explorer or IDE. See [Merge Requests](#-merge-requests). |
 | **🖥 Tray popup** | Left-click the tray icon: compact popup with your repos (most recently used first, `Settings → Tray Icons → Max repos`), branch dropdown with filter, fetch button and the IDE / agent / shell / Explorer icons. Footer: `Main window` · `Merge Requests` (with badge) · `Quit`. Icon order and visibility in `Settings → Tray Icons`, tray icon for dark or light taskbars, optional `Minimize to tray on close`. |
 | **🏷 Repo card & status chips** | Each card shows ☆ favorite, name (*worktree of {repo}* for linked worktrees), branch and solution dropdowns, then status chips: `✓ clean` / `• n changed` (staged, unstaged, untracked — respects `.gitignore`) / `Conflict` / `Merge in progress` (also rebase, cherry-pick, revert), `↑n` unpushed commits, `↓n` behind (click = fast-forward), the merge request checked out in this folder (`!iid · approvals · pipeline`, click jumps to it in the Merge Requests view) and separate tags for open Claude and Codex sessions: `{agent} waiting` (needs your answer), `{agent} working`, `{agent} ready` (turn finished) or `{agent} open` (no status yet, or the turn was aborted); on Windows a click brings the session's terminal to the front. Below: subject, author and age of the last commit. |
 | **⬇ Pull (fast-forward only)** | Click the `↓n` chip: fetches the upstream and fast-forwards the branch when the working tree is clean and there are no own commits. Otherwise nothing is changed and a message says why (*local changes – commit or stash first*, *branch has diverged (↑a ↓b)*, *no upstream branch configured*). Never merges, rebases or resets. |
 | **🧹 Clean up & remove worktree** | `⋯ → Remove worktree …` on a worktree card: a clean worktree is removed after a confirmation; uncommitted changes or unpushed commits are listed and need `Remove anyway`. `Delete local branch` is only offered when the branch is fully pushed or merged into the default branch; branches whose MR was merged (e.g. squash merges) are recognised by `Clean up …`. `Clean up …` in the toolbar runs `fetch --prune` and lists worktrees whose MR was merged (the local branch tip is part of the merged MR) or whose remote branch was deleted, plus local branches whose upstream is gone — each with reason and checkbox; dirty or unpushed entries and worktrees with an open MR or an open Claude or Codex session are pre-deselected and marked (`Remove worktree …` warns as well); results per entry. |
 | **⭐ Favorites** | ☆/★ on repo and worktree cards and on AI session cards. Favorites are pinned to the top of their section (*Repositories*, *Worktrees*, sessions) and keep the chosen sort order among themselves. Stored in `config.json` (`favorite_repos`, `favorite_sessions`). |
 | **📄 Project files** | Per-repo solution/project files (e.g. `.sln` for .NET, `Cargo.toml` for Rust) — dropdown with search, depth 3, cap 20, per-repo profile override possible. |
-| **🚀 Open in IDE** | One-click open via official brand icons: **Visual Studio** (`devenv` via `vswhere`), **VS Code** (`code`), **Rider** (`rider`). The card shows one IDE (the profile's default, or the one last picked); the others are in the card's `⋯` menu under *Open in*. Fully configurable per language profile (`program` + `args` with `{file}` `{dir}` `{repo}` placeholders). |
-| **AI Sessions** | Select Claude Code, Codex or both in the AI agent menu to show **New Claude session** and **New Codex session** in the repository toolbar. Both use the default folder and file templates from Settings and launch with the selected agent’s terminal profile. Search Claude Code and Codex sessions in your repositories and worktrees. Enable **Full paths** in the AI Sessions toolbar to show repository and worktree paths on open and history cards. Repository cards show separate clickable status tags for Claude and Codex. Filter by provider or favorites, click a title to preview messages, or resume in the original folder with the matching agent profile. Claude Code reports live status and supports terminal focus. Codex appears under Open while its writer lock is held, even when the working folder is outside a repository, such as the parent folder of your worktrees. GitManager reads task events for activity and blocking `request_user_input` questions. Codex does not write command or patch approval requests to its rollout, so a Codex session waiting for an approval shows as *working*. Codex live status needs Windows or Linux; elsewhere Codex sessions appear only in history. Click an open session card to bring its terminal forward (Windows; on other platforms the click opens the preview), or the arrow to preview it. For Codex on Windows, GitManager focuses the terminal only when Windows Restart Manager identifies a single Codex process using the locked file and its PID and start time match. History only lists sessions associated with a known repository or worktree. Refresh to rescan `~/.claude/projects` and `~/.codex/sessions` (respects `CLAUDE_CONFIG_DIR` and `CODEX_HOME`). |
-| **Work week** | Browse weeks and pick a day to see Claude and Codex sessions for your repositories. Sessions with the same ticket on a given day are grouped across repositories and providers. Expand the ticket to see individual sessions and their durations. Each session spans its first to last recorded activity that day in local time, including breaks. The ticket total counts overlapping time once and excludes gaps between sessions. Select a row to jump to other days for the same ticket or session. **Sat / Sun** includes weekends. Under **Settings → Work week**, preview a ticket regex (default `\b[A-Z][A-Z0-9]+-\d+\b`). The first match in the session name takes priority over the branch; look-alikes of standards and versions such as `UTF-8`, `SHA-256`, `ISO-8601` or `GPT-4` are skipped. Without a match, the journal uses the session name. An empty pattern disables ticket detection. |
+| **🚀 Open in IDE** | One-click open via official brand icons: **Visual Studio** (`devenv` via `vswhere`), **VS Code** (`code`), **Rider** (`rider`). Each card shows as many IDEs as will fit, prioritizing the last selection or profile default. Find the remaining IDEs under `⋯ → Open in`. Fully configurable per language profile (`program` + `args` with `{file}` `{dir}` `{repo}` placeholders). |
+| **[AI Sessions](#ai-sessions-and-work-week)** | Find Claude Code and Codex sessions by repository, branch or prompt. Pin favorites, preview messages and resume a conversation. |
+| **[Work week](#work-week)** | Browse activity by day, expand tickets across repositories and resume individual sessions. |
 | **🤖 AI agents** | Launch any CLI agent in a terminal (`wt` → `powershell` → `cmd` auto-detected, `cmd /K` keeps window open). Presets: Claude, Codex, Gemini, Copilot, Cursor, Aider — add your own. |
 | **📂 Explorer** | Icon button (`explorer` / `xdg-open`). |
 | **🔧 Config dropdowns** | Per-profile XML `key=value` switching (`App.config` `<add key="Database" value="...">`) – define `file`, `key`, options in `Settings → Languages/Profiles`, shown as dropdown per repo row. |
@@ -106,6 +120,34 @@ After building: double-click `gitmanager.exe`. On first launch go to `⚙ Settin
 | **⏻ Autostart & updates** | Optional start with Windows (`Settings → General`, Registry Run key) and optional update check against GitHub Releases on startup (can be turned off for offline / corporate networks). |
 | **🌐 Languages** | App UI in **English** and **German** — switch in the top bar (`Language`) or `Settings → Language`. |
 | **🪶 Portable** | Single `.exe` ~15 MB (with icon + SVGs), no installer, config in `%APPDATA%\gitmanager\config\config.json` (atomic write, auto-migration from legacy `repomanager`). |
+
+---
+
+## AI sessions and work week
+
+Install the Claude Code or Codex CLI and check its command under **Settings → AI Agents**. Select one or both agents in the top bar to show **New Claude session** and **New Codex session** in the repository view.
+
+GitManager adds missing template files when you create a worktree or start a new session in a folder. Existing files are preserved. Resuming a session leaves those files untouched.
+
+![AI Sessions with a Claude Code conversation preview and Codex history](assets/media/ai-sessions.png)
+
+In **AI Sessions**, search by repository, path, branch, title or last prompt. Filter by provider, star a favorite or turn on **Full paths** to distinguish clones. Select a title to read the conversation preview.
+
+- **History** includes sessions associated with a scanned repository or worktree. **Refresh** rescans `~/.claude/projects` and `~/.codex/sessions`. GitManager respects `CLAUDE_CONFIG_DIR` and `CODEX_HOME`.
+- **Open** includes running sessions, even outside a repository. On Windows, select a card to bring its terminal forward or use the arrow to preview it. On other platforms, selecting the card opens the preview.
+- **Codex status** is available on Windows and Linux while the session file is locked. GitManager reads task events and questions from the local rollout. A pending command or patch approval may still appear as *working* because the rollout omits that request. On Windows, terminal focus requires one matching Codex process with a verified PID and start time.
+
+### Work week
+
+1. Choose a week and select a day. Enable **Sat / Sun** to include the weekend.
+2. Expand a ticket to see sessions from different repositories and providers. Select a row to find related activity on other days.
+3. Choose **Resume** on an individual session, including inside an expanded group. Claude Code uses its launch directory. Codex uses its most recent working directory and falls back to the launch directory. For a running session on Windows, **Show terminal** brings the existing window forward.
+
+![Work week showing three sessions for SHOP-128 with individual Resume buttons](assets/media/work-week.png)
+
+**How the total works.** Each session spans its first to last recorded activity that day in local time, including breaks. For `SHOP-128`, the first two sessions overlap from 09:45 to 10:30. Together they cover 09:00–11:00. The third adds 11:30–12:15, giving **2 h 45 min** for the ticket. The half-hour gap is excluded.
+
+**Ticket matching.** Preview your pattern in **Settings → Work week**. The default `\b[A-Z][A-Z0-9]+-\d+\b` checks the session title first, then the branch. GitManager skips look-alikes such as `UTF-8`, `SHA-256`, `ISO-8601` and `GPT-4`. Unmatched sessions keep their own titles. Clear the pattern to disable grouping.
 
 ---
 
@@ -160,19 +202,21 @@ The checkout button opens a menu — GitManager never switches a clone silently:
 The settings live in `config.json` under `merge_requests` (config v15):
 
 ```json
-"merge_requests": {
-  "glab_program": "glab",
-  "refresh_interval_min": 3,
-  "show_uninvolved_default": false,
-  "ignore_bot_approvals": true,
-  "approval_goal": 2,
-  "include_nonlocal": true,
-  "excluded_projects": ["gitlab.example.com/group/app"],
-  "extra_hosts": [],
-  "host_aliases": [{"from": "ssh.gitlab.example.com", "to": "gitlab.example.com"}],
-  "review_root": "C:\\Dev\\Reviews",
-  "after_checkout_default": "last_used",
-  "after_checkout_last": {"agent": "claude"}
+{
+  "merge_requests": {
+    "glab_program": "glab",
+    "refresh_interval_min": 3,
+    "show_uninvolved_default": false,
+    "ignore_bot_approvals": true,
+    "approval_goal": 2,
+    "include_nonlocal": true,
+    "excluded_projects": ["gitlab.example.com/group/app"],
+    "extra_hosts": [],
+    "host_aliases": [{"from": "ssh.gitlab.example.com", "to": "gitlab.example.com"}],
+    "review_root": "C:\\Dev\\Reviews",
+    "after_checkout_default": "last_used",
+    "after_checkout_last": {"agent": "claude"}
+  }
 }
 ```
 
@@ -220,9 +264,11 @@ Config lives at `%APPDATA%\gitmanager\config\config.json` (resolved via `directo
     }
   ],
   "agents": [
-    {"id":"claude","display_name":"Claude Code","program":"claude","args":[],"launch_mode":"Terminal"}
+    {"id":"claude","display_name":"Claude Code","program":"claude","args":[],"launch_mode":"terminal"},
+    {"id":"codex","display_name":"Codex (OpenAI)","program":"codex","args":[],"launch_mode":"terminal"}
   ],
-  "active_agent_ids": ["claude"],
+  "active_agent_ids": ["claude", "codex"],
+  "work_week_ticket_regex": "\\b[A-Z][A-Z0-9]+-\\d+\\b",
   "theme": "light",
   "terminal": {"preference":"auto","fallback":"cmd"},
   "auto_fetch_interval_min": 10,
@@ -274,6 +320,10 @@ src/
                 #   cleanup.rs, launch.rs (IDE/agent/shell/explorer), ide_discovery.rs
   scanner.rs    # WalkDir + rayon, scan_repos + scan_solutions_for_repo (depth 3, cap 20)
   gitlab/       # Merge Requests without UI: remotes/hosts, glab runner, GraphQL, model, service, checkout menu
+  claude_sessions.rs / codex_sessions.rs  # Session discovery and repository matching
+  claude_live.rs / codex_live.rs          # Running sessions and terminal focus
+  claude_preview.rs  # Conversation previews
+  work_week.rs  # Daily activity, ticket matching and session log cache
   cleanup.rs    # Clean-up candidates (merged MR, upstream gone) without UI
   app/          # MyApp parts: Merge Requests view wiring, checkout, settings workers; pull.rs (fast-forward),
                 #   remove_worktree.rs, cleanup.rs (dialog + workers), repo_badges.rs (MR chip per folder)
@@ -281,10 +331,11 @@ src/
   autostart.rs  # Windows autostart (Registry Run key)
   updater.rs    # Update check against GitHub Releases
   ui/
+    claude_sessions.rs / work_week.rs  # Session list, previews and weekly journal
     merge_requests.rs  # Merge Requests view (two columns, chips, checkout menu)
     settings/     # One file per settings tab (general, profiles, agents, icons, tray_icons, merge_requests)
     repo_list.rs  # Repo card: ☆ + name + branch combo (search+refresh) + solution combo, last commit, Explorer/shell/IDE/agent icons, ⋯ menu
-    repo_card_chips.rs  # Status chips (state, ↑/↓, MR, Claude), favorite star, ⋯ menu
+    repo_card_chips.rs  # Status chips (state, ↑/↓, MR, Claude and Codex), favorite star, ⋯ menu
     settings.rs   # Tabbed settings window + state; tabs Terminal, Appearance, Language
     icons.rs      # All embedded SVG icon constants
     widgets.rs    # Small shared widgets
@@ -296,16 +347,20 @@ assets/
   icons/*.svg (Simple Icons CC0 + Phosphor MIT)
 scripts/
   build.sh / build.ps1 (Docker → gitmanager.exe)
-  demo/ (demo repos, fake glab, recording → assets/media)
+  demo/ (sample repositories, AI session logs, fake glab and recording scripts)
 ```
 
 ### Screenshots & videos
 
-`scripts/demo/run.sh` regenerates everything in `assets/media/` (needs Docker, run from the repo root; optional scene names `shots`, `repos`, `mrs`, e.g. `scripts/demo/run.sh "shots repos"`):
+Run the script from the repository root with Bash, Docker and Docker Compose. The build downloads its dependencies as needed. Each recording runs in a separate container with networking disabled, a fresh `/home/demo` and its own virtual display. Only the Linux binary, the selected demo scripts and their example configuration are mounted as inputs.
 
-- builds the Linux release in the dev container and runs it on a virtual display (Xvfb) in a container **without network**;
-- creates invented demo repos (`make-demo-repos.sh`: clones, worktrees, ahead/behind, changes, a merge conflict, deleted remote branches), starts with the demo config `config.json` (dark theme, two favorites) and answers GitManager's `glab` calls with invented merge requests (`fake-glab.py`);
-- drives the UI with `xdotool` (`record.sh`, one function per scene) and records with `ffmpeg` — PNG screenshots, MP4 videos and GIF loops for this README.
+```bash
+./scripts/demo/run.sh                 # All PNGs, MP4s and GIFs in assets/media
+./scripts/demo/run.sh shots week      # Screenshots and the AI Sessions / Work week tour
+./scripts/demo/run.sh repos mrs       # Branch and merge request tours
+```
+
+Set `DEMO_OUT` to a separate directory to preview a recording before replacing the README assets. The demo creates Git repositories with local mirrors, writes fictional Claude Code and Codex history and uses `fake-glab.py` for GitLab responses. It needs no credentials, account or installed AI agent. `record.sh` drives the UI with xdotool on Xvfb and captures it with ImageMagick and FFmpeg.
 
 ---
 
@@ -313,7 +368,7 @@ scripts/
 
 - **GNU (`x86_64-pc-windows-gnu`):** `mingw-w64` + `windres` symlink, simple, works everywhere. `strip=true` + `whole-archive` for `.rsrc`.
 - **MSVC (`x86_64-pc-windows-msvc`):** `cargo-xwin` (fetches Windows SDK), smaller, preferred for Store/AV.
-- **Release profile:** `opt-level="z"`, `lto=true`, `strip=true`, `panic="abort"` → ~15 MB (GNU, with icon+SVGs).
+- **Release profile:** `opt-level="z"`, `lto=true`, `strip=true`, `panic="unwind"` → ~15 MB (GNU, with icon+SVGs).
 
 CI builds the GNU artifact on every push (see `.github/workflows/ci.yml`).
 
@@ -337,7 +392,7 @@ This project bundles icons under `assets/icons/`:
 
 Alternative: replace Simple Icons with generic Phosphor icons (`code`, `cube`, `sparkle`) — MIT + trademark-free, unified style. Current choice favors **official brand icons for recognizability**.
 
-**Dependencies:** all crates.io dependencies use permissive licenses (MIT / Apache-2.0 / ISC / CC0) compatible with this project's MIT license. See `LICENSE` (project) and `THIRD_PARTY_LICENSES.md` (dependency notices). Run `cargo deny` / `cargo license` locally to audit.
+See the [third-party notices](THIRD_PARTY_LICENSES.md) for dependency versions, licenses and bundled components.
 
 ---
 
@@ -352,8 +407,9 @@ A: If dirty → dialog (Stash & Switch / Force Discard / Cancel). If merge/rebas
 **Q: VS / Rider button does nothing?**  
 A: Program must be in `PATH`. For VS, `vswhere` at `C:\Program Files (x86)\...\vswhere.exe` is used; for Rider `rider`/`rider64.exe` or Toolbox shim. In Settings → Languages/Profile → IDE, set `program` to full path (e.g. `C:\...\devenv.exe`) if not found. Test with `where devenv`.
 
-**Q: Claude/agent doesn't start?**  
-A: `claude` must be in `PATH` (`where claude`). Check Settings → Terminal (Auto/Wt/Cmd/Powershell). `wt` (Windows Terminal) is preferred, fallback `cmd /K`.
+**Why won’t a session start or resume?**
+
+Check `where claude` or `where codex` in Command Prompt and the matching profile under **Settings → AI Agents**. Check **Settings → Terminal** and confirm the working directory still exists.
 
 **Q: Explorer doesn't open?**  
 A: Uses `explorer <path>` (Windows) or `xdg-open` (Linux). Path must exist.
@@ -377,7 +433,7 @@ A: GitManager offers the ssh-agent / Pageant once, then each key in `%USERPROFIL
 A: glab is not signed in to any of your remote hosts. Use `Add token` on the card (or `glab auth login --hostname <host>` in a terminal); the view reloads without a restart. For a GitLab host glab doesn't know yet, use `Add as GitLab host` in `Settings → Merge Requests`.
 
 **Q: Config dropdown shows error / missing value?**  
-A: The selector reads `<add key="Database" value="...">` from `App.config` (or your configured `file_path`/`key`). Check `Settings → Languages/Profiles → Config dropdowns` – the file must exist in the repo root and contain the key. The dropdown tooltip shows `file:key = value` or the error (e.g. `Key 'Database' not found`). Switching the value rewrites the file atomically and rescans.
+A: The selector reads `<add key="Database" value="...">` from `App.config` (or your configured `file_path`/`key`). Check `Settings → Languages/Profiles → Config dropdowns` – `file_path` must point to a well-formed XML file relative to the repository root. Check that the key exists. The dropdown tooltip shows `file:key = value` or the error (e.g. `Key 'Database' not found`). Switching the value rewrites the file atomically and rescans.
 
 ---
 

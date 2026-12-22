@@ -1317,7 +1317,7 @@ fn stash_and_checkout_on_unborn_head_switches_without_stash() {
     init_repo_with_commit(upstream.path(), "main");
     let dir = tempdir().unwrap();
     let mut opts = git2::RepositoryInitOptions::new();
-    opts.initial_head("trunk");
+    opts.initial_head("trunk").unwrap();
     let repo = Repository::init_opts(dir.path(), &opts).unwrap();
     let mut remote = repo
         .remote("origin", upstream.path().to_str().unwrap())
@@ -1609,7 +1609,7 @@ fn checkout_force_remote_only_branch_attaches_local_branch() {
     let local = repo.find_branch("only-remote", BranchType::Local).unwrap();
     assert_eq!(
         local.upstream().unwrap().name().unwrap(),
-        Some("origin/only-remote")
+        "origin/only-remote"
     );
     assert!(!is_dirty(&repo), "Force verwirft die Änderung");
     assert!(c1.join("r.txt").exists());
@@ -1630,7 +1630,7 @@ fn checkout_safe_remote_only_branch_creates_tracking_branch() {
     let local = repo.find_branch("feature/x", BranchType::Local).unwrap();
     assert_eq!(
         local.upstream().unwrap().name().unwrap(),
-        Some("origin/feature/x")
+        "origin/feature/x"
     );
 }
 
@@ -2435,6 +2435,23 @@ fn create_worktree_from_remote_branch_rejects_diverged_local() {
         "lokal unverändert"
     );
     assert!(!target.exists());
+}
+
+#[test]
+fn create_worktree_prefers_start_branch_over_same_named_tag() {
+    let base = tempdir().unwrap();
+    let c1 = origin_and_clone_with_feature(base.path());
+    let feature = ref_oid(&c1, "refs/heads/feature/x");
+    for (name, start) in [("local", "feature/x"), ("remote", "origin/feature/x")] {
+        git_cmd(&c1, &["tag", start, "main"]);
+        let target = base.path().join(name);
+        let branch = WorktreeBranch::New {
+            name: name.into(),
+            start: Some(start.into()),
+        };
+        create_worktree(&c1, &target, &branch).unwrap();
+        assert_eq!(ref_oid(&target, "HEAD"), feature, "{start}");
+    }
 }
 
 #[test]

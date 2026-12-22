@@ -56,6 +56,8 @@ fn settings_tabs(lang: Language) -> Vec<(SettingsTab, String)> {
 
 pub struct SettingsState {
     pub draft: AppConfig,
+    /// Nur neue Importe gehören dem Entwurf. Beim Abbrechen löscht TempPath sie.
+    imported_icons: Vec<tempfile::TempPath>,
     pub error: Option<String>,
     pub success: Option<String>,
     pub auto_detect_toast: Option<(String, std::time::Instant, bool)>,
@@ -73,6 +75,17 @@ pub struct SettingsState {
     prev_ide_args: std::collections::HashMap<String, Vec<String>>,
     /// Tab „Merge Requests“ (Token-Formular, erste Prüfung)
     mr: merge_requests::MrSettingsState,
+}
+
+fn import_icon(
+    src: &std::path::Path,
+    icon: &mut Option<String>,
+    imports: &mut Vec<tempfile::TempPath>,
+) -> Result<(), String> {
+    let dest = AppConfig::copy_icon_to_storage(src)?;
+    *icon = Some(dest.display().to_string());
+    imports.push(dest);
+    Ok(())
 }
 
 /// „Auto erkennen“ für eine IDE: `vswhere` bzw. die Suche in der Toolbox
@@ -368,6 +381,7 @@ impl SettingsState {
         }
         Self {
             draft,
+            imported_icons: Vec::new(),
             error: None,
             success: None,
             auto_detect_toast: None,
@@ -386,6 +400,19 @@ impl SettingsState {
             new_agent_program: String::new(),
             prev_ide_args: Default::default(),
             mr: Default::default(),
+        }
+    }
+
+    fn accept_icons(&mut self) {
+        for path in self.imported_icons.drain(..) {
+            if self.draft.uses_icon(&path) {
+                // keep entfernt unter Windows das temporäre Dateiattribut.
+                if let Err(mut err) = path.keep() {
+                    // Auch bei einem Attributfehler bleibt die verlinkte Datei erhalten.
+                    err.path.disable_cleanup(true);
+                    eprintln!("Icon konnte nicht dauerhaft markiert werden: {err}");
+                }
+            }
         }
     }
 
@@ -674,6 +701,7 @@ pub fn show_settings_window(
                                         // Hintergrund, mit den Laufzeitfeldern
                                         // der aktuellen Config)
                                         state.error = None;
+                                        state.accept_icons();
                                         *on_save = Some(state.draft.clone());
                                     } else {
                                         state.success = None;
@@ -1148,6 +1176,36 @@ mod tests {
         let mut state = SettingsState::from_config(&cfg);
         state.draft.active_profile_id = "changed".to_string();
         assert_ne!(cfg.active_profile_id, "changed");
+    }
+
+    #[test]
+    fn closing_settings_discards_only_uncommitted_icons() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = dir.path().join("saved.png");
+        std::fs::write(&saved, "original").unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.agents[0].icon = Some(saved.display().to_string());
+
+        for save in [false, true] {
+            let mut state = SettingsState::from_config(&cfg);
+            let import = tempfile::NamedTempFile::new_in(dir.path())
+                .unwrap()
+                .into_temp_path();
+            let replaced = tempfile::NamedTempFile::new_in(dir.path())
+                .unwrap()
+                .into_temp_path();
+            let path = import.to_path_buf();
+            let unused = replaced.to_path_buf();
+            state.imported_icons.extend([replaced, import]);
+            state.draft.agents[0].icon = Some(path.display().to_string());
+            if save {
+                state.accept_icons();
+            }
+            drop(state);
+            assert_eq!(path.exists(), save);
+            assert!(!unused.exists());
+            assert_eq!(std::fs::read_to_string(&saved).unwrap(), "original");
+        }
     }
 
     #[test]

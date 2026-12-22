@@ -290,16 +290,16 @@ impl Cache {
         let stamp = (meta.modified()?, meta.len());
         let old = match self.0.remove(part) {
             Some(hit) if hit.stamp == stamp => return Ok(hit),
-            old => old,
+            Some(hit) if hit.stamp.1 < stamp.1 => Some(hit.progress),
+            _ => None,
         };
         let mut file = File::open(&part.path)?;
         let limit = part.end.unwrap_or(u64::MAX);
         // Laufende Sessions hängen nur an. Dann ab der letzten vollständigen
         // Zeile weiterlesen, statt große Logs alle 30 s ganz einzulesen.
         if !is_compressed(&part.path) {
-            if let Some(mut progress) = old
-                .map(|c| c.progress)
-                .filter(|p| p.consumed > 0 && p.consumed <= stamp.1.min(limit))
+            if let Some(mut progress) =
+                old.filter(|p| p.consumed > 0 && p.consumed <= stamp.1.min(limit))
             {
                 if line_end_at(&mut file, progress.consumed)? {
                     file.seek(SeekFrom::Start(progress.consumed))?;
@@ -661,6 +661,28 @@ mod tests {
         assert!(days[0].same_topic(days[1]));
         assert!(days[1].same_topic(days[0]));
         assert!(days[1].same_topic(days[2]));
+    }
+
+    #[test]
+    fn rewritten_log_of_same_size_replaces_cached_activity() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = LogPart::whole(dir.path().join("s.jsonl"), None);
+        let event = json!({"type":"user","timestamp":"2026-03-02T10:00:00Z","gitBranch":"APP-1"});
+        fs::write(&part.path, format!("{event}\n")).unwrap();
+        File::options()
+            .write(true)
+            .open(&part.path)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        let mut cache = Cache::default();
+        let old = cache.read(&part, Provider::Claude).unwrap();
+        cache.0.insert(part.clone(), old);
+
+        fs::write(&part.path, format!("{event}\n").replace("APP-1", "APP-2")).unwrap();
+        let updated = cache.read(&part, Provider::Claude).unwrap();
+        let span = updated.progress.days.first_key_value().unwrap().1;
+        assert_eq!(span.branch.as_deref(), Some("APP-2"));
     }
 
     #[test]

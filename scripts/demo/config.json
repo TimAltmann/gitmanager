@@ -6,9 +6,14 @@
   "max_depth": 2,
   "active_profile_id": "dotnet",
   "active_agent_ids": [
-    "claude"
+    "claude",
+    "codex"
   ],
-  "theme": "dark",
+  "favorite_sessions": [
+    "00000000-0000-4000-8000-000000000001",
+    "codex:00000000-0000-4000-8000-000000000002"
+  ],
+  "theme": "light",
   "language": "en",
   "main_sort_mode": "name",
   "auto_fetch_interval_min": 0,

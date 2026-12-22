@@ -5,7 +5,7 @@
 use egui::containers::menu::MenuButton;
 use egui::{
     vec2, Align, Atoms, Button, Color32, CursorIcon, FontId, Image, ImageSource, Label, Layout,
-    Response, RichText, Sense, Stroke, Ui, WidgetInfo, WidgetType,
+    Response, RichText, Role, Sense, Stroke, Ui, WidgetInfo,
 };
 
 use crate::claude_live::LiveStatus;
@@ -234,7 +234,7 @@ fn chip(
             ui.add(button)
         })
         .inner;
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
     let resp = if clickable {
         resp.on_hover_cursor(CursorIcon::PointingHand)
     } else {
@@ -270,7 +270,7 @@ pub(crate) fn favorite_star(
     let resp = ui
         .add(Button::image(icon_image(source, 16.0, tint)).frame(false))
         .on_hover_cursor(CursorIcon::PointingHand);
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &label));
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
     if resp.on_hover_text(&label).clicked() {
         actions.toggle_favorite = Some(repo.path.clone());
     }
@@ -435,7 +435,7 @@ fn mr_chip(
 /// Icon-Button 18 px mit Tooltip als AccessKit-Name.
 fn tool_button(ui: &mut Ui, image: Image<'static>, tooltip: &str) -> bool {
     let resp = ui.add(Button::image(image));
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, tooltip));
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, tooltip));
     hover_outline(ui, &resp);
     resp.on_hover_text(tooltip).clicked()
 }
@@ -460,21 +460,7 @@ pub(crate) fn show_bottom_row(
         .unwrap_or_else(|| repo.path.clone());
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            // AI-Agents (Profil: ausgeblendet/Reihenfolge); ohne aktive
-            // Agents der erste nicht ausgeblendete
-            let agents = {
-                let filtered = profile.filtered_agents(&config.agents, &config.active_agent_ids);
-                if filtered.is_empty() && config.active_agent_ids.is_empty() {
-                    config
-                        .agents
-                        .iter()
-                        .filter(|a| !profile.hidden_agent_ids.contains(&a.id))
-                        .take(1)
-                        .collect::<Vec<_>>()
-                } else {
-                    filtered
-                }
-            };
+            let agents = profile.filtered_agents(&config.agents, &config.active_agent_ids);
             // IDEs nebeneinander, soweit Platz bleibt; der Rest im `⋯`-Menü
             let slot =
                 TOOL_ICON_SIZE + 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x;
@@ -499,7 +485,7 @@ pub(crate) fn show_bottom_row(
             for ide in ides.iter().rev() {
                 let tooltip = format!("{} {}", tr(lang, "open_in"), ide.display_name);
                 let resp = ui.add(Button::image(ide_image(ide, TOOL_ICON_SIZE)));
-                resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &tooltip));
+                resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, &tooltip));
                 hover_outline(ui, &resp);
                 if resp
                     .on_hover_text(format!(
@@ -697,7 +683,7 @@ fn more_menu(
             }
         }
     });
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &label));
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
     hover_outline(ui, &resp);
     resp.on_hover_text(label);
 }
@@ -873,6 +859,40 @@ mod tests {
         let mut repo = RepoInfo::new(PathBuf::from("/code/app"), "main".into(), false, false);
         repo.remotes = vec![RemoteInfo::new("origin", url)];
         repo
+    }
+
+    #[test]
+    fn card_respects_disabling_all_agents() {
+        let repo = RepoInfo::new(PathBuf::from("/code/app"), "main".into(), false, false);
+        let mut config = AppConfig::default();
+        let button =
+            tr(config.language, "open_in_terminal").replace("{}", &config.agents[0].display_name);
+        for enabled in [true, false] {
+            config.active_agent_id = enabled.then(|| config.agents[0].id.clone());
+            config.active_agent_ids = config.active_agent_id.iter().cloned().collect();
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let output = ctx.run_ui(Default::default(), |ui| {
+                show_bottom_row(
+                    ui,
+                    &repo,
+                    &config,
+                    &RepoListContext::empty(),
+                    &mut RepoListActions::default(),
+                );
+            });
+            let nodes = &output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes;
+            let visible = nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some(button.as_str()));
+            output.drop_without_applying_deltas();
+            assert_eq!(visible, enabled);
+        }
     }
 
     #[test]

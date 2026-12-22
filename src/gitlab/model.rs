@@ -616,8 +616,8 @@ impl MergedList {
 
     /// Fügt Seiten hinzu (erste oder weitere): Repo-Auswahl wie bei Meine
     /// (E1), ohne Dubletten, nur ab `since` (falls der Server `mergedAfter`
-    /// nicht kennt), zuletzt gemergte zuerst. Cursor und Fehler eines Hosts
-    /// ersetzt seine neue Seite.
+    /// nicht kennt), zuletzt gemergte zuerst. Bei Fehlern bleibt der Cursor
+    /// des Hosts für einen erneuten Versuch erhalten.
     pub fn add_pages(
         &mut self,
         pages: Vec<MergedHostPage>,
@@ -627,7 +627,6 @@ impl MergedList {
         let since = self.since;
         let selection = RepoSelection::new(locals, cfg);
         for MergedHostPage { host_key, me, page } in pages {
-            self.more.retain(|c| c.host_key != host_key);
             self.errors.retain(|(h, _)| *h != host_key);
             let page = match page {
                 Ok(page) => page,
@@ -636,6 +635,7 @@ impl MergedList {
                     continue;
                 }
             };
+            self.more.retain(|c| c.host_key != host_key);
             let me = me.or_else(|| page.me.and_then(|m| m.username));
             if let Some(count) = page.count {
                 let count = usize::try_from(count).unwrap_or(usize::MAX);
@@ -3079,6 +3079,31 @@ mod tests {
         assert!(list.mrs[2].merged_by.as_ref().is_some_and(|p| p.is_me));
         assert_eq!(list.total, 5);
         assert!(list.more.is_empty());
+    }
+
+    #[test]
+    fn merged_list_keeps_failed_page_for_retry() {
+        let mut list = MergedList::new(7, 0);
+        let cfg = MrConfig::default();
+        list.add_pages(vec![merged_page(2, Some("c1"), vec![])], &[], &cfg);
+        let failed = MergedHostPage {
+            host_key: HOST.into(),
+            me: None,
+            page: Err(GlabErrorKind::Timeout),
+        };
+        list.add_pages(vec![failed], &[], &cfg);
+        assert_eq!(list.errors, vec![(HOST.into(), GlabErrorKind::Timeout)]);
+        assert_eq!(
+            list.more,
+            vec![MergedCursor {
+                host_key: HOST.into(),
+                cursor: "c1".into(),
+            }]
+        );
+
+        list.add_pages(vec![merged_page(2, None, vec![])], &[], &cfg);
+        assert!(list.more.is_empty());
+        assert!(list.errors.is_empty());
     }
 
     #[test]

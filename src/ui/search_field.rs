@@ -15,7 +15,7 @@ pub fn search_field(ui: &mut Ui, id: &str, hint: &str, search: &mut String, lang
     );
     let edit = ui.add(
         egui::TextEdit::singleline(search)
-            .id(egui::Id::new(id))
+            .id(egui::Id::unique(id))
             .hint_text(hint)
             .desired_width(340.0),
     );

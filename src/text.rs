@@ -33,16 +33,6 @@ pub fn xml_escape(s: &str) -> String {
     out
 }
 
-/// Umkehrung von [`xml_escape`]; `&amp;` zuletzt, damit `&amp;lt;` nicht
-/// doppelt dekodiert wird.
-pub fn xml_unescape(s: &str) -> String {
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -67,7 +57,9 @@ mod tests {
             escaped,
             "&lt;a href=&quot;x&quot;&gt;Tom &amp; &apos;Jerry&apos;&lt;/a&gt; &amp;lt;"
         );
-        assert_eq!(xml_unescape(&escaped), raw);
+        let xml = format!("<item>{escaped}</item>");
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        assert_eq!(doc.root_element().text(), Some(raw));
         assert_eq!(xml_escape("a\u{1b}[31mb\u{0}\tc"), "a[31mb\tc");
     }
 }

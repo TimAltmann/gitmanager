@@ -1,8 +1,6 @@
 //! Kleine, ansichtsübergreifende Bausteine.
 
-use egui::{
-    vec2, Button, Color32, Image, ImageSource, Response, RichText, Ui, WidgetInfo, WidgetType,
-};
+use egui::{vec2, Button, Color32, Image, ImageSource, Response, RichText, Role, Ui, WidgetInfo};
 
 /// Quadratisches, eingefärbtes Icon.
 pub fn icon_image(icon: ImageSource<'static>, size: f32, tint: Color32) -> Image<'static> {
@@ -34,7 +32,7 @@ pub fn icon_button(
         .corner_radius(6)
         .selected(selected);
     let resp = ui.add_enabled(enabled, button);
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, tooltip));
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, tooltip));
     if enabled {
         resp.on_hover_text(tooltip)
     } else {
@@ -78,7 +76,7 @@ pub fn banner(
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 let resp = ui.add(Button::image(icon_image(ICON_CROSS, 12.0, tint)));
-                resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, close_label));
+                resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, close_label));
                 closed = resp.on_hover_text(close_label).clicked();
             });
         });
@@ -132,7 +130,7 @@ mod tests {
             let output = ctx.run_ui(raw, |ui| {
                 let out = egui::ScrollArea::vertical().show(ui, |ui| {
                     for i in 0..50 {
-                        culled(ui, egui::Id::new(("entry", i)), i == 49, |ui| {
+                        culled(ui, egui::Id::unique(("entry", i)), i == 49, |ui| {
                             drawn += 1;
                             ui.allocate_space(vec2(ui.available_width(), 40.0));
                         });

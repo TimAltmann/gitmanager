@@ -109,6 +109,7 @@ const TEXTS: &[(&str, &str, &str)] = &[
     ("week_unreadable", "Could not read {} session file(s).", "{} Session-Datei(en) konnten nicht gelesen werden."),
     ("week_duration_hint", "Overlapping sessions count once. Gaps between sessions are excluded.", "Parallele Zeiten zählen einmal. Lücken zwischen Sessions zählen nicht mit."),
     ("week_related", "this week", "in dieser Woche"),
+    ("week_focus", "Show terminal", "Terminal"),
     ("week_one_ticket", "1 ticket", "1 Ticket"),
     ("week_tickets", "{} tickets", "{} Tickets"),
     ("week_one_session", "1 session", "1 Session"),

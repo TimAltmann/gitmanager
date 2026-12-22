@@ -12,8 +12,9 @@ categories = ["development-tools"]
 [dependencies]
 # Ohne Standard-Features: sonst kommt `wgpu` mit, und eframe zieht es `glow`
 # vor (Vulkan/DX12 auf der dedizierten GPU, ~600 MB Treiberspeicher)
-eframe = { version = "0.36", default-features = false, features = [
+eframe = { version = "0.38", default-features = false, features = [
     "accesskit",
+    "clipboard",
     "default_fonts",
     "glow",
     "links",
@@ -21,36 +22,37 @@ eframe = { version = "0.36", default-features = false, features = [
     "web_screen_reader",
     "x11",
 ] }
-egui = "0.36"
+egui = "0.38"
 # `file` + `image`: eigene IDE-/Agent-Icons kommen als `file://`-URI (png,
 # ico, jpg, svg); ohne die beiden Loader zeichnete egui nur ein Warnzeichen
-egui_extras = { version = "0.36", features = ["svg", "file", "image"] }
-git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2", "vendored-openssl", "https", "ssh"] }
+egui_extras = { version = "0.38", features = ["svg", "file", "image"] }
+git2 = { version = "0.22", default-features = false, features = ["vendored-libgit2", "vendored-openssl", "https", "ssh"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 regex = "1"
 directories = "6.0"
-rfd = "0.17"
-walkdir = "2.5"
+rfd = "0.18"
+walkdir = "3.1"
 rayon = "1.12"
 anyhow = "1.0"
-roxmltree = "0.20"
+roxmltree = "0.21"
 image = { version = "0.25", default-features = false, features = ["png", "ico", "jpeg"] }
-ureq = { version = "2.9", features = ["json", "tls"] }
+ureq = { version = "3.6", features = ["json", "rustls"] }
 semver = "1.0"
-resvg = "0.45"
-zstd = { version = "0.13", default-features = false }
+resvg = "0.51"
+zstd = { version = "0.14", default-features = false }
+tempfile = "3.27"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-tray-icon = "0.24"
-winreg = "0.52"
-windows = { version = "0.61", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications"] }
+tray-icon = "0.28"
+winreg = "0.56"
+windows = { version = "0.101", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications"] }
 raw-window-handle = "0.6"
-windows-sys = { version = "0.59", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_System_Console",
@@ -61,9 +63,6 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-
-[dev-dependencies]
-tempfile = "3.27"
 
 [build-dependencies]
 winres = "0.1.12"

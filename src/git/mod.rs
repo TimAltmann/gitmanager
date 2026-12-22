@@ -366,7 +366,7 @@ pub fn list_branches_in(repo: &Repository) -> Vec<String> {
     // Lokale Branches
     if let Ok(iter) = repo.branches(Some(BranchType::Local)) {
         for b in iter.flatten() {
-            if let Ok(Some(name)) = b.0.name() {
+            if let Ok(name) = b.0.name() {
                 branches.push(name.to_string());
             } else if let Ok(sh) = b.0.get().shorthand() {
                 branches.push(sh.to_string());
@@ -487,12 +487,9 @@ pub fn ahead_behind_in(repo: &Repository) -> (usize, usize) {
     if let Ok(remotes) = repo.remotes() {
         // L5: `origin` zuerst prüfen — bei Forks (origin+upstream) würde
         // alphabetisch sonst der falsche Remote den Zähler liefern.
-        let mut names: Vec<String> = remotes
-            .iter()
-            .filter_map(|r| r.ok().flatten().map(|n| n.to_string()))
-            .collect();
-        names.sort_by_key(|n| (n != "origin", n.clone()));
-        for remote_name in &names {
+        let mut names: Vec<_> = remotes.iter().flatten().collect();
+        names.sort_unstable_by_key(|&n| (n != "origin", n));
+        for remote_name in names {
             // F2#2: Graph-Fehler → nächsten Remote versuchen.
             if let Some(counts) = against_remote(remote_name) {
                 return counts;
@@ -635,7 +632,7 @@ fn read_remotes(repo: &Repository) -> Vec<RemoteInfo> {
     };
     let mut remotes: Vec<RemoteInfo> = names
         .iter()
-        .filter_map(|n| n.ok().flatten())
+        .flatten()
         .filter_map(|name| {
             let remote = repo.find_remote(name).ok()?;
             Some(RemoteInfo::new(name, remote.url().ok()?))

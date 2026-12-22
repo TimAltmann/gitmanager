@@ -9,7 +9,7 @@
 use super::mr_pull_prompt::MrAgentStart;
 use super::ICON_WARNING;
 use super::{fetch_error_i18n_key, fetch_error_parts, GitBusy, MainView, MyApp, ScanResult};
-use crate::config::{AfterAction, AppConfig};
+use crate::config::{write_folder_files, AfterAction, AppConfig, FolderFile, FolderFilesResult};
 use crate::git::{self, CheckoutError, MrPrep, MrPrepOutcome, RepoInfo};
 use crate::gitlab::checkout::{find_checked_out, path_key, MrCheckoutPlan, MrRefInfo, ProjectRef};
 use crate::gitlab::model::{MergeRequest, MrSnapshot};
@@ -52,12 +52,16 @@ pub(super) struct MrSwitch {
     pub after: AfterAction,
 }
 
+/// Vorbereiteter Branch (beim Klonen keiner) und Vorlagendateien des neuen Worktrees.
+pub(super) type MrCheckoutResult = Result<(Option<MrPrep>, FolderFilesResult), MrCheckoutFailure>;
+
 /// git-Schritte des Workers je Ziel.
 enum CheckoutJob {
     Worktree {
         base: PathBuf,
         target: PathBuf,
         plan: MrCheckoutPlan,
+        templates: Vec<FolderFile>,
     },
     Clone {
         url: String,
@@ -217,6 +221,7 @@ impl MyApp {
                 base: base.clone(),
                 target: path.clone(),
                 plan: plan_for(base)?,
+                templates: self.config.folder_files.clone(),
             },
             MrCheckoutKind::NewClone { path, url } => CheckoutJob::Clone {
                 url: url.clone(),
@@ -236,12 +241,12 @@ impl MyApp {
     pub(super) fn on_mr_checkout_ready(
         &mut self,
         choice: MrCheckoutChoice,
-        result: Result<Option<MrPrep>, MrCheckoutFailure>,
+        result: MrCheckoutResult,
     ) {
         let lang = self.config.language;
         let iid = choice.iid;
-        let prep = match result {
-            Ok(prep) => prep,
+        let (prep, files) = match result {
+            Ok(done) => done,
             Err(failure) => {
                 self.error = Some(failure_text(lang, iid, &failure));
                 self.clear_status();
@@ -277,7 +282,7 @@ impl MyApp {
                     "mr_worktree_created",
                     &[&path.display().to_string(), &iid.to_string()],
                 );
-                if let Some(extra) = self.apply_folder_files(&path) {
+                if let Some(extra) = self.folder_files_message(files) {
                     message = format!("{message} · {extra}");
                 }
                 // Basis-Klon kennt den neuen Worktree erst nach dem Rescan
@@ -605,21 +610,28 @@ impl MyApp {
 
 /// Worker: git-Schritte je Ziel. Beim Vorbereiten ändern sich nur Refs; den
 /// Wechsel eines bestehenden Klons macht danach `execute_branch_switch`.
-fn run_job(job: &CheckoutJob) -> Result<Option<MrPrep>, MrCheckoutFailure> {
+fn run_job(job: &CheckoutJob) -> MrCheckoutResult {
     let checkout = |error| MrCheckoutFailure::Checkout {
         error,
         network: false,
     };
-    match job {
-        CheckoutJob::Worktree { base, target, plan } => {
+    let mut files = FolderFilesResult::default();
+    let prep = match job {
+        CheckoutJob::Worktree {
+            base,
+            target,
+            plan,
+            templates,
+        } => {
             preflight(base, plan, false)?;
             fetch_source(base, plan)?;
             let prep = git::prepare_mr_branch(base, plan).map_err(checkout)?;
             // Branch ist im Basis-Klon HEAD: „Bereits ausgecheckt“ statt Worktree
             if !matches!(prep.outcome, MrPrepOutcome::AlreadyHead { .. }) {
                 git::add_worktree(base, target, &prep.local_branch).map_err(checkout)?;
+                files = write_folder_files(templates, target);
             }
-            Ok(Some(prep))
+            Some(prep)
         }
         CheckoutJob::Clone {
             url,
@@ -631,16 +643,15 @@ fn run_job(job: &CheckoutJob) -> Result<Option<MrPrep>, MrCheckoutFailure> {
                 let network = !matches!(error, CheckoutError::TargetNotEmpty { .. });
                 MrCheckoutFailure::Checkout { error, network }
             })?;
-            Ok(None)
+            None
         }
         CheckoutJob::Switch { clone, plan } => {
             preflight(clone, plan, true)?;
             fetch_source(clone, plan)?;
-            git::prepare_mr_branch(clone, plan)
-                .map(Some)
-                .map_err(checkout)
+            Some(git::prepare_mr_branch(clone, plan).map_err(checkout)?)
         }
-    }
+    };
+    Ok((prep, files))
 }
 
 /// Klon öffnen; vor einem Wechsel brechen Konflikte oder ein laufender
@@ -919,11 +930,12 @@ mod tests {
         choice(kind, after)
     }
 
-    fn prep(outcome: MrPrepOutcome) -> Result<Option<MrPrep>, MrCheckoutFailure> {
-        Ok(Some(MrPrep {
+    fn prep(outcome: MrPrepOutcome) -> MrCheckoutResult {
+        let prep = MrPrep {
             local_branch: "feature/x".to_string(),
             outcome,
-        }))
+        };
+        Ok((Some(prep), FolderFilesResult::default()))
     }
 
     /// Klon von `group/app` (Remote wie bei GitLab, auf der Platte zeigt
@@ -967,7 +979,7 @@ mod tests {
     fn upstream_and_clone(dir: &Path) -> PathBuf {
         let upstream = dir.join("upstream");
         let mut opts = git2::RepositoryInitOptions::new();
-        opts.initial_head("main");
+        opts.initial_head("main").unwrap();
         let repo = git2::Repository::init_opts(&upstream, &opts).unwrap();
         let sig = git2::Signature::now("Test", "test@test.com").unwrap();
         std::fs::write(upstream.join("a.txt"), "one\n").unwrap();
@@ -1078,6 +1090,29 @@ mod tests {
             ))
         );
         assert_eq!(app.main_view, MainView::MergeRequests);
+    }
+
+    #[test]
+    fn worktree_worker_writes_templates_before_reporting_success() {
+        let dir = tempdir().unwrap();
+        let clone = upstream_and_clone(dir.path());
+        let target = dir.path().join("review");
+        let mut app = app_with(vec![clone_info(&clone, "main")]);
+        app.config.folder_files.push(crate::config::FolderFile {
+            path: "setup.txt".into(),
+            content: "ready".into(),
+        });
+        app.start_mr_checkout(worktree(&target, &clone, AfterAction::Nothing));
+        let result = app.scan_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(
+            result,
+            ScanResult::MrCheckoutReady { result: Ok(_), .. }
+        ));
+        assert_eq!(
+            std::fs::read_to_string(target.join("setup.txt")).unwrap(),
+            "ready"
+        );
+        assert!(!clone.join("setup.txt").exists());
     }
 
     /// Neuer Klon mit echtem git: klont den Upstream mit dem MR-Branch.
@@ -1818,7 +1853,7 @@ mod tests {
             path: target.clone(),
             url: "https://gitlab.example.com/group/app.git".to_string(),
         };
-        app.on_mr_checkout_ready(choice(kind, AfterAction::Ide), Ok(None));
+        app.on_mr_checkout_ready(choice(kind, AfterAction::Ide), Ok(Default::default()));
         assert_eq!(
             app.status_message,
             Some(format!(

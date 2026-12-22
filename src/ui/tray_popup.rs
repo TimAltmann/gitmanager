@@ -3,7 +3,7 @@ use crate::git::RepoInfo;
 use crate::i18n::{tr, tr_fmt, Language};
 use crate::ui::theme::mr_palette;
 use crate::ui::theme::COLOR_MUTED;
-use egui::{AtomLayoutResponse, Color32, RichText, Vec2};
+use egui::{Color32, RichText, Vec2, WidgetAtomResponse};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -295,7 +295,7 @@ fn footer_badge_width(text_w: f32) -> f32 {
 
 /// Button in fester Größe; zu langer Text wird gekürzt statt die Zeile zu
 /// sprengen (voller Text im Tooltip bzw. AccessKit-Namen).
-fn footer_button(ui: &mut egui::Ui, size: Vec2, button: egui::Button<'_>) -> AtomLayoutResponse {
+fn footer_button(ui: &mut egui::Ui, size: Vec2, button: egui::Button<'_>) -> WidgetAtomResponse {
     ui.allocate_ui_with_layout(
         size,
         egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
@@ -315,7 +315,7 @@ fn footer_mrs_button(
 ) -> egui::Response {
     let p = mr_palette(theme, ui.visuals());
     let text = RichText::new(&b.label).size(11.0);
-    let badge_id = egui::Id::new("tray_mrs_badge");
+    let badge_id = egui::IdSalt::new("tray_mrs_badge");
     let galley = b.badge.as_ref().map(|n| {
         ui.painter().layout_no_wrap(
             n.clone(),
@@ -351,7 +351,7 @@ fn footer_mrs_button(
         painter.galley(pos, galley, p.badge_text);
     }
     out.response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &b.access_name));
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &b.access_name));
     out.response
 }
 
@@ -613,7 +613,7 @@ fn tray_fetch_button_ui(
                 .on_disabled_hover_text(&tooltip);
             response.widget_info(|| {
                 egui::WidgetInfo::labeled(
-                    egui::WidgetType::Button,
+                    egui::Role::Button,
                     state == TrayFetchButton::Ready,
                     &tooltip,
                 )

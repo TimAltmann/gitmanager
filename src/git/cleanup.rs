@@ -121,7 +121,7 @@ pub fn gone_local_branches(repo_path: &Path) -> Vec<String> {
         note_head(base);
     }
     if let Ok(names) = base.worktrees() {
-        for name in names.iter().flatten().flatten() {
+        for name in names.iter().flatten() {
             if let Ok(wt) = base.find_worktree(name) {
                 if let Ok(wt_repo) = Repository::open_from_worktree(&wt) {
                     note_head(&wt_repo);
@@ -134,7 +134,7 @@ pub fn gone_local_branches(repo_path: &Path) -> Vec<String> {
     };
     let mut out: Vec<String> = branches
         .flatten()
-        .filter_map(|(b, _)| b.name().ok().flatten().map(str::to_string))
+        .filter_map(|(b, _)| b.name().ok().map(str::to_string))
         .filter(|n| !checked_out.contains(n) && upstream_gone(&repo, n))
         .collect();
     out.sort();
@@ -239,7 +239,7 @@ pub fn remove_worktree(
     // Nichts als erledigt melden, was git unter anderem Pfad führt
     let repo = Repository::open(&main_repo)?;
     let wanted = canonical_key_path(&worktree_path);
-    for name in repo.worktrees()?.iter().flatten().flatten() {
+    for name in repo.worktrees()?.iter().flatten() {
         if let Ok(wt) = repo.find_worktree(name) {
             if canonical_key_path(&strip_verbatim(wt.path())) == wanted {
                 anyhow::bail!("worktree '{path_str}' is still registered after removal");

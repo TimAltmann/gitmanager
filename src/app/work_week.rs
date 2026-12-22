@@ -75,11 +75,13 @@ impl MyApp {
         }
         let lang = self.config.language;
         if let Some(view) = &mut week.view {
-            view.show(
+            let actions = view.show(
                 ui,
                 &self.config,
                 week.pending.is_some() || self.claude.scanning,
+                |id| self.claude.session_target(id),
             );
+            self.apply_claude_actions(actions);
         } else {
             ui.vertical_centered(|ui| {
                 ui.add_space(60.0);

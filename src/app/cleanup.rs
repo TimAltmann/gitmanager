@@ -515,13 +515,11 @@ impl MyApp {
                         dialog.phase = CleanupPhase::Ready;
                         dialog.candidates = found.candidates;
                         // Offene MRs und Claude Sessions kennt nur die UI
+                        let live = self.claude.live_any_place();
                         for c in &mut dialog.candidates {
                             if let CleanupTarget::Worktree { path, .. } = &c.target {
                                 let mr = self.repo_mrs.get(path).map(|b| b.iid);
-                                let claude = repo_badges::claude_running_at(
-                                    &self.claude.live_any_place(),
-                                    path,
-                                );
+                                let claude = repo_badges::claude_running_at(&live, path);
                                 c.mark_in_use(mr, claude);
                             }
                         }
@@ -559,7 +557,7 @@ impl MyApp {
         let mut close = false;
 
         egui::Window::new(tr(lang, "cleanup_title"))
-            .id(egui::Id::new("cleanup_dialog"))
+            .id(egui::Id::unique("cleanup_dialog"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -702,7 +700,7 @@ fn show_candidate(ui: &mut egui::Ui, lang: crate::i18n::Language, c: &mut Cleanu
         ),
     };
     ui.checkbox(&mut c.selected, RichText::new(title).strong());
-    ui.indent(egui::Id::new(("cleanup_entry", label(c))), |ui| {
+    ui.indent(egui::Id::unique(("cleanup_entry", label(c))), |ui| {
         ui.label(RichText::new(detail).size(11.0).weak());
         let reasons: Vec<String> = c.reasons.iter().map(|r| reason_text(lang, r)).collect();
         ui.label(RichText::new(reasons.join(" · ")).size(11.0));

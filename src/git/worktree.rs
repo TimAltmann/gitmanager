@@ -171,7 +171,7 @@ fn choose_mr_branch(repo: &Repository, plan: &MrCheckoutPlan) -> Result<String, 
         .map(|branches| {
             branches
                 .flatten()
-                .filter_map(|(b, _)| b.name().ok().flatten().map(str::to_string))
+                .filter_map(|(b, _)| b.name().ok().map(str::to_string))
                 .collect()
         })
         .unwrap_or_default();
@@ -387,7 +387,8 @@ pub fn create_worktree(
                 )));
             }
             let commit = match start.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(start) => repo.revparse_single(start).and_then(|o| o.peel_to_commit()),
+                Some(start) => super::checkout::revparse_branch_first(&repo, start)
+                    .and_then(|(object, _)| object.peel_to_commit()),
                 None => repo.head().and_then(|h| h.peel_to_commit()),
             }
             .map_err(|e| CheckoutError::Git(format!("Startpunkt nicht gefunden: {e}")))?;
@@ -429,7 +430,7 @@ pub fn strip_remote_prefix<'a, 'r>(
 
 fn remote_local_name(repo: &Repository, remote_branch: &str) -> Option<String> {
     let remotes = repo.remotes().ok()?;
-    strip_remote_prefix(remote_branch, remotes.iter().flatten().flatten()).map(str::to_string)
+    strip_remote_prefix(remote_branch, remotes.iter().flatten()).map(str::to_string)
 }
 
 /// Verwaiste Worktree-Einträge, die auf genau `target` zeigen (Ordner im
@@ -444,7 +445,7 @@ fn prune_stale_worktrees_at(repo: &Repository, target: &Path) {
         return;
     };
     let target = missing_dir_key(target);
-    for name in names.iter().filter_map(|n| n.ok().flatten()) {
+    for name in names.iter().flatten() {
         let Ok(wt) = repo.find_worktree(name) else {
             continue;
         };
@@ -510,6 +511,7 @@ pub fn clone_repo(url: &str, target_path: &Path, branch: &str) -> Result<(), Che
     fetch_opts.remote_callbacks(callbacks);
     let result = git2::build::RepoBuilder::new()
         .branch(branch)
+        .map_err(|e| CheckoutError::Git(e.to_string()))?
         .fetch_options(fetch_opts)
         .clone(url, target_path);
     let Err(lib_err) = result else {

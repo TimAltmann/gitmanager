@@ -12,7 +12,7 @@ pub(crate) mod repo_badges;
 mod work_week;
 
 use crate::config::{AfterAction, AppConfig, RepoSortMode};
-use crate::git::{launch_agent, launch_ide, MrPrep, RepoInfo};
+use crate::git::{launch_agent, launch_ide, RepoInfo};
 use crate::gitlab::glab::{GlabErrorKind, GlabRunner};
 use crate::gitlab::model::{MergedList, MrSnapshot};
 use crate::gitlab::remote::{GlabHost, HostMap, LocalProject};
@@ -26,7 +26,7 @@ use crate::ui::{
 };
 use egui::{Color32, RichText, Vec2};
 use merge_requests::{top_bar_button, MrResult, TOP_BAR_CAPTIONS_WIDTH, TOP_BAR_COMPACT_WIDTH};
-use mr_checkout::{MrCheckoutFailure, MrSwitch};
+use mr_checkout::{MrCheckoutResult, MrSwitch};
 use mr_settings::{GlabFactory, MrSettingsCache, MrSettingsResult};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -72,11 +72,10 @@ enum ScanResult {
         job: SwitchJob,
         result: SwitchResult,
     },
-    /// K1: Auschecken eines MR fertig; `Ok(None)` nach dem Klonen, sonst
-    /// der vorbereitete lokale Branch (Worktree, bestehender Klon).
+    /// K1: Auschecken eines MR fertig, einschließlich Vorlagendateien.
     MrCheckoutReady {
         choice: Box<MrCheckoutChoice>,
-        result: Result<Option<MrPrep>, MrCheckoutFailure>,
+        result: MrCheckoutResult,
     },
 }
 
@@ -410,10 +409,11 @@ impl GitBusy {
     /// Pull oder Entfernen arbeitet gerade an diesem Pfad: ein Branch-Wechsel
     /// dort muss warten (sonst setzt der Fast-Forward den falschen Branch um).
     fn works_on(&self, path: &std::path::Path) -> bool {
-        let key = crate::config::AppConfig::repo_state_key(path);
         match self {
+            // Der Aufräum-Worker kann mehrere Worktrees nacheinander entfernen.
+            GitBusy::Cleanup => true,
             GitBusy::Pull { repo: p } | GitBusy::Remove { path: p } => {
-                crate::config::AppConfig::repo_state_key(p) == key
+                AppConfig::repo_state_key(p) == AppConfig::repo_state_key(path)
             }
             _ => false,
         }
@@ -587,16 +587,18 @@ pub struct MyApp {
 /// UI-Thread. Liegen mehrere Stände an, wird nur der neueste geschrieben;
 /// jedes Ergebnis geht an `done`.
 fn spawn_config_writer(
+    config: &AppConfig,
     done: Sender<anyhow::Result<()>>,
     ctx: egui::Context,
 ) -> Sender<crate::config::ConfigSnapshot> {
+    let mut saved_icons = config.icon_paths().map(Path::to_owned).collect();
     let (tx, rx) = mpsc::channel::<crate::config::ConfigSnapshot>();
     std::thread::spawn(move || {
         while let Ok(mut snapshot) = rx.recv() {
             while let Ok(newer) = rx.try_recv() {
                 snapshot = newer;
             }
-            if done.send(snapshot.write()).is_err() {
+            if done.send(snapshot.write(&mut saved_icons)).is_err() {
                 return;
             }
             ctx.request_repaint();
@@ -765,6 +767,7 @@ impl MyApp {
         );
         app.ctx = cc.egui_ctx.clone();
         app.config_writer = Some(spawn_config_writer(
+            &app.config,
             app.config_saved_tx.clone(),
             app.ctx.clone(),
         ));
@@ -951,6 +954,20 @@ impl MyApp {
     /// Neue Repos aus `Repos` bzw. `FetchDone` übernehmen (sortiert) samt
     /// allem, was auf frische Repo-Daten wartet.
     fn intake_repos(&mut self, mut repos: Vec<RepoInfo>) {
+        // Der Worker kennt nur die Auswahl beim Start des Scans.
+        for repo in repos.iter_mut().filter(|r| r.solutions.len() > 1) {
+            if let Some(selected) = self
+                .config
+                .get_repo_state(&repo.path)
+                .and_then(|state| state.selected_solution.as_ref())
+            {
+                if repo.selected_solution.as_ref() != Some(selected)
+                    && repo.solutions.iter().any(|s| s.path == *selected)
+                {
+                    repo.selected_solution = Some(selected.clone());
+                }
+            }
+        }
         // Task 4: View-Sortierung einmalig am Intake (per Frame nur noch bei
         // dirty, siehe Render-Pfad) — mit der aktuellen Config.
         sort_main_repos(&mut repos, &self.config);
@@ -2242,6 +2259,8 @@ impl MyApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    // Platz für vier Ansichten, Auswahllisten und Aktionen bei 920 Punkten.
+                    ui.spacing_mut().button_padding.x = 4.;
                     if no_captions {
                         ui.spacing_mut().item_spacing.x = 4.;
                     }
@@ -3510,6 +3529,37 @@ mod tests {
         app.poll_scan(&ctx);
         assert!(app.tray_dirty, "pending switch must mark tray dirty");
         assert!(app.pending_branch_switches.is_empty());
+    }
+
+    #[test]
+    fn pending_switch_waits_while_cleaning_worktrees() {
+        let mut app = test_app();
+        app.set_git_busy(GitBusy::Cleanup);
+        app.pending_branch_switches
+            .push(("/repo".into(), "main".into()));
+        app.poll_scan(&egui::Context::default());
+        assert!(app.branch_switch.is_none());
+        assert_eq!(app.pending_branch_switches.len(), 1);
+    }
+
+    #[test]
+    fn scan_preserves_solution_selected_while_scanning() {
+        let mut app = test_app();
+        let mut repo = RepoInfo::new("/repo".into(), "main".into(), false, false);
+        for name in ["a.sln", "b.sln"] {
+            repo.solutions.push(crate::git::SolutionFile {
+                path: repo.path.join(name),
+                relative: name.into(),
+            });
+        }
+        repo.selected_solution = Some(repo.path.join("a.sln"));
+        app.repos.push(repo.clone());
+        app.set_git_busy(GitBusy::Scan);
+        let selected = repo.path.join("b.sln");
+        app.select_solution(&repo.path, selected.clone());
+        app.scan_tx.send(ScanResult::Repos(vec![repo])).unwrap();
+        app.poll_scan(&egui::Context::default());
+        assert_eq!(app.repos[0].selected_solution, Some(selected));
     }
 
     #[test]

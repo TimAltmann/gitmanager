@@ -123,7 +123,7 @@ CI-Ablauf (`.github/workflows/ci.yml`, exakt diese Reihenfolge): `cargo fmt --ch
 
 ## 5) Architektur & Patterns (kurz)
 
-**Stack:** `eframe 0.36 / egui 0.36 + egui_extras (svg, file, image)` (immediate-mode), `git2 0.21` (vendored-libgit2+openssl), `serde/serde_json`, `directories`, `rayon` + `walkdir`, `rfd`, `anyhow`, `image`.
+**Stack:** `eframe 0.38 / egui 0.38 + egui_extras (svg, file, image)` (immediate-mode), `git2 0.22` (vendored-libgit2+openssl), `serde/serde_json`, `directories`, `rayon` + `walkdir`, `rfd`, `anyhow`, `image`.
 
 **Aufbau:**
 - `src/main.rs` → `src/app.rs:MyApp` (`eframe::App`): hält `AppConfig`, `Vec<RepoInfo>`, `mpsc`-Channels (`scan_tx/rx`, `launch_err`, `detected_ides`, `config_saved`), scannt async via `scan_repos`; verwaltet `window_visible`/`should_quit` + `record_usage()` für MRU; das Tray-Popup zeigt `src/tray_service.rs` via `show_viewport_immediate` (AlwaysOnTop, undecorated, transparent).
@@ -137,7 +137,7 @@ CI-Ablauf (`.github/workflows/ci.yml`, exakt diese Reihenfolge): `cargo fmt --ch
 - `src/app/` (Teile von `MyApp`): `merge_requests.rs` (Erkennung, Abruf, Umschalter, Badge, Statusleiste), `mr_checkout.rs` (Worktree/Klon/Umschalten, „Danach öffnen“), `mr_settings.rs` (Worker des Einstellungs-Tabs, Empfänger `mr_settings_rx` in `MyApp`). UI: `src/ui/merge_requests.rs` (Ansicht, Design B), `src/ui/settings/merge_requests.rs` (Tab „Merge Requests“); Farben über `mr_palette` in `theme.rs`.
 - **Tests und glab:** Kein Test startet glab oder geht ins Netz — alles über `Arc<dyn GlabRunner>`, Tests nutzen `FakeGlab` mit Fixtures (`src/gitlab/fixtures/*.json`); `SystemGlab::run` panict unter `cfg(test)` bei `program == "glab"`. Tokens nur als `SecretString` in Kind-stdin/-Env, nie in argv, Logs oder `{:?}`.
 - `src/i18n.rs`: Tabelle `TEXTS` (Key, En, De) + `tr`/`tr_fmt` (unbekannter Key liefert den Key), Keys in `tabs_*`/`icons_*`/`tray_*`/`tray_icons_*`/`tray_max_display` etc. Neue Merge-Request-Keys (`mr_*`, `mrs_*`, `view_*`, `rel_*`, `tray_mrs*`) gehören in die Liste von `tr_mr_keys_exist` (prüft auch: En ohne Deutsch, gleiche Platzhalteranzahl De/En, deutsche Anführungszeichen „…“).
-- `src/text.rs`: `snippet` (einzeilig, gekürzt), `xml_escape`/`xml_unescape` (Toast-XML, Config-Selectors). `src/path_probe.rs`: Existenzprüfung von Pfaden im Hintergrund für die Oberfläche.
+- `src/text.rs`: `snippet` (einzeilig, gekürzt), `xml_escape` (Toast-XML, Config-Selectors). `src/path_probe.rs`: Existenzprüfung von Pfaden im Hintergrund für die Oberfläche.
 - `assets/icons/*.svg` + `assets/demo.*`, `build.rs` (Windows-Icon), `docker-compose.yml`/`scripts/build.*` für Cross-Build.
 
 **Patterns:** Immediate-mode (kein retained state, `ctx.request_repaint*`), `mpsc` für Hintergrund-Threads (Scan/Launch/Branch-Wechsel/Config-Schreiben), versionierte Config-Migration, gefilterte/geordnete Views (`visible_ides()`/`filtered_agents()`), atomares Schreiben, TTL-Cache für teure Pfad-Discovery.

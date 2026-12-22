@@ -5,7 +5,6 @@ use crate::config::{AgentProfile, TerminalPreference};
 use crate::ui::icons::{agent_icon_for, ICON_FOLDER, ICON_PLUS, ICON_TRASH, ICON_WARNING};
 use crate::ui::theme::COLOR_MUTED;
 use egui::{Color32, RichText, Vec2};
-use std::path::PathBuf;
 
 pub(super) fn show_agents_tab(ui: &mut egui::Ui, state: &mut SettingsState) {
     ui.label(RichText::new("AI Agents verwalten").size(13.0).strong());
@@ -129,29 +128,16 @@ pub(super) fn show_agents_tab(ui: &mut egui::Ui, state: &mut SettingsState) {
         state.draft.active_agent_id = active.first().cloned();
     }
     if let Some(idx) = to_duplicate {
-        if let Some(a) = state.draft.agents.get(idx).cloned() {
+        if let Some(a) = state.draft.agents.get(idx) {
             let mut new_a = a.clone();
             new_a.id = format!("{}_copy", a.id);
             new_a.display_name = format!("{} (Kopie)", a.display_name);
-            if let Some(old_path) = new_a.icon.clone() {
-                let src = PathBuf::from(&old_path);
-                if src.exists() {
-                    if let Ok(dest) = crate::config::AppConfig::copy_icon_to_storage(&src) {
-                        new_a.icon = Some(dest.display().to_string());
-                    }
-                }
-            }
             state.draft.agents.push(new_a);
             state.selected_agent_idx = Some(state.draft.agents.len() - 1);
         }
     }
     if let Some(idx) = to_delete {
         if state.draft.agents.len() > 1 {
-            if let Some(removed) = state.draft.agents.get(idx) {
-                if let Some(icon) = &removed.icon {
-                    crate::config::AppConfig::remove_icon_file(icon);
-                }
-            }
             state.draft.agents.remove(idx);
             if let Some(sel) = state.selected_agent_idx {
                 if sel == idx {
@@ -340,19 +326,12 @@ pub(super) fn show_agents_tab(ui: &mut egui::Ui, state: &mut SettingsState) {
                                 .add_filter("Icon", &["svg", "png", "ico", "jpg", "jpeg"])
                                 .pick_file()
                             {
-                                let old = agent.icon.clone();
-                                match crate::config::AppConfig::copy_icon_to_storage(&src) {
-                                    Ok(dest) => {
-                                        if let Some(old_path) = old {
-                                            crate::config::AppConfig::remove_icon_file(&old_path);
-                                        }
-                                        agent.icon = Some(dest.display().to_string());
-                                        state.error = None;
-                                    }
-                                    Err(e) => {
-                                        state.error = Some(e);
-                                    }
-                                }
+                                state.error = super::import_icon(
+                                    &src,
+                                    &mut agent.icon,
+                                    &mut state.imported_icons,
+                                )
+                                .err();
                             }
                         }
                         if is_custom
@@ -365,9 +344,7 @@ pub(super) fn show_agents_tab(ui: &mut egui::Ui, state: &mut SettingsState) {
                                 .on_hover_text("Custom Icon entfernen")
                                 .clicked()
                         {
-                            if let Some(old) = agent.icon.take() {
-                                crate::config::AppConfig::remove_icon_file(&old);
-                            }
+                            agent.icon = None;
                         }
                     });
                     ui.end_row();

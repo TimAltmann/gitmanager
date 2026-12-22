@@ -307,7 +307,7 @@ pub fn show_repo_list(
                             let highlight = highlight.filter(|h| h.path == repo.path);
                             // Nur sichtbare Karten aufbauen; die Zielkarte von
                             // „In Repo-Liste zeigen“ immer (sie wird angesprungen)
-                            let id = egui::Id::new(("repo_card", &repo.path));
+                            let id = egui::Id::unique(("repo_card", &repo.path));
                             // Karte mit offenem Dropdown ebenfalls: dessen
                             // Schließen (Klick daneben, Escape) hängt an der Zeile
                             let always =
@@ -387,13 +387,19 @@ fn show_list_toolbar(
 /// Die IDs sind dieselben wie in `show_repo_row`.
 fn row_dropdown_open(ctx: &egui::Context, repo: &RepoInfo, config: &AppConfig) -> bool {
     let open = |id: egui::Id| ctx.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
-    open(egui::Id::new("branch_popup").with(&repo.path))
-        || open(egui::Id::new("sln_popup").with(&repo.path))
+    open(egui::Id::unique("branch_popup").with(&repo.path))
+        || open(egui::Id::unique("sln_popup").with(&repo.path))
         || config
             .get_effective_profile_for_repo(&repo.path)
             .config_selectors
             .iter()
-            .any(|sel| open(egui::Id::new("custom_popup").with(&repo.path).with(&sel.id)))
+            .any(|sel| {
+                open(
+                    egui::Id::unique("custom_popup")
+                        .with(&repo.path)
+                        .with(&sel.id),
+                )
+            })
 }
 
 fn show_repo_row(
@@ -436,10 +442,10 @@ fn show_repo_row(
 
                 // Branch Dropdown mit Suche + Refresh (custom popup statt ComboBox)
                 let branch_text = repo.branch.clone();
-                let branch_filter_id = egui::Id::new("branch_filter").with(&repo.path);
-                let branch_popup_id = egui::Id::new("branch_popup").with(&repo.path);
-                let branch_win_id = egui::Id::new("branch_win").with(&repo.path);
-                let branch_focus_id = egui::Id::new("branch_focus").with(&repo.path);
+                let branch_filter_id = egui::Id::unique("branch_filter").with(&repo.path);
+                let branch_popup_id = egui::Id::unique("branch_popup").with(&repo.path);
+                let branch_win_id = egui::Id::unique("branch_win").with(&repo.path);
+                let branch_focus_id = egui::Id::unique("branch_focus").with(&repo.path);
                 let mut branch_filter = ui
                     .ctx()
                     .data_mut(|d| d.get_temp::<String>(branch_filter_id).unwrap_or_default());
@@ -731,10 +737,10 @@ fn show_repo_row(
                     tr(config.language, "no_solution").replace("{}", &profile.file_extension)
                 };
 
-                let sln_filter_id = egui::Id::new("sln_filter").with(&repo.path);
-                let sln_popup_id = egui::Id::new("sln_popup").with(&repo.path);
-                let sln_win_id = egui::Id::new("sln_win").with(&repo.path);
-                let sln_focus_id = egui::Id::new("sln_focus").with(&repo.path);
+                let sln_filter_id = egui::Id::unique("sln_filter").with(&repo.path);
+                let sln_popup_id = egui::Id::unique("sln_popup").with(&repo.path);
+                let sln_win_id = egui::Id::unique("sln_win").with(&repo.path);
+                let sln_focus_id = egui::Id::unique("sln_focus").with(&repo.path);
                 let mut sln_filter = ui
                     .ctx()
                     .data_mut(|d| d.get_temp::<String>(sln_filter_id).unwrap_or_default());
@@ -958,10 +964,12 @@ fn show_repo_row(
                         } else {
                             None
                         };
-                        let custom_popup_id =
-                            egui::Id::new("custom_popup").with(&repo.path).with(&sel.id);
-                        let custom_win_id =
-                            egui::Id::new("custom_win").with(&repo.path).with(&sel.id);
+                        let custom_popup_id = egui::Id::unique("custom_popup")
+                            .with(&repo.path)
+                            .with(&sel.id);
+                        let custom_win_id = egui::Id::unique("custom_win")
+                            .with(&repo.path)
+                            .with(&sel.id);
                         let mut custom_popup_open = ui
                             .ctx()
                             .data_mut(|d| d.get_temp::<bool>(custom_popup_id).unwrap_or(false));

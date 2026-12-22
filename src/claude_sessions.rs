@@ -669,12 +669,15 @@ pub fn scan_sessions(
 /// Alle Wörter von `query` kommen (ohne Groß-/Kleinschreibung) in einem der
 /// Felder vor; leere Suche passt immer.
 pub fn matches_words(fields: &[&str], query: &str) -> bool {
-    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-    if words.is_empty() {
+    let query = query.trim();
+    if query.is_empty() {
         return true;
     }
     let haystack = fields.join("\n").to_lowercase();
-    words.iter().all(|w| haystack.contains(w.as_str()))
+    query
+        .to_lowercase()
+        .split_whitespace()
+        .all(|w| haystack.contains(w))
 }
 
 /// Suche über Titel, letzten Prompt, Repo-Name, Repo-Pfad und Branch.

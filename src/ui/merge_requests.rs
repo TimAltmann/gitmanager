@@ -31,8 +31,8 @@ use crate::ui::widgets::{icon_button, icon_image, small};
 use egui::{
     vec2, Align, Align2, Atoms, Button, Color32, ComboBox, CursorIcon, FontId, Frame, Id,
     ImageSource, Key, Label, Layout, Margin, Popup, PopupCloseBehavior, RectAlign, Response,
-    RichText, ScrollArea, Sense, Spinner, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, WidgetInfo,
-    WidgetType,
+    RichText, Role, ScrollArea, Sense, Spinner, Stroke, StrokeKind, TextEdit, Ui, UiBuilder,
+    WidgetInfo,
 };
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
@@ -904,7 +904,7 @@ fn others_search(ui: &mut Ui, v: &View, state: &mut MrViewState) {
 /// Suchfeld einer Spalte: Lupe, Text, X zum Leeren (auch Esc). Filtert live.
 fn search_row(ui: &mut Ui, v: &View, query: &mut String, hint: &str, salt: &str) {
     let (lang, p) = (v.lang(), &v.p);
-    let edit_id = Id::new(("mr_search", salt));
+    let edit_id = Id::unique(("mr_search", salt));
     let focused = ui.memory(|m| m.has_focus(edit_id));
     let stroke = if focused {
         ui.visuals().selection.stroke.color
@@ -1151,7 +1151,7 @@ fn merged_body(ui: &mut Ui, v: &View, state: &mut MrViewState, actions: &mut MrV
         if v.multi_host {
             text = format!("{host} · {text}");
         }
-        let id = Id::new(("mr_merged_error", host, &reason));
+        let id = Id::unique(("mr_merged_error", host, &reason));
         Frame::new()
             .inner_margin(Margin::symmetric(12, 6))
             .show(ui, |ui| {
@@ -1486,7 +1486,7 @@ fn visible_row(ui: &mut Ui, v: &View, mr: &MergeRequest, draw: impl FnOnce(&mut 
         .focus
         .as_ref()
         .is_some_and(|f| f.host_key == mr.host_key && f.id == mr.id);
-    let id = ui.id().with(("mr_row", &mr.host_key, &mr.id));
+    let id = ui.scope_id().with(("mr_row", &mr.host_key, &mr.id));
     crate::ui::widgets::culled(ui, id, focused, draw);
 }
 
@@ -2530,7 +2530,7 @@ fn menu_entry(
     if resp.hovered() && enabled {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, a11y));
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, a11y));
     resp
 }
 
@@ -2590,7 +2590,7 @@ fn host_banners(ui: &mut Ui, v: &View, actions: &mut MrViewActions) {
             error_banner(
                 ui,
                 v,
-                Id::new(("mr_host_error", key)),
+                Id::unique(("mr_host_error", key)),
                 &text,
                 &error_details(kind),
             );
@@ -2614,7 +2614,7 @@ fn partial_banners(ui: &mut Ui, v: &View, parts: &[(MrPart, &str)]) -> bool {
             if v.multi_host {
                 text = format!("{} · {text}", host.host_key);
             }
-            let id = Id::new(("mr_partial", &host.host_key, *name_key, &reason));
+            let id = Id::unique(("mr_partial", &host.host_key, *name_key, &reason));
             Frame::new()
                 .inner_margin(Margin::symmetric(12, 6))
                 .show(ui, |ui| {
@@ -2763,7 +2763,7 @@ fn card_content(
             desc(ui, &tr(lang, "mr_glab_missing_desc"));
             command_line(ui, lang, p, command);
             desc(ui, &tr(lang, "mr_glab_restart_hint"));
-            centered_row(ui, Id::new("mr_card_glab_buttons"), |ui| {
+            centered_row(ui, Id::unique("mr_card_glab_buttons"), |ui| {
                 settings(ui, actions);
                 if ui.button(tr(lang, "refresh")).clicked() {
                     actions.refresh = true;
@@ -2777,7 +2777,7 @@ fn card_content(
         ViewCard::NoGitLabHost => {
             ui.add(icon_image(ICON_PULL_REQUEST, 24.0, p.text2));
             desc(ui, &tr(lang, "mr_no_gitlab_host"));
-            centered_row(ui, Id::new("mr_card_host_buttons"), |ui| {
+            centered_row(ui, Id::unique("mr_card_host_buttons"), |ui| {
                 for key in ["mr_add_token", "mr_add_gitlab_host"] {
                     if ui.button(tr(lang, key)).clicked() {
                         actions.open_settings_mr_tab = true;
@@ -2802,7 +2802,7 @@ fn card_content(
 
 /// Befehl in Monospace mit Kopier-Button.
 fn command_line(ui: &mut Ui, lang: Language, p: &MrPalette, command: &str) {
-    centered_row(ui, Id::new(("mr_command", command)), |ui| {
+    centered_row(ui, Id::unique(("mr_command", command)), |ui| {
         Frame::new()
             .fill(p.track)
             .corner_radius(6)
@@ -4354,7 +4354,7 @@ mod tests {
             focus: None,
         };
         let review = &snap.others[0];
-        let cache_id = Id::new("menu_test");
+        let cache_id = Id::unique("menu_test");
         let ctx = egui::Context::default();
         let mut actions = MrViewActions::default();
         for _ in 0..2 {

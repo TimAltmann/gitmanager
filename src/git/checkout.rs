@@ -294,7 +294,7 @@ fn resolve_checkout_target<'r>(
 /// auf dem Branch. Übergeben werden Namen aus der Branch-Liste (`x`,
 /// `origin/x`) und der MR-Branch; Tags, Commits und Ausdrücke laufen weiter
 /// über `revparse_ext`.
-fn revparse_branch_first<'r>(
+pub(super) fn revparse_branch_first<'r>(
     repo: &'r Repository,
     name: &str,
 ) -> Result<(git2::Object<'r>, Option<git2::Reference<'r>>), git2::Error> {

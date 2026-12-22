@@ -377,7 +377,7 @@ pub fn open_matches_search(o: &OpenSession, query: &str) -> bool {
             // Wie `session_matches_search`: auch der zugeordnete Worktree
             &o.repo_path
                 .as_ref()
-                .map(|p| p.to_string_lossy().into_owned())
+                .map(|p| p.to_string_lossy())
                 .unwrap_or_default(),
             o.branch.as_deref().unwrap_or(""),
             o.last_prompt.as_deref().unwrap_or(""),
@@ -391,8 +391,9 @@ pub fn open_matches_search(o: &OpenSession, query: &str) -> bool {
 mod win {
     use super::{console_target, parent_chain, pick_window, proc_start_matches, Restore};
     use std::collections::HashMap;
+    use windows_sys::core::BOOL;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, BOOL, FILETIME, HWND, INVALID_HANDLE_VALUE, LPARAM, STILL_ACTIVE,
+        CloseHandle, FILETIME, HWND, INVALID_HANDLE_VALUE, LPARAM, STILL_ACTIVE,
     };
     use windows_sys::Win32::System::Console::{
         AttachConsole, FreeConsole, GetConsoleWindow, GetStdHandle, SetStdHandle, STD_ERROR_HANDLE,

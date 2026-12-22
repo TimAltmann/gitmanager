@@ -3,8 +3,9 @@
 # Branches, ahead/behind, Änderungen, Konflikt, verwaiste Upstreams).
 # Remotes zeigen auf gitlab.example.com, ohne Netz: Remote-Branches sind lokale Refs.
 set -euo pipefail
-CODE="${DEMO_HOME:?}/Code"
-rm -rf "$CODE" && mkdir -p "$CODE"
+[[ -f /.dockerenv && ${DEMO_HOME:-} == /home/demo && $HOME == /home/demo ]] || exit 1
+CODE="$DEMO_HOME/Code"
+mkdir "$CODE"
 
 export GIT_AUTHOR_NAME="Alex Berger" GIT_AUTHOR_EMAIL="alex.berger@example.com"
 export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
@@ -123,4 +124,12 @@ commit "$R" src/Stock/StockLevel.cs "Track stock per bin"
 git -C "$R" checkout -q feature/warehouse-transfer-reservations-with-partial-allocation
 git -C "$R" merge -q tmp-main >/dev/null 2>&1 || true
 git -C "$R" branch -q -D tmp-main 2>/dev/null || true
+# Lokale Bare-Repos für das Aufräumen. Nur die simulierten origin-Branches
+# exportieren, damit die verschwundenen Upstreams auch wirklich fehlen.
+for repo in "$CODE"/*; do
+  [[ -d "$repo/.git" ]] || continue
+  mirror="$HOME/remotes/$(basename "$repo").git"
+  git init -q --bare -b main "$mirror"
+  git -C "$mirror" fetch -q "$repo" 'refs/remotes/origin/*:refs/heads/*'
+done
 echo "demo repos: $(find "$CODE" -maxdepth 3 -name .git | wc -l)"
