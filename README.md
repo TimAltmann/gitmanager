@@ -83,7 +83,7 @@ docker compose run --rm dev cargo xwin build --target x86_64-pc-windows-msvc --r
 docker compose run --rm dev cargo test
 ```
 
-After building: double-click `gitmanager.exe`. On first launch go to `⚙ Settings` → add a path like `C:\Dev` → Save. The default profile `.NET` (scans `*.sln`) is pre-selected.
+After building: double-click `gitmanager.exe`. On first launch go to `⚙ Settings` → add a path like `C:\Dev` → Save. The default profile `.NET` (scans `*.sln`, `*.slnf` and `*.slnx`) is pre-selected.
 
 ### Requirements
 
@@ -114,7 +114,7 @@ After building: double-click `gitmanager.exe`. On first launch go to `⚙ Settin
 | **🤖 AI agents** | Launch any CLI agent in a terminal (`wt` → `powershell` → `cmd` auto-detected, `cmd /K` keeps window open). Presets: Claude, Codex, Gemini, Copilot, Cursor, Aider — add your own. |
 | **📂 Explorer** | Icon button (`explorer` / `xdg-open`). |
 | **🔧 Config dropdowns** | Per-profile XML `key=value` switching (`App.config` `<add key="Database" value="...">`) – define `file`, `key`, options in `Settings → Languages/Profiles`, shown as dropdown per repo row. |
-| **⚙ Profiles** | Language profiles (e.g. `.NET` → `*.sln`, `Rust` → `Cargo.toml`) + agents + terminal preference; per-repo override in the card's `⋯` menu (*Profile*). Stored as `config.json` v15. |
+| **⚙ Profiles** | Language profiles (e.g. `.NET` → `*.sln,*.slnf,*.slnx`, `Rust` → `Cargo.toml`) + agents + terminal preference; per-repo override in the card's `⋯` menu (*Profile*). Stored as `config.json` v16. |
 | **↕ Sorting** | Repo list sorted by last used (default) or by name — menu next to `Refresh` or `Settings → General → Sorting`. |
 | **🎨 Theming** | 5 themes: Light, Dark, Nord, Dracula, Solarized Light. Instant preview. |
 | **⏻ Autostart & updates** | Optional start with Windows (`Settings → General`, Registry Run key) and optional update check against GitHub Releases on startup (can be turned off for offline / corporate networks). |
@@ -122,6 +122,20 @@ After building: double-click `gitmanager.exe`. On first launch go to `⚙ Settin
 | **🪶 Portable** | Single `.exe` ~15 MB (with icon + SVGs), no installer, config in `%APPDATA%\gitmanager\config\config.json` (atomic write, auto-migration from legacy `repomanager`). |
 
 ---
+
+## Build and start an application
+
+![Repository card with Build, Rebuild and Start at the top right and Running beside clean](assets/media/repo-build.png)
+
+Select a solution or solution filter in **Repositories**. The top right of the card shows **Build**, **Rebuild** and **Start**. To select individual .NET projects, add `*.csproj,*.vbproj,*.fsproj` to the file patterns under **Settings → Profiles**.
+
+- **Start** runs an existing executable without building. The button stays greyed out until GitManager finds an executable for this selection. GitManager checks project output paths in the background and verifies the file again before launch.
+- **Build** builds the selection and starts the program on success. **Rebuild** cleans the outputs first, then builds and starts the program.
+- If several programs are available, GitManager asks which one to run and remembers the choice for this solution in this worktree. **Shift-click Start** to choose again.
+- The blue **Running** badge appears beside the Git status while the application is open. Hover for the executable path. On Windows, GitManager also checks for apps started elsewhere by matching known build outputs and typical project `bin` paths. An open IDE alone does not count.
+- A failed build never launches an older executable. The error dialog lets you copy the diagnostics.
+
+GitManager uses MSBuild from Visual Studio when available, then looks for `msbuild` or `dotnet msbuild`. Install the project's SDK and targeting packs. Only build repositories you trust. Builds can run project-defined commands.
 
 ## AI sessions and work week
 
@@ -243,7 +257,7 @@ Config lives at `%APPDATA%\gitmanager\config\config.json` (resolved via `directo
 
 ```json
 {
-  "config_version": 15,
+  "config_version": 16,
   "roots": ["C:\\Dev"],
   "max_depth": 2,
   "active_profile_id": "dotnet",
@@ -253,7 +267,7 @@ Config lives at `%APPDATA%\gitmanager\config\config.json` (resolved via `directo
       "id": "dotnet",
       "display_name": ".NET",
       "file_extension": ".sln",
-      "file_pattern": "*.sln",
+      "file_pattern": "*.sln,*.slnf,*.slnx",
       "max_scan_depth": 3,
       "default_ide_id": "vs2022",
       "ides": [
@@ -315,7 +329,7 @@ src/
   main.rs       # eframe bootstrap + load_icon (256)
   app.rs        # MyApp, image loaders, scan thread, branch dialog, top/status bars, language switch
   i18n.rs       # Language enum (En/De) + TEXTS table + tr() translations
-  config.rs     # AppConfig v15 (roots, profiles, agents, terminal, theme, language, repo_state, merge_requests) + migration
+  config.rs     # AppConfig v16 (roots, profiles, agents, terminal, theme, language, repo_state, merge_requests) + migration
   git/          # mod.rs (RepoInfo, branches), fetch.rs, checkout.rs (safe/force/stash), worktree.rs,
                 #   cleanup.rs, launch.rs (IDE/agent/shell/explorer), ide_discovery.rs
   scanner.rs    # WalkDir + rayon, scan_repos + scan_solutions_for_repo (depth 3, cap 20)

@@ -20,6 +20,7 @@ mod gitlab;
 mod i18n;
 mod path_probe;
 mod process;
+mod project;
 mod scanner;
 mod text;
 mod tray;

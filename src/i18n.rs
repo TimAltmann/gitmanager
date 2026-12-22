@@ -41,6 +41,15 @@ impl std::fmt::Display for Language {
 const TEXTS: &[(&str, &str, &str)] = &[
     // ── App / Top Bar ──────────────────────────────────────────────
     ("app_title", "GitManager", "GitManager"),
+    ("project_picker_title", "Choose a program", "Programm auswählen"),
+    ("project_picker_hint", "Your selection will be remembered for this solution. Shift-click Start to change it.", "Die Auswahl wird für diese Solution gespeichert. Mit Umschalt + Klick auf Start kannst du sie ändern."),
+    ("project_missing_exe", "No EXE available. Choose Build or Rebuild first.", "Keine EXE vorhanden. Wähle zuerst Build oder Rebuild."),
+    ("project_started", "Started {}", "{} gestartet"),
+    ("project_failed_title", "Build or launch failed", "Build oder Start fehlgeschlagen"),
+    ("project_no_exe", "The build succeeded but produced no executable. Select a solution or project that builds an application.", "Der Build war erfolgreich, hat aber keine ausführbare Datei erzeugt. Wähle eine Solution oder ein Projekt mit einer Anwendung."),
+    ("project_already_running", "This program is already running.", "Dieses Programm läuft bereits."),
+    ("project_busy", "A build or launch is already in progress for this repository.", "Für dieses Repository läuft bereits ein Build oder Programmstart."),
+    ("project_copy_error", "Copy details", "Details kopieren"),
     ("profile_label", "Profile:", "Profil:"),
     ("ai_label", "AI:", "AI:"),
     ("settings", "Settings", "Einstellungen"),
@@ -781,6 +790,16 @@ const TEXTS: &[(&str, &str, &str)] = &[
 
     // ── Repo-Karte: Chips, Stern, ⋯-Menü ──────────────────────────
     ("repo_state_clean", "clean", "sauber"),
+    ("repo_build", "Build", "Build"),
+    ("repo_rebuild", "Rebuild", "Rebuild"),
+    ("repo_start", "Start", "Start"),
+    ("repo_build_tt", "Build the selected project or solution and launch the EXE if the build succeeds.", "Ausgewähltes Projekt oder Solution bauen. Bei Erfolg startet die EXE."),
+    ("repo_rebuild_tt", "Clean and rebuild the selected project or solution and launch the EXE if the build succeeds.", "Ausgewähltes Projekt oder Solution bereinigen und neu bauen. Bei Erfolg startet die EXE."),
+    ("repo_start_tt", "Run the existing EXE without building.\nShift+click to select the program again.", "Vorhandene EXE ohne Build starten.\nMit Umschalt+Klick das Programm erneut auswählen."),
+    ("repo_building", "Building…", "Build läuft …"),
+    ("repo_starting", "Starting…", "Starten …"),
+    ("repo_running", "Running", "Läuft"),
+    ("repo_build_failed_tt", "Click to copy the full error message.", "Klicken, um die vollständige Fehlermeldung zu kopieren."),
     ("repo_state_dirty", "{} changed", "{} geändert"),
     ("repo_state_conflict", "Conflict", "Konflikt"),
     ("repo_state_merge", "Merge in progress", "Merge läuft"),

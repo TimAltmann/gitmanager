@@ -4,10 +4,11 @@ use crate::config::AppConfig;
 use crate::git::RepoInfo;
 use crate::gitlab::badge::MrBadge;
 use crate::i18n::{tr, tr_fmt};
+use crate::project::{supported, Action, Status};
 use crate::ui::repo_card_chips::{favorite_star, show_bottom_row, show_chip_row};
 use crate::ui::search_field::search_field;
 use crate::ui::theme::COLOR_MUTED;
-use egui::{Color32, RichText, Ui, Vec2};
+use egui::{vec2, Color32, RichText, Ui, Vec2};
 use std::collections::HashMap;
 
 use crate::ui::icons::{
@@ -96,6 +97,8 @@ pub fn sorted_main_repos(repos: &[RepoInfo], config: &AppConfig) -> Vec<RepoInfo
 
 #[derive(Default)]
 pub struct RepoListActions {
+    /// Repo und ausgewählte Projektdatei zum Zeitpunkt des Klicks
+    pub project: Option<(PathBuf, PathBuf, Action)>,
     pub branch_switch: Option<(PathBuf, String)>,
     pub solution_select: Option<(PathBuf, PathBuf)>,
     pub ide_open: Option<(PathBuf, String, PathBuf)>, // repo_path, ide_id, file_path
@@ -137,6 +140,8 @@ pub struct RepoSessions<'a> {
 
 /// Zusatzdaten für die Karten (statt weiterer Einzelparameter).
 pub struct RepoListContext<'a> {
+    /// Build- und Laufstatus je ausgewählter Solution bzw. Projektdatei.
+    pub projects: &'a HashMap<PathBuf, Status>,
     /// Offener MR je ausgechecktem Ordner
     pub mrs: &'a HashMap<PathBuf, MrBadge>,
     /// Offene Sessions je normalisiertem Repo-Pfad.
@@ -159,7 +164,10 @@ impl RepoListContext<'static> {
             std::sync::LazyLock::new(HashMap::new);
         static SESSIONS: std::sync::LazyLock<HashMap<String, RepoSessions>> =
             std::sync::LazyLock::new(HashMap::new);
+        static PROJECTS: std::sync::LazyLock<HashMap<PathBuf, Status>> =
+            std::sync::LazyLock::new(HashMap::new);
         Self {
+            projects: &PROJECTS,
             mrs: &MRS,
             sessions: &SESSIONS,
             pulling: None,
@@ -402,6 +410,97 @@ fn row_dropdown_open(ctx: &egui::Context, repo: &RepoInfo, config: &AppConfig) -
             })
 }
 
+/// Das Startsymbol wird unabhängig von den installierten Schriften gezeichnet.
+fn project_button(
+    ui: &mut Ui,
+    config: &AppConfig,
+    action: Action,
+    disabled: Option<&str>,
+) -> egui::Response {
+    let (key, tooltip) = match action {
+        Action::Build => ("repo_build", "repo_build_tt"),
+        Action::Rebuild => ("repo_rebuild", "repo_rebuild_tt"),
+        Action::Start => ("repo_start", "repo_start_tt"),
+    };
+    let mut atoms = egui::Atoms::new(RichText::new(tr(config.language, key)).size(12.0));
+    let play = egui::IdSalt::new("project_play");
+    let p = crate::ui::theme::mr_palette(&config.theme, ui.visuals());
+    let accent = if ui.is_enabled() {
+        p.ok_icon
+    } else {
+        p.neutral_icon
+    };
+    if action == Action::Start {
+        atoms.push_left(egui::Atom::custom(play, vec2(10.0, 12.0)));
+    }
+    let mut button = egui::Button::new(atoms)
+        .min_size(vec2(50.0, 22.0))
+        .gap(4.0)
+        .corner_radius(6);
+    if action == Action::Start {
+        button = button
+            .fill(accent.gamma_multiply(0.13))
+            .stroke(egui::Stroke::new(1.0, accent.gamma_multiply(0.6)));
+    }
+    let out = button.atom_ui(ui);
+    if let Some(rect) = out.rect(play) {
+        let c = rect.center();
+        ui.painter().add(egui::Shape::convex_polygon(
+            vec![
+                c + vec2(-3.0, -5.0),
+                c + vec2(5.0, 0.0),
+                c + vec2(-3.0, 5.0),
+            ],
+            accent,
+            egui::Stroke::NONE,
+        ));
+    }
+    // on_hover_text setzt auch die Beschreibung für Screenreader.
+    let tip = tr(config.language, disabled.unwrap_or(tooltip));
+    out.response.on_hover_text(&tip).on_disabled_hover_text(tip)
+}
+
+/// Erst die Aktionsknöpfe rechts platzieren. Die Dropdowns links können
+/// dann in der verbleibenden Breite als ganze Elemente umbrechen.
+fn card_header(
+    ui: &mut Ui,
+    repo: &RepoInfo,
+    config: &AppConfig,
+    cx: &RepoListContext,
+    actions: &mut RepoListActions,
+    controls: impl FnOnce(&mut Ui, &mut RepoListActions),
+) {
+    let rtl = egui::Layout::right_to_left(egui::Align::Center);
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), 22.0), rtl, |ui| {
+        if let Some(file) = repo.selected_solution.as_deref().filter(|f| supported(f)) {
+            let status = cx.projects.get(file);
+            let busy = status.is_some_and(|s| s.building.is_some());
+            let running = status.is_some_and(|s| s.running.is_some());
+            let available = status.is_some_and(|s| !s.available.is_empty());
+            ui.spacing_mut().item_spacing.x = 5.0;
+            for action in [Action::Start, Action::Rebuild, Action::Build] {
+                let disabled = match action {
+                    _ if busy => Some("project_busy"),
+                    Action::Start if running => Some("project_already_running"),
+                    Action::Start if !available => Some("project_missing_exe"),
+                    _ => None,
+                };
+                let response = ui
+                    .add_enabled_ui(disabled.is_none(), |ui| {
+                        project_button(ui, config, action, disabled)
+                    })
+                    .inner;
+                if response.clicked() {
+                    actions.project = Some((repo.path.clone(), file.to_owned(), action));
+                }
+            }
+            ui.add_space(6.0);
+        }
+        let ltr = egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true);
+        ui.with_layout(ltr, |ui| controls(ui, actions));
+    });
+}
+
 fn show_repo_row(
     ui: &mut Ui,
     repo: &mut RepoInfo,
@@ -426,15 +525,18 @@ fn show_repo_row(
         ui.vertical(|ui| {
             // Zeile 1: Stern, Name (Tooltip Pfad), „Worktree von“, Branch,
             // Solution, Config-Dropdowns
-            ui.horizontal(|ui| {
+            card_header(ui, repo, config, cx, actions, |ui, actions| {
                 favorite_star(ui, repo, config, actions);
-                ui.label(RichText::new(&repo.name).size(13.0).strong())
+                ui.add(egui::Label::new(RichText::new(&repo.name).size(13.0).strong()).truncate())
                     .on_hover_text(repo.path.display().to_string());
                 if let Some(main) = main_repo_name(repo) {
-                    ui.label(
-                        RichText::new(tr_fmt(config.language, "wt_of_repo", &[&main]))
-                            .size(11.0)
-                            .weak(),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(tr_fmt(config.language, "wt_of_repo", &[&main]))
+                                .size(11.0)
+                                .weak(),
+                        )
+                        .truncate(),
                     );
                 }
 
@@ -470,11 +572,13 @@ fn show_repo_row(
                     branch_button_tooltip(config.language, &repo.branch, repo.is_detached);
                 // Branch Dropdown: adaptive Breite für lange Branchenamen (140..280)
                 // F1#10: Zeichen statt Bytes zählen (Umlaute/Emoji).
-                let branch_width =
-                    (branch_text.chars().count() as f32 * 7.0 + 46.0).clamp(140.0, 280.0);
+                let icon_space = 14.0 + ui.spacing().item_spacing.x;
+                let branch_width = (branch_text.chars().count() as f32 * 7.0 + 46.0)
+                    .clamp(140.0, 280.0)
+                    .min((ui.available_width() - icon_space).max(0.0));
                 // Branch Dropdown: Chevron jetzt innerhalb des Buttons (rechtsbündig)
                 let btn_resp = ui
-                    .horizontal(|ui| {
+                    .allocate_ui(vec2(icon_space + branch_width, 22.0), |ui| {
                         let icon_tint = if repo.is_detached {
                             Color32::from_rgb(200, 120, 40)
                         } else {
@@ -1834,7 +1938,7 @@ mod tests {
             labels = update
                 .nodes
                 .iter()
-                .filter_map(|(_, n)| n.label().map(str::to_string))
+                .filter_map(|(_, n)| n.label().or(n.value()).map(str::to_string))
                 .collect();
             if let Some(&next) = pending.front() {
                 let found = update
@@ -1875,6 +1979,268 @@ mod tests {
             false,
             false,
         )]
+    }
+
+    #[test]
+    fn project_buttons_fit_top_right_and_dropdowns_wrap_without_overlap() {
+        let config = card_config();
+        for width in [1260.0, 920.0, 420.0] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut repo = linked_worktree(
+                "/tmp/gm-card/shop-inventory-api",
+                "/tmp/gm-card/shop",
+                "feature/APP-234-sync-inventory",
+            );
+            let file = repo.path.join("App.sln");
+            repo.selected_solution = Some(file.clone());
+            repo.solutions.push(crate::git::SolutionFile {
+                path: file.clone(),
+                relative: "App.sln".into(),
+            });
+            let projects = HashMap::from([(
+                file,
+                Status {
+                    running: Some(repo.path.join("App.exe")),
+                    ..Default::default()
+                },
+            )]);
+            let cx = RepoListContext {
+                projects: &projects,
+                ..RepoListContext::empty()
+            };
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 500.0));
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                show_repo_row(
+                    ui,
+                    &mut repo,
+                    &config,
+                    &mut RepoListActions::default(),
+                    None,
+                    &cx,
+                );
+            });
+            let nodes = output
+                .platform_output
+                .accesskit_update
+                .take()
+                .unwrap()
+                .nodes;
+            output.drop_without_applying_deltas();
+            let bounds = |label: &str| {
+                let b = nodes
+                    .iter()
+                    .find(|(_, n)| n.label() == Some(label))
+                    .and_then(|(_, n)| n.bounds())
+                    .unwrap_or_else(|| panic!("{label} fehlt"));
+                egui::Rect::from_min_max(
+                    egui::pos2(b.x0 as f32, b.y0 as f32),
+                    egui::pos2(b.x1 as f32, b.y1 as f32),
+                )
+            };
+            let [build, rebuild, start] = ["Build", "Rebuild", "Start"].map(bounds);
+            let [clean, running] = ["clean", "Running"].map(bounds);
+            assert!(
+                clean.right() < running.left()
+                    && (clean.center().y - running.center().y).abs() < 3.
+            );
+            assert!(build.right() < rebuild.left() && rebuild.right() < start.left());
+            assert!(start.right() <= width && start.right() >= width - 32.0);
+            assert!((start.center().y - bounds("Add to favorites").center().y).abs() < 4.0);
+            for label in [repo.branch.as_str(), "App.sln"] {
+                let dropdown = bounds(label);
+                assert!(screen.contains_rect(dropdown), "{width}: {dropdown:?}");
+                assert!(!dropdown.intersects(build.union(start)), "{width}: {label}");
+                if width >= 1260.0 {
+                    assert!((dropdown.center().y - start.center().y).abs() < 4.0);
+                } else if width == 420.0 {
+                    assert!(dropdown.top() > start.bottom());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn project_actions_use_selected_file_and_only_supported_files() {
+        let config = card_config();
+        let mut repos = one_repo();
+        let root = repos[0].path.clone();
+        let file = root.join("src/Shop.slnf");
+        repos[0].selected_solution = Some(file.clone());
+        let projects = HashMap::from([(
+            file.clone(),
+            Status {
+                available: vec![root.join("bin/Shop.exe")],
+                ..Default::default()
+            },
+        )]);
+        let cx = RepoListContext {
+            projects: &projects,
+            ..RepoListContext::empty()
+        };
+        for width in [1260., 420.] {
+            let (all, _) = drive_width(
+                width,
+                &mut repos,
+                &config,
+                &cx,
+                &["Build", "Rebuild", "Start"],
+            );
+            let clicks: Vec<_> = all.into_iter().filter_map(|a| a.project).collect();
+            let expected = [Action::Build, Action::Rebuild, Action::Start]
+                .map(|action| (root.clone(), file.clone(), action));
+            assert_eq!(clicks, expected);
+        }
+        for file in [None, Some(root.join("Cargo.toml"))] {
+            repos[0].selected_solution = file;
+            let (_, labels) = drive(&mut repos, &config, &RepoListContext::empty(), &[]);
+            assert!(!labels
+                .iter()
+                .any(|label| matches!(label.as_str(), "Start" | "Build" | "Rebuild")));
+        }
+    }
+
+    #[test]
+    fn project_start_is_disabled_without_an_available_exe_but_builds_stay_enabled() {
+        let config = card_config();
+        let mut repos = one_repo();
+        let file = repos[0].path.join("App.sln");
+        repos[0].selected_solution = Some(file.clone());
+        // Auch die Zahl der Ergebnisse eines früheren Builds ist kein
+        // Nachweis, dass eine EXE noch vorhanden ist.
+        let stale = Status {
+            last: Some(Ok(1)),
+            ..Default::default()
+        };
+        for projects in [HashMap::new(), HashMap::from([(file, stale)])] {
+            let cx = RepoListContext {
+                projects: &projects,
+                ..RepoListContext::empty()
+            };
+            let (all, _) = drive(&mut repos, &config, &cx, &["Start", "Build", "Rebuild"]);
+            let clicks: Vec<_> = all
+                .into_iter()
+                .filter_map(|a| a.project.map(|(_, _, action)| action))
+                .collect();
+            assert_eq!(clicks, [Action::Build, Action::Rebuild]);
+        }
+    }
+
+    #[test]
+    fn missing_exe_shows_neutral_play_icon_and_explains_how_to_build() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut repo = one_repo().pop().unwrap();
+        repo.selected_solution = Some(repo.path.join("App.sln"));
+        let mut config = card_config();
+        for language in crate::i18n::Language::all() {
+            config.language = language;
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                card_header(
+                    ui,
+                    &repo,
+                    &config,
+                    &RepoListContext::empty(),
+                    &mut RepoListActions::default(),
+                    |_, _| {},
+                );
+            });
+            let nodes = output
+                .platform_output
+                .accesskit_update
+                .take()
+                .unwrap()
+                .nodes;
+            let shapes = std::mem::take(&mut output.shapes);
+            output.drop_without_applying_deltas();
+            let (_, start) = nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some("Start"))
+                .unwrap();
+            assert!(start.is_disabled());
+            assert_eq!(
+                start.description(),
+                Some(tr(language, "project_missing_exe").as_str())
+            );
+            let is_gray = |c: egui::Color32| c.r() == c.g() && c.g() == c.b() && c.a() > 0;
+            assert!(shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Path(path) if path.points.len() == 3 && is_gray(path.fill)
+            )));
+        }
+    }
+
+    #[test]
+    fn project_status_tracks_selected_solution_and_prevents_duplicate_actions() {
+        let mut config = card_config();
+        config.language = crate::i18n::Language::De;
+        let mut repos = one_repo();
+        let file = repos[0].path.join("App.csproj");
+        repos[0].selected_solution = Some(file.clone());
+        let mut projects = HashMap::from([(
+            file.clone(),
+            Status {
+                building: Some(Action::Start),
+                available: vec![file.with_extension("exe")],
+                ..Default::default()
+            },
+        )]);
+        let check =
+            |repos: &mut [RepoInfo], projects: &HashMap<PathBuf, Status>, clicks: &[&str]| {
+                let cx = RepoListContext {
+                    projects,
+                    ..RepoListContext::empty()
+                };
+                drive(repos, &config, &cx, clicks)
+            };
+        let (all, labels) = check(&mut repos, &projects, &["Build", "Rebuild", "Start"]);
+        assert!(all.iter().all(|a| a.project.is_none()));
+        assert!(labels.iter().any(|l| l == "Starten …"), "{labels:?}");
+        assert!(!labels.iter().any(|l| l == "Build läuft …"));
+        assert!(!labels.iter().any(|l| l == "Läuft"));
+        projects.get_mut(&file).unwrap().building = Some(Action::Rebuild);
+        let (_, labels) = check(&mut repos, &projects, &[]);
+        assert!(labels.iter().any(|l| l == "Build läuft …"));
+        assert!(!labels.iter().any(|l| l == "Starten …"));
+        let status = projects.get_mut(&file).unwrap();
+        status.building = None;
+        status.running = Some(file.with_extension("exe"));
+        let (all, labels) = check(&mut repos, &projects, &["Start", "Build", "Rebuild"]);
+        assert!(labels.iter().any(|l| l == "Läuft"));
+        let clicks: Vec<_> = all
+            .into_iter()
+            .filter_map(|a| a.project.map(|(_, _, action)| action))
+            .collect();
+        assert_eq!(clicks, [Action::Build, Action::Rebuild]);
+        repos[0].selected_solution = Some(repos[0].path.join("Other.sln"));
+        let (_, labels) = check(&mut repos, &projects, &[]);
+        assert!(!labels.iter().any(|l| l == "Läuft"));
+    }
+
+    #[test]
+    fn project_error_chip_copies_diagnostics() {
+        let config = card_config();
+        let mut repos = one_repo();
+        let file = repos[0].path.join("App.sln");
+        repos[0].selected_solution = Some(file.clone());
+        let projects = HashMap::from([(
+            file,
+            Status {
+                last: Some(Err("MSB1009\nMissing file".into())),
+                ..Default::default()
+            },
+        )]);
+        let cx = RepoListContext {
+            projects: &projects,
+            ..RepoListContext::empty()
+        };
+        let (all, _) = drive(&mut repos, &config, &cx, &["Build or launch failed"]);
+        assert!(all
+            .iter()
+            .any(|a| a.copy_text.as_deref() == Some("MSB1009\nMissing file")));
     }
 
     #[test]
@@ -1926,14 +2292,9 @@ mod tests {
         let label = mr_chip_text(&badge);
         let mut mrs = std::collections::HashMap::new();
         mrs.insert(repos[0].path.clone(), badge);
-        let sessions = std::collections::HashMap::new();
         let cx = RepoListContext {
             mrs: &mrs,
-            sessions: &sessions,
-            pulling: None,
-            switching: None,
-            now: 0,
-            fetching: false,
+            ..RepoListContext::empty()
         };
         let (all, _) = drive(&mut repos, &config, &cx, &[&label]);
         assert!(all.iter().any(|a| a.open_mr

@@ -1427,7 +1427,9 @@ mod tests {
             app.claude.scan_generation, 3,
             "gefunden, kein weiterer Scan"
         );
-        drop(lock);
+        // Ein zeitgleich gestarteter Kindprozess kann den Deskriptor bis
+        // zum exec mitführen. Vor dem nächsten Poll explizit entsperren.
+        lock.unlock().unwrap();
         poll(&mut app);
         assert!(matches!(
             app.claude.session_target(&key),

@@ -37,6 +37,20 @@ const TOOL_ICON_SIZE: f32 = 18.0;
 /// Neue i18n-Schlüssel der Karte (Test: beide Sprachen vorhanden).
 #[cfg(test)]
 const CARD_KEYS: &[&str] = &[
+    "repo_build",
+    "repo_rebuild",
+    "repo_start",
+    "repo_build_tt",
+    "repo_rebuild_tt",
+    "repo_start_tt",
+    "repo_building",
+    "repo_starting",
+    "repo_running",
+    "repo_build_failed_tt",
+    "project_failed_title",
+    "project_missing_exe",
+    "project_busy",
+    "project_already_running",
     "repo_state_clean",
     "repo_state_dirty",
     "repo_state_conflict",
@@ -276,6 +290,44 @@ pub(crate) fn favorite_star(
     }
 }
 
+fn project_chips(
+    ui: &mut Ui,
+    lang: Language,
+    p: &MrPalette,
+    status: &crate::project::Status,
+    actions: &mut RepoListActions,
+) {
+    let text = ui.visuals().text_color();
+    if let Some(exe) = &status.running {
+        let label = tr(lang, "repo_running");
+        let mut atoms = Atoms::new(chip_text(DIRTY_DOT, p.run_icon).size(14.));
+        atoms.push_right(chip_text(&label, p.reviewer_text));
+        chip(ui, atoms, p.run_icon, &label, &exe.to_string_lossy(), false);
+    }
+    if let Some(action) = status.building {
+        let key = if action == crate::project::Action::Start {
+            "repo_starting"
+        } else {
+            "repo_building"
+        };
+        ui.add(egui::Spinner::new().size(16.).color(p.run_icon));
+        ui.label(chip_text(tr(lang, key), p.run_text));
+    } else if let Some(Err(error)) = &status.last {
+        let label = tr(lang, "project_failed_title");
+        let mut atoms = Atoms::new(icon_image(ICON_WARNING, 12., p.fail_icon));
+        atoms.push_right(chip_text(&label, text));
+        if chip(ui, atoms, p.fail_icon, &label, "", true)
+            .on_hover_ui(|ui| {
+                ui.label(tr(lang, "repo_build_failed_tt"));
+                ui.monospace(crate::text::snippet(error, 450));
+            })
+            .clicked()
+        {
+            actions.copy_text = Some(error.clone());
+        }
+    }
+}
+
 /// Zeile 2: Status, ↑/↓, MR und AI Sessions als Chips.
 pub(crate) fn show_chip_row(
     ui: &mut Ui,
@@ -310,6 +362,14 @@ pub(crate) fn show_chip_row(
             &state_tooltip(lang, repo.state),
             false,
         );
+
+        if let Some(status) = repo
+            .selected_solution
+            .as_ref()
+            .and_then(|file| cx.projects.get(file))
+        {
+            project_chips(ui, lang, &p, status, actions);
+        }
 
         // ↑ ungepushte Commits
         if repo.ahead > 0 {
@@ -761,6 +821,63 @@ mod tests {
             4.0 + (r - g) / (max - min)
         };
         (h * 60.0).rem_euclid(360.0)
+    }
+
+    #[test]
+    fn running_chip_uses_blue_accent_in_every_theme() {
+        let status = crate::project::Status {
+            running: Some("Shop.exe".into()),
+            ..Default::default()
+        };
+        for theme in crate::config::Theme::all() {
+            let ctx = egui::Context::default();
+            crate::ui::theme::apply_theme(&ctx, &theme);
+            let p = mr_palette(&theme, &ctx.global_style().visuals);
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                project_chips(
+                    ui,
+                    Language::En,
+                    &p,
+                    &status,
+                    &mut RepoListActions::default(),
+                );
+            });
+            let shapes = std::mem::take(&mut output.shapes);
+            output.drop_without_applying_deltas();
+            let blue = p.run_icon;
+            assert!((180.0..240.0).contains(&hue(blue)), "{theme:?}");
+            assert!(
+                shapes.iter().any(|s| matches!(&s.shape,
+                    egui::Shape::Rect(rect) if rect.fill == blue.gamma_multiply(0.14)
+                        && rect.stroke.color == blue.gamma_multiply(0.6)
+                )),
+                "{theme:?}"
+            );
+            let color = |text| {
+                shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == text => {
+                            Some(t.galley.job.sections[0].format.color)
+                        }
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            assert_eq!(color(DIRTY_DOT), blue, "{theme:?}");
+            let luminance = |c: Color32| {
+                let c = egui::Rgba::from(c);
+                0.2126 * c.r() + 0.7152 * c.g() + 0.0722 * c.b()
+            };
+            let bg = luminance(p.column.blend(blue.gamma_multiply(0.14)));
+            for (fg, min) in [(blue, 3.0), (color("Running"), 4.5)] {
+                let fg = luminance(fg);
+                assert!(
+                    (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05) >= min,
+                    "{theme:?}"
+                );
+            }
+        }
     }
 
     #[test]

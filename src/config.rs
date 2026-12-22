@@ -9,7 +9,7 @@ use std::sync::Mutex;
 
 // --- Default helpers ---
 fn default_config_version() -> u32 {
-    15
+    16
 }
 fn default_sort_mode() -> RepoSortMode {
     RepoSortMode::LastUsed
@@ -634,12 +634,14 @@ impl LanguageProfile {
     }
 }
 
+const DOTNET_SOLUTIONS: &str = "*.sln,*.slnf,*.slnx";
+
 fn default_dotnet_profile() -> LanguageProfile {
     LanguageProfile {
         id: "dotnet".to_string(),
         display_name: ".NET".to_string(),
         file_extension: ".sln".to_string(),
-        file_pattern: Some("*.sln".to_string()),
+        file_pattern: Some(DOTNET_SOLUTIONS.to_string()),
         max_scan_depth: 3,
         default_ide_id: Some("vs2022".to_string()),
         ides: vec![
@@ -796,6 +798,9 @@ pub struct RepoUiState {
     /// der Claude-Sessions-Ansicht; gilt auch für Worktrees des Repos
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub favorite_solution: Option<PathBuf>,
+    /// Bevorzugte ausführbare Datei je Solution, jeweils relativ zum Repo.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub startup_programs: HashMap<String, PathBuf>,
 }
 
 // --- AppConfig ---
@@ -1554,6 +1559,19 @@ impl AppConfig {
             // v15: merge_requests (MrConfig) eingeführt (Defaults via serde).
             // Alte Configs ohne Feld erhalten automatisch die Defaults — hier nur Version bump.
             cfg.config_version = 15;
+        }
+        if cfg.config_version < 16 {
+            // Nur das frühere Standardmuster erweitern, benutzerdefinierte
+            // Filter wie "*.slnf" unverändert lassen.
+            for profile in &mut cfg.profiles {
+                if profile.id == "dotnet"
+                    && profile.file_extension == ".sln"
+                    && profile.file_pattern.as_deref() == Some("*.sln")
+                {
+                    profile.file_pattern = Some(DOTNET_SOLUTIONS.to_string());
+                }
+            }
+            cfg.config_version = 16;
         }
         // M5: auch laufende Configs clampen (JSON-Handedit mit 1000 o.ä.).
         // K1/K2/N2: alle numerischen Clamps gleich behandeln — bei tatsächlicher
@@ -2431,7 +2449,7 @@ mod tests {
         assert_eq!(p.id, "dotnet");
         assert_eq!(p.display_name, ".NET");
         assert_eq!(p.file_extension, ".sln");
-        assert_eq!(p.file_pattern, Some("*.sln".to_string()));
+        assert_eq!(p.file_pattern.as_deref(), Some(DOTNET_SOLUTIONS));
         assert_eq!(p.ides.len(), 3);
         assert_eq!(p.default_ide_id, Some("vs2022".to_string()));
         assert!(p.ides.iter().any(|i| i.id == "vs2022"));
@@ -2533,6 +2551,15 @@ mod tests {
 
     // --- RepoUiState ---
     #[test]
+    fn default_profile_includes_solution_filters() {
+        let profile = default_dotnet_profile();
+        for file in ["app.sln", "app.SLNF", "app.slnx"] {
+            assert!(profile.matches_file(Path::new(file)), "{file}");
+        }
+        assert!(!profile.matches_file(Path::new("app.sln.bak")));
+    }
+
+    #[test]
     fn repo_ui_state_default_none() {
         let s = RepoUiState::default();
         assert!(s.selected_solution.is_none());
@@ -2547,6 +2574,7 @@ mod tests {
             selected_ide: Some("vscode".to_string()),
             profile_override: Some("dotnet".to_string()),
             favorite_solution: None,
+            ..Default::default()
         };
         assert_eq!(s.selected_solution, Some(PathBuf::from("/tmp/foo.sln")));
         assert_eq!(s.selected_ide, Some("vscode".to_string()));
@@ -2560,11 +2588,13 @@ mod tests {
             selected_ide: Some("vs2022".to_string()),
             profile_override: Some("dotnet".to_string()),
             favorite_solution: Some(PathBuf::from("src/b.sln")),
+            startup_programs: HashMap::from([("src/b.sln".into(), "bin/b.exe".into())]),
         };
         let json = serde_json::to_string(&s).unwrap();
         let de: RepoUiState = serde_json::from_str(&json).unwrap();
         assert_eq!(de.selected_solution, s.selected_solution);
         assert_eq!(de.favorite_solution, s.favorite_solution);
+        assert_eq!(de.startup_programs, s.startup_programs);
         assert_eq!(de.profile_override, s.profile_override);
     }
 
@@ -2582,7 +2612,7 @@ mod tests {
     fn config_default_has_valid_state() {
         let cfg = AppConfig::default();
         assert_eq!(cfg.max_depth, 2);
-        assert_eq!(cfg.config_version, 15);
+        assert_eq!(cfg.config_version, default_config_version());
         assert_eq!(cfg.active_profile_id, "dotnet");
         assert!(!cfg.profiles.is_empty());
         assert_eq!(cfg.agents.len(), 6);
@@ -2930,7 +2960,7 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(loaded.roots.len(), 2);
         assert_eq!(loaded.max_depth, 3);
-        assert_eq!(loaded.config_version, 15);
+        assert_eq!(loaded.config_version, default_config_version());
     }
 
     #[test]
@@ -3692,7 +3722,7 @@ mod tests {
     fn sort_mode_default_is_last_used() {
         let cfg = AppConfig::default();
         assert_eq!(cfg.main_sort_mode, RepoSortMode::LastUsed);
-        assert_eq!(cfg.config_version, 15);
+        assert_eq!(cfg.config_version, default_config_version());
     }
 
     #[test]
@@ -3776,7 +3806,7 @@ mod tests {
         );
         let cfg = AppConfig::default();
         assert_eq!(cfg.merge_requests, mr);
-        assert_eq!(cfg.config_version, 15);
+        assert_eq!(cfg.config_version, default_config_version());
     }
 
     #[test]

@@ -6,6 +6,7 @@ mod mr_checkout;
 mod mr_pull_prompt;
 mod mr_settings;
 mod new_worktree;
+mod project;
 mod pull;
 mod remove_worktree;
 pub(crate) mod repo_badges;
@@ -513,6 +514,7 @@ pub struct MyApp {
     last_config_save: Option<std::time::Instant>,
     main_view: MainView,
     work_week: work_week::WeekState,
+    projects: project::Projects,
     claude: claude_sessions::ClaudeViewState,
     /// glab-Aufrufe der Sitzung (immer `GatedRunner`, E16); Tests: `FakeGlab`
     glab: Arc<dyn GlabRunner>,
@@ -691,6 +693,7 @@ impl MyApp {
             last_config_save: None,
             main_view: MainView::Repos,
             work_week: Default::default(),
+            projects: Default::default(),
             claude: claude_sessions::ClaudeViewState::new(),
             glab,
             glab_program,
@@ -978,6 +981,7 @@ impl MyApp {
         // dirty, siehe Render-Pfad) — mit der aktuellen Config.
         sort_main_repos(&mut repos, &self.config);
         self.repos = repos;
+        self.projects.refresh();
         self.repo_sort_dirty = false;
         self.mr_after_scan();
         self.claude_after_scan();
@@ -1494,6 +1498,9 @@ impl MyApp {
     /// Neue Aktionen der Repo-Karte (Stern, Chips, `⋯`-Menü) und der
     /// Listen-Werkzeugleiste („Aufräumen …“).
     fn apply_card_actions(&mut self, ctx: &egui::Context, actions: &mut RepoListActions) {
+        if let Some((repo, file, action)) = actions.project.take() {
+            self.start_project(repo, file, action, ctx.input(|i| i.modifiers.shift));
+        }
         if let Some(path) = actions.toggle_favorite.take() {
             self.config.toggle_favorite_repo(&path);
             // Favoriten stehen oben in ihrem Abschnitt
@@ -2059,6 +2066,7 @@ impl MyApp {
         self.save_config();
         if let Some(repo) = self.repos.iter_mut().find(|r| r.path == repo_path) {
             repo.selected_solution = Some(sln_path);
+            self.projects.refresh();
         }
         self.set_status(tr_fmt(
             self.config.language,
@@ -2922,6 +2930,7 @@ impl eframe::App for MyApp {
         self.poll_pull(ctx);
         self.poll_remove_worktree(ctx);
         self.poll_cleanup(ctx);
+        self.poll_projects(ctx);
         self.maybe_refresh_mr(ctx);
         self.handle_close_request(ctx);
         // P5: gebatchte Usage-Saves hier flush (deckt auch ui()-Actions vom
@@ -2958,6 +2967,7 @@ impl eframe::App for MyApp {
         self.show_new_session_dialog(&ctx);
         self.show_mr_pull_prompt(&ctx);
         self.show_update_dialog(&ctx);
+        self.show_project_dialog(&ctx);
 
         egui::CentralPanel::default()
             .frame(
@@ -3025,6 +3035,7 @@ impl eframe::App for MyApp {
                 let sessions =
                     repo_badges::session_badges(self.claude.live_sessions(), &self.claude.scan);
                 let card_ctx = RepoListContext {
+                    projects: &self.projects.status,
                     mrs: &self.repo_mrs,
                     sessions: &sessions,
                     pulling: match &self.git_busy {
