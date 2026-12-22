@@ -49,6 +49,7 @@ const TEXTS: &[(&str, &str, &str)] = &[
     ("project_no_exe", "The build succeeded but produced no executable. Select a solution or project that builds an application.", "Der Build war erfolgreich, hat aber keine ausführbare Datei erzeugt. Wähle eine Solution oder ein Projekt mit einer Anwendung."),
     ("project_already_running", "This program is already running.", "Dieses Programm läuft bereits."),
     ("project_busy", "A build or launch is already in progress for this repository.", "Für dieses Repository läuft bereits ein Build oder Programmstart."),
+    ("project_git_busy", "Wait for the Git operation to finish before building or starting.", "Warte vor dem Bauen oder Starten, bis die Git-Operation abgeschlossen ist."),
     ("project_copy_error", "Copy details", "Details kopieren"),
     ("profile_label", "Profile:", "Profil:"),
     ("ai_label", "AI:", "AI:"),

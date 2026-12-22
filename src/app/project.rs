@@ -33,10 +33,37 @@ enum Dialog {
 }
 
 enum Outcome {
-    Built(Vec<PathBuf>),
+    Built(BuildOutputs, Option<PathBuf>),
     Missing(PathBuf),
     AlreadyRunning(PathBuf),
     Launched(PathBuf, Child, bool),
+}
+
+impl Outcome {
+    fn built(repo: &Path, file: &Path, outputs: Vec<PathBuf>, selection: Option<u64>) -> Self {
+        // Während des Builds verwirft die Oberfläche ältere Prozessabfragen.
+        let target = (repo.to_owned(), file.to_owned(), outputs);
+        let running = project::detect(std::slice::from_ref(&target)).remove(file);
+        Self::Built(
+            BuildOutputs {
+                paths: target.2,
+                selection,
+            },
+            running,
+        )
+    }
+}
+
+#[derive(Clone)]
+struct BuildOutputs {
+    paths: Vec<PathBuf>,
+    selection: Option<u64>,
+}
+
+impl BuildOutputs {
+    fn current(&self, repo: &Path, file: &Path) -> bool {
+        self.selection.is_some() && self.selection == project::selection_key(repo, file)
+    }
 }
 
 struct Job {
@@ -48,7 +75,7 @@ struct Job {
 pub(super) struct Projects {
     pub status: HashMap<PathBuf, Status>,
     /// Auch projektspezifische MSBuild-Pfade außerhalb der üblichen bin-Ordner.
-    built: HashMap<PathBuf, Vec<PathBuf>>,
+    built: HashMap<PathBuf, BuildOutputs>,
     jobs: Vec<Job>,
     children: HashMap<PathBuf, (Child, Instant)>,
     dialogs: VecDeque<Dialog>,
@@ -62,12 +89,17 @@ struct Programs {
     running: Option<PathBuf>,
 }
 
-fn inspect(mut targets: Vec<project::Watch>, discover: bool) -> HashMap<PathBuf, Programs> {
+fn inspect(
+    mut targets: Vec<project::Watch>,
+    discovery: Option<HashMap<PathBuf, BuildOutputs>>,
+) -> HashMap<PathBuf, Programs> {
     use rayon::prelude::*;
 
     targets.par_iter_mut().for_each(|(repo, file, known)| {
-        known.retain(|p| p.is_file());
-        if discover && project::supported(file) {
+        if let Some(built) = &discovery {
+            if let Some(outputs) = built.get(file).filter(|b| b.current(repo, file)) {
+                known.extend(outputs.paths.iter().filter(|p| p.is_file()).cloned());
+            }
             for path in project::discover(repo, file) {
                 if !known
                     .iter()
@@ -76,6 +108,8 @@ fn inspect(mut targets: Vec<project::Watch>, discover: bool) -> HashMap<PathBuf,
                     known.push(path);
                 }
             }
+        } else {
+            known.retain(|p| p.is_file());
         }
     });
     let mut running = project::detect(&targets);
@@ -128,6 +162,16 @@ fn program_to_start<'a>(
 }
 
 impl Projects {
+    pub(super) fn works_on(&self, repo: &Path) -> bool {
+        let same =
+            |request: &Request| AppConfig::path_key(&request.repo) == AppConfig::path_key(repo);
+        self.jobs.iter().any(|job| same(&job.request))
+            || self
+                .dialogs
+                .iter()
+                .any(|dialog| matches!(dialog, Dialog::Choose(request, _) if same(request)))
+    }
+
     pub(super) fn refresh(&mut self) {
         self.poll = None;
         self.last_poll = None;
@@ -152,14 +196,19 @@ impl Projects {
             request.file.clone(),
             vec![exe.clone()],
         );
+        let built = self.built.get(&request.file).cloned();
         let result = background(ctx, move || {
+            // Auch eine bereits geöffnete Auswahl kann nach einer Änderung
+            // des Solution-Filters noch alte Treffer enthalten.
+            let (repo, file, _) = &target;
+            let reported = built.is_some_and(|b| b.paths.contains(&exe) && b.current(repo, file));
+            if !exe.is_file() || (!reported && !project::discover(repo, file).contains(&exe)) {
+                return Ok(Outcome::Missing(exe));
+            }
             // Zwischen dem letzten Poll und der Auswahl kann die IDE
             // das Programm bereits gestartet haben.
             if let Some(path) = project::detect(&[target]).into_values().next() {
                 return Ok(Outcome::AlreadyRunning(path));
-            }
-            if !exe.is_file() {
-                return Ok(Outcome::Missing(exe));
             }
             let mut cmd = Command::new(&exe);
             if let Some(dir) = exe.parent() {
@@ -217,12 +266,13 @@ impl Projects {
                 // Bei einer neuen Suche auch ausgeschlossene Projekte aus
                 // geänderten Filtern aus der bisherigen Trefferliste entfernen.
                 let known = if discover {
-                    self.built.get(file)
+                    vec![]
                 } else {
-                    self.status.get(file).map(|s| &s.available)
-                }
-                .cloned()
-                .unwrap_or_default();
+                    self.status
+                        .get(file)
+                        .map(|s| s.available.clone())
+                        .unwrap_or_default()
+                };
                 Some((repo.path.clone(), file.clone(), known))
             })
             .collect();
@@ -231,7 +281,8 @@ impl Projects {
             if discover {
                 self.last_discovery = self.last_poll;
             }
-            self.poll = Some(background(ctx, move || inspect(targets, discover)));
+            let discovery = discover.then(|| self.built.clone());
+            self.poll = Some(background(ctx, move || inspect(targets, discovery)));
         }
     }
 }
@@ -252,8 +303,18 @@ impl MyApp {
         {
             return;
         }
+        if self.git_busy.works_on(&repo)
+            || self
+                .branch_switch
+                .as_ref()
+                .is_some_and(|(path, _)| AppConfig::path_key(path) == AppConfig::path_key(&repo))
+        {
+            self.set_status(tr(self.config.language, "project_git_busy"));
+            return;
+        }
+        let busy = self.projects.works_on(&repo);
         let status = self.projects.status.entry(file.clone()).or_default();
-        if status.building.is_some() || self.projects.jobs.iter().any(|j| j.request.repo == repo) {
+        if status.building.is_some() || busy {
             self.set_status(tr(self.config.language, "project_busy"));
             return;
         }
@@ -277,9 +338,11 @@ impl MyApp {
         }
         status.building = Some(action);
         status.last = None;
+        let repo = request.repo.clone();
         let result = background(&self.ctx, move || {
+            let selection = project::selection_key(&repo, &file);
             project::compile(&file, action == Action::Rebuild)
-                .map(Outcome::Built)
+                .map(|outputs| Outcome::built(&repo, &file, outputs, selection))
                 .map_err(|e| format!("{e:#}"))
         });
         self.projects.jobs.push(Job { request, result });
@@ -343,13 +406,17 @@ impl MyApp {
                     &[&exe.display().to_string()],
                 ));
             }
-            Ok(Outcome::Built(outputs)) => {
+            Ok(Outcome::Built(built, running)) => {
+                let outputs = built.paths.clone();
+                if !self.projects.children.contains_key(file) {
+                    status.running = running;
+                }
                 // Keine alte Ausgabe als Ersatz verwenden, falls ein Build
                 // keine EXE geliefert hat. Auch ein älterer Poll darf den
                 // gerade ermittelten Stand nicht wieder überschreiben.
                 self.projects.poll = None;
                 status.last = Some(Ok(outputs.len()));
-                self.projects.built.insert(file.clone(), outputs.clone());
+                self.projects.built.insert(file.clone(), built);
                 status.available = outputs.clone();
                 if outputs.is_empty() {
                     self.projects.fail(request.file, tr(lang, "project_no_exe"));
@@ -377,6 +444,10 @@ impl MyApp {
             };
             let job = self.projects.jobs.swap_remove(i);
             self.project_result(ctx, job.request, result);
+            // poll_scan lief in diesem Frame bereits vor den Projektaufträgen.
+            if !self.pending_branch_switches.is_empty() {
+                ctx.request_repaint();
+            }
         }
         let state = &mut self.projects;
         let mut errors = Vec::new();
@@ -471,6 +542,7 @@ impl MyApp {
             }
         });
         if close || chosen.is_some() || modal.should_close() {
+            ctx.request_repaint();
             if let (Some(Dialog::Choose(request, _)), Some(exe)) =
                 (self.projects.dialogs.pop_front(), chosen)
             {
@@ -483,6 +555,7 @@ impl MyApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::GitBusy;
 
     fn request() -> Request {
         Request {
@@ -490,6 +563,80 @@ mod tests {
             file: PathBuf::from("/worktree/App.slnf"),
             choose: false,
         }
+    }
+
+    #[test]
+    fn project_actions_wait_for_worktree_changes() {
+        let req = request();
+        let mut info = crate::git::RepoInfo::new(req.repo.clone(), "main".into(), false, false);
+        info.selected_solution = Some(req.file.clone());
+        for state in [
+            GitBusy::Pull {
+                repo: req.repo.clone(),
+            },
+            GitBusy::Remove {
+                path: req.repo.clone(),
+            },
+            GitBusy::Cleanup,
+            GitBusy::Idle,
+        ] {
+            let mut app = crate::app::tests::test_app();
+            app.repos.push(info.clone());
+            if state == GitBusy::Idle {
+                app.branch_switch = Some((req.repo.clone(), "other".into()));
+            }
+            app.set_git_busy(state);
+            app.projects
+                .status
+                .entry(req.file.clone())
+                .or_default()
+                .available = vec![req.repo.join("App.exe")];
+            for action in [Action::Start, Action::Build, Action::Rebuild] {
+                app.start_project(req.repo.clone(), req.file.clone(), action, false);
+                assert!(
+                    app.projects.jobs.is_empty(),
+                    "{action:?} during {:?}",
+                    app.git_busy
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn build_blocks_pull_and_defers_only_its_own_branch_switch() {
+        let mut app = crate::app::tests::test_app();
+        let ctx = app.ctx.clone();
+        let repo = request().repo;
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("other-worktree");
+        let (_tx, result) = mpsc::channel();
+        app.projects.jobs.push(Job {
+            request: request(),
+            result,
+        });
+        app.start_pull(repo.clone());
+        assert_eq!(app.git_busy, GitBusy::Idle);
+        app.pending_branch_switches = vec![
+            (repo.clone(), "topic".into()),
+            (other.clone(), "main".into()),
+        ];
+        app.poll_scan(&ctx);
+        assert_eq!(app.branch_switch, Some((other, "main".into())));
+        assert_eq!(app.pending_branch_switches, [(repo, "topic".into())]);
+    }
+
+    #[test]
+    fn build_does_not_block_pull_in_another_worktree() {
+        let mut app = crate::app::tests::test_app();
+        let (_tx, result) = mpsc::channel();
+        app.projects.jobs.push(Job {
+            request: request(),
+            result,
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("other-worktree");
+        app.start_pull(other.clone());
+        assert_eq!(app.git_busy, GitBusy::Pull { repo: other });
     }
 
     #[test]
@@ -504,6 +651,43 @@ mod tests {
         assert!(app.projects.dialogs.is_empty());
     }
 
+    fn built(outputs: Vec<PathBuf>) -> Outcome {
+        Outcome::built(&request().repo, &request().file, outputs, None)
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn build_detects_a_new_external_process_before_showing_the_picker() {
+        let mut app = crate::app::tests::test_app();
+        let ctx = app.ctx.clone();
+        let exe = std::env::current_exe().unwrap();
+        app.project_result(
+            &ctx,
+            request(),
+            Ok(built(vec![request().repo.join("other.exe"), exe.clone()])),
+        );
+        assert_eq!(
+            app.projects.status[&request().file].running.as_ref(),
+            Some(&exe)
+        );
+        assert!(app.projects.dialogs.is_empty());
+    }
+
+    #[test]
+    fn build_rechecks_an_external_process_that_exited_during_compilation() {
+        let mut app = crate::app::tests::test_app();
+        let ctx = app.ctx.clone();
+        let req = request();
+        let file = req.file.clone();
+        let exe = req.repo.join("exited.exe");
+        let status = app.projects.status.entry(file.clone()).or_default();
+        status.building = Some(Action::Build);
+        status.running = Some(exe.clone());
+        app.project_result(&ctx, req, Ok(built(vec![exe])));
+        assert!(app.projects.status[&file].running.is_none());
+        assert_eq!(app.projects.status[&file].building, Some(Action::Start));
+    }
+
     #[test]
     fn build_and_rebuild_prompt_for_the_application_after_success() {
         for action in [Action::Build, Action::Rebuild] {
@@ -516,7 +700,7 @@ mod tests {
                 .or_default()
                 .building = Some(action);
             let outputs = vec![req.repo.join("shop.exe"), req.repo.join("tools.exe")];
-            app.project_result(&ctx, req, Ok(Outcome::Built(outputs.clone())));
+            app.project_result(&ctx, req, Ok(built(outputs.clone())));
             let Some(Dialog::Choose(_, choices)) = app.projects.dialogs.pop_front() else {
                 panic!("{action:?} must offer to start its outputs");
             };
@@ -534,7 +718,7 @@ mod tests {
             .entry(file.clone())
             .or_default()
             .available = vec!["old.exe".into()];
-        for result in [Err("compiler failure".into()), Ok(Outcome::Built(vec![]))] {
+        for result in [Err("compiler failure".into()), Ok(built(vec![]))] {
             app.project_result(&ctx, request(), result);
             assert!(app.projects.jobs.is_empty());
             assert!(matches!(
@@ -550,7 +734,7 @@ mod tests {
         let mut app = crate::app::tests::test_app();
         let ctx = app.ctx.clone();
         let outputs = vec![PathBuf::from("first.exe"), PathBuf::from("second.exe")];
-        app.project_result(&ctx, request(), Ok(Outcome::Built(outputs)));
+        app.project_result(&ctx, request(), Ok(built(outputs)));
         let Some(Dialog::Choose(req, choices)) = app.projects.dialogs.pop_front() else {
             panic!("choose")
         };
@@ -600,19 +784,78 @@ mod tests {
     }
 
     #[test]
+    fn changed_filter_invalidates_custom_build_outputs_on_launch_and_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().to_owned();
+        let file = repo.join("App.slnf");
+        let exe = repo.join("custom.exe");
+        let select = |name: &str| {
+            std::fs::write(
+                &file,
+                format!(r#"{{"solution":{{"path":"App.sln","projects":["{name}.csproj"]}}}}"#),
+            )
+            .unwrap()
+        };
+        for name in ["A", "B"] {
+            std::fs::write(repo.join(format!("{name}.csproj")), "<Project/>").unwrap();
+        }
+        std::fs::write(&exe, "").unwrap();
+        select("A");
+        let mut app = crate::app::tests::test_app();
+        let ctx = app.ctx.clone();
+        let mut info = crate::git::RepoInfo::new(repo.clone(), "main".into(), false, false);
+        info.selected_solution = Some(file.clone());
+        app.repos.push(info);
+        let req = Request {
+            repo: repo.clone(),
+            file: file.clone(),
+            choose: true,
+        };
+        let result = Outcome::built(
+            &repo,
+            &file,
+            vec![exe.clone(), repo.join("other.exe")],
+            project::selection_key(&repo, &file),
+        );
+        app.project_result(&ctx, req, Ok(result));
+        let Some(Dialog::Choose(req, _)) = app.projects.dialogs.pop_front() else {
+            panic!("picker")
+        };
+        let discover = |app: &mut MyApp| {
+            app.projects.refresh();
+            app.projects.refresh_running(&ctx, &app.repos);
+            let found = app
+                .projects
+                .poll
+                .take()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            found[&file].available.clone()
+        };
+        assert_eq!(discover(&mut app), std::slice::from_ref(&exe));
+        select("B");
+        app.projects.launch(&ctx, req, exe, true);
+        let job = app.projects.jobs.pop().unwrap();
+        let outcome = job.result.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(outcome, Ok(Outcome::Missing(_))));
+        assert!(discover(&mut app).is_empty());
+    }
+
+    #[test]
     fn deleted_exe_is_removed_on_poll_and_rechecked_before_launch() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("Shop.sln");
         let exe = dir.path().join("Shop.exe");
         std::fs::write(&exe, "").unwrap();
         let targets = vec![(dir.path().to_owned(), file.clone(), vec![exe.clone()])];
-        let available = inspect(targets.clone(), false)
+        let available = inspect(targets.clone(), None)
             .remove(&file)
             .unwrap()
             .available;
         assert_eq!(available, std::slice::from_ref(&exe));
         std::fs::remove_file(&exe).unwrap();
-        assert!(inspect(targets, false)[&file].available.is_empty());
+        assert!(inspect(targets, None)[&file].available.is_empty());
 
         let mut app = crate::app::tests::test_app();
         let ctx = app.ctx.clone();

@@ -228,6 +228,7 @@ impl MyApp {
         let mut confirm = false;
         let mut cancel = false;
         let busy = (self.git_busy.holds_refs() && !dialog.running)
+            || self.projects.works_on(&dialog.path)
             || self.auto_fetching
             || self.branch_switch.is_some();
         let red = crate::ui::theme::COLOR_ERROR;
@@ -334,7 +335,7 @@ impl MyApp {
         let Some(dialog) = self.remove_ui.dialog.as_mut() else {
             return;
         };
-        if dialog.running || dialog.checking {
+        if dialog.running || dialog.checking || self.projects.works_on(&dialog.path) {
             return;
         }
         dialog.running = true;

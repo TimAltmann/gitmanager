@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 mod build;
 mod running;
 
+pub(crate) use running::selection_key;
+
 pub type Watch = (PathBuf, PathBuf, Vec<PathBuf>);
 
 pub fn detect(targets: &[Watch]) -> std::collections::HashMap<PathBuf, PathBuf> {

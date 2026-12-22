@@ -484,6 +484,12 @@ impl MyApp {
         if jobs.is_empty() {
             return;
         }
+        if jobs.iter().any(|candidate| {
+            matches!(&candidate.target, CleanupTarget::Worktree { path, .. } if self.projects.works_on(path))
+        }) {
+            self.set_status(tr(self.config.language, "project_busy"));
+            return;
+        }
         dialog.phase = CleanupPhase::Running;
         self.set_git_busy(GitBusy::Cleanup);
         let tx = self.cleanup_ui.tx.clone();

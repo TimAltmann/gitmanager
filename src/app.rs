@@ -414,7 +414,7 @@ impl GitBusy {
             // Der Aufräum-Worker kann mehrere Worktrees nacheinander entfernen.
             GitBusy::Cleanup => true,
             GitBusy::Pull { repo: p } | GitBusy::Remove { path: p } => {
-                AppConfig::repo_state_key(p) == AppConfig::repo_state_key(path)
+                AppConfig::path_key(p) == AppConfig::path_key(path)
             }
             _ => false,
         }
@@ -1184,14 +1184,14 @@ impl MyApp {
         // Tray-Switches laufen headless: Main öffnet sich nie von selbst
         // (der Dialog bei Änderungen wartet in `branch_dialog`, Popup bleibt offen).
         // Dedup: pro Repo nur der letzte Klick (keine verschwendeten Zwischen-Switches).
-        // Wechsel auf einem Pfad, an dem Pull/Entfernen gerade arbeitet,
+        // Wechsel auf einem Pfad mit Pull, Entfernen oder Projektauftrag
         // bleiben in der Queue und laufen nach dessen Ende.
         // Einer zur Zeit (Worker); die übrigen bleiben in der Queue.
         if self.branch_switch.is_none() && !self.pending_branch_switches.is_empty() {
             let (deferred, ready): (Vec<_>, Vec<_>) =
                 std::mem::take(&mut self.pending_branch_switches)
                     .into_iter()
-                    .partition(|(path, _)| self.git_busy.works_on(path));
+                    .partition(|(path, _)| self.branch_switch_blocked(path));
             let mut ready = dedup_branch_switches(ready).into_iter();
             let next = ready.next();
             self.pending_branch_switches = ready.chain(deferred).collect();
@@ -2102,11 +2102,15 @@ impl MyApp {
         self.record_usage(path, UsageType::Open);
     }
 
+    fn branch_switch_blocked(&self, path: &Path) -> bool {
+        self.git_busy.works_on(path) || self.projects.works_on(path)
+    }
+
     /// Startet den Wechsel im Hintergrund. Das Ergebnis kommt als
     /// `ScanResult::BranchSwitched` (`on_branch_switched`); bis dahin zeigen
     /// Statusleiste, Karte und Tray den laufenden Wechsel.
     fn start_branch_switch(&mut self, repo_path: PathBuf, target_branch: String, mode: SwitchMode) {
-        if self.branch_switch.is_some() {
+        if self.branch_switch.is_some() || self.branch_switch_blocked(&repo_path) {
             // Dialog-Buttons sind währenddessen gesperrt; ein Wechsel aus
             // der Liste oder dem Tray wartet in der Queue
             if mode == SwitchMode::Ask {
@@ -2716,7 +2720,7 @@ impl MyApp {
             || self
                 .branch_dialog
                 .as_ref()
-                .is_some_and(|dlg| self.git_busy.works_on(&dlg.repo_path));
+                .is_some_and(|dlg| self.branch_switch_blocked(&dlg.repo_path));
         if let Some(dlg) = &mut self.branch_dialog {
             let repo_path = dlg.repo_path.clone();
             let target_branch = dlg.target_branch.clone();
@@ -3373,7 +3377,7 @@ mod tests {
             let queued = app
                 .pending_branch_switches
                 .iter()
-                .any(|(path, _)| !app.git_busy.works_on(path));
+                .any(|(path, _)| !app.branch_switch_blocked(path));
             if !app.git_busy.holds_refs() && app.branch_switch.is_none() && !queued {
                 return;
             }

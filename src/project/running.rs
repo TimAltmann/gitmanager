@@ -81,24 +81,50 @@ fn discover_project(project: &Path, root: &Path, found: &mut Vec<PathBuf>) {
     dirs.retain(|d| key(d).starts_with(root) && d.is_dir());
     // Nur benannte Zielverzeichnisse prüfen. Ein bin-Ordner kann Tausende
     // fremde DLLs, Tools und Kopien früherer Veröffentlichungen enthalten.
-    for fields in [
-        ["TargetFramework", "TargetFrameworks"],
-        ["RuntimeIdentifier", "RuntimeIdentifiers"],
+    for (flag, single, multiple) in [
+        (
+            "AppendTargetFrameworkToOutputPath",
+            "TargetFramework",
+            "TargetFrameworks",
+        ),
+        (
+            "AppendRuntimeIdentifierToOutputPath",
+            "RuntimeIdentifier",
+            "RuntimeIdentifiers",
+        ),
     ] {
-        let before = dirs.len();
-        for value in fields
-            .into_iter()
-            .flat_map(|field| properties(&doc, field))
+        if properties(&doc, flag)
+            .last()
+            .is_some_and(|s| s.eq_ignore_ascii_case("false"))
+        {
+            continue;
+        }
+        let explicit = properties(&doc, single).next().is_some();
+        let field = if explicit { single } else { multiple };
+        let values: Vec<_> = properties(&doc, field)
             .flat_map(|s| s.split(';'))
             .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != ".." && !s.contains(['/', '\\', ':', '$']))
-        {
-            for i in 0..before {
-                let dir = dirs[i].join(value);
-                if dir.is_dir() {
-                    dirs.push(dir);
-                }
+            .filter(|s| !s.is_empty())
+            .collect();
+        if values.is_empty() {
+            continue;
+        }
+        // RuntimeIdentifiers listet mögliche Restore-Ziele. Erst ein
+        // konkreter RuntimeIdentifier macht den Unterordner verpflichtend.
+        let parents = std::mem::take(&mut dirs);
+        for value in values {
+            if matches!(value, "." | "..") || value.contains(['/', '\\', ':', '$']) {
+                continue;
             }
+            dirs.extend(
+                parents
+                    .iter()
+                    .map(|dir| dir.join(value))
+                    .filter(|dir| dir.is_dir()),
+            );
+        }
+        if field == "RuntimeIdentifiers" {
+            dirs.extend(parents);
         }
     }
     for path in dirs
@@ -203,12 +229,41 @@ fn is_project(file: &Path) -> bool {
     })
 }
 
+/// MSBuild kann Ausgaben außerhalb von bin melden. Ihre Zuordnung gilt
+/// nur für die Solution, den Filter und die Projektdateien dieses Builds.
+pub(crate) fn selection_key(repo: &Path, file: &Path) -> Option<u64> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let mut hash = DefaultHasher::new();
+    let contents = std::fs::read(file).ok()?;
+    contents.hash(&mut hash);
+    if !is_project(file) {
+        let root = key(&repo.canonicalize().ok()?);
+        let text = std::str::from_utf8(&contents).ok()?;
+        let file = file.canonicalize().ok()?;
+        for path in solution_projects(&file, text)?
+            .iter()
+            .filter(|p| is_project(p) && key(p).starts_with(&root))
+        {
+            let project = path.canonicalize().ok()?;
+            if key(&project).starts_with(&root) && project.is_file() {
+                std::fs::read(project).ok()?.hash(&mut hash);
+            }
+        }
+    }
+    Some(hash.finish())
+}
+
 fn projects(file: &Path) -> Option<Vec<PathBuf>> {
-    let base = file.parent()?;
     if is_project(file) {
         return Some(vec![file.to_owned()]);
     }
     let text = std::fs::read_to_string(file).ok()?;
+    solution_projects(file, &text)
+}
+
+fn solution_projects(file: &Path, text: &str) -> Option<Vec<PathBuf>> {
+    let base = file.parent()?;
     let text = text.trim_start_matches('\u{feff}');
     let join = |root: &Path, path: &str| root.join(path.replace('\\', "/"));
     let paths = match file.extension()?.to_str()?.to_ascii_lowercase().as_str() {
@@ -364,6 +419,42 @@ mod tests {
         assert!(discover(&first, &filter).is_empty());
         assert_eq!(discover(&second, &other), [expected]);
         assert!(discover(&first, &other).is_empty());
+    }
+
+    #[test]
+    fn discover_only_uses_the_configured_sdk_output_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let configure = |props: &str| {
+            write(
+                root,
+                "App.csproj",
+                &format!(
+                    r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>
+                <OutputType>Exe</OutputType>
+                <TargetFramework>net8.0</TargetFramework>
+                {props}
+            </PropertyGroup></Project>"#
+                ),
+            )
+        };
+        let flat = write(root, "bin/Debug/App.exe", "");
+        assert!(discover(root, &configure("")).is_empty());
+        let framework = write(root, "bin/Debug/net8.0/App.exe", "");
+        let runtime = write(root, "bin/Debug/win-x64/App.exe", "");
+        let both = write(root, "bin/Debug/net8.0/win-x64/App.exe", "");
+        let rid = "<RuntimeIdentifier>win-x64</RuntimeIdentifier>";
+        let no_rid =
+            "<AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>";
+        let no_tfm = "<AppendTargetFrameworkToOutputPath>False</AppendTargetFrameworkToOutputPath>";
+        for (props, expected) in [
+            (rid.to_owned(), both),
+            (format!("{rid}{no_rid}"), framework),
+            (format!("{rid}{no_tfm}"), runtime),
+            (format!("{rid}{no_tfm}{no_rid}"), flat),
+        ] {
+            assert_eq!(discover(root, &configure(&props)), [expected], "{props}");
+        }
     }
 
     #[test]

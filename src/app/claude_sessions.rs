@@ -460,17 +460,19 @@ impl MyApp {
     }
 
     fn apply_live_poll(&mut self, poll: LivePoll) {
-        self.claude.codex_checked = poll.includes_codex;
-        let has_codex = poll.codex.is_some();
-        let snapshot = poll.codex.unwrap_or_default();
-        if snapshot.changed(&self.claude.codex) {
-            self.claude.rescan_pending = true;
-            self.claude.codex_retry_interval = RESCAN_ON_LIVE_CHANGE;
-            self.claude.codex_gave_up = None;
+        // Bei Lesefehlern bekannte Sperren behalten und erst nach einer
+        // erfolgreichen Prüfung wieder „Fortsetzen“ anbieten.
+        self.claude.codex_checked = poll.codex.is_some();
+        if let Some(snapshot) = poll.codex {
+            if snapshot.changed(&self.claude.codex) {
+                self.claude.rescan_pending = true;
+                self.claude.codex_retry_interval = RESCAN_ON_LIVE_CHANGE;
+                self.claude.codex_gave_up = None;
+            }
+            self.claude.codex = Arc::new(snapshot);
         }
-        self.claude.codex = Arc::new(snapshot);
         self.apply_live_result(poll.claude);
-        if has_codex || (self.claude.scanned_once && !poll.includes_codex) {
+        if self.claude.codex_checked || (self.claude.scanned_once && !poll.includes_codex) {
             self.claude.live_backoff_until = None;
         }
     }
@@ -1231,6 +1233,46 @@ mod tests {
         });
         assert!(matches!(
             app.claude.session_target("codex:b"),
+            Some(SessionTarget::Resume(_))
+        ));
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn failed_codex_poll_preserves_locks_and_blocks_resume_until_recovery() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("thread-writer-locks");
+        let id = "019b1122-aabb-7ccd-8eff-000011112222";
+        let key = format!("codex:{id}");
+        let mut app = test_app();
+        app.apply_claude_result(SessionScan {
+            entries: vec![entry(&key), entry("codex:other")],
+            ..Default::default()
+        });
+        let poll = |app: &mut MyApp| {
+            app.apply_live_poll(LivePoll {
+                claude: Some(vec![]),
+                includes_codex: true,
+                codex: app.claude.codex.poll(home.path(), &app.claude.targets),
+            });
+        };
+        poll(&mut app);
+        assert!(app.claude.session_target(&key).is_none());
+        std::fs::create_dir(&dir).unwrap();
+        let lock = std::fs::File::create(dir.join(format!("{id}.lock"))).unwrap();
+        lock.lock().unwrap();
+        poll(&mut app);
+        assert!(app.claude.codex.writer_locked(&key));
+        assert!(app.claude.session_target("codex:other").is_some());
+        drop(lock);
+        std::fs::remove_dir_all(&dir).unwrap();
+        poll(&mut app);
+        assert!(app.claude.codex.writer_locked(&key));
+        assert!(app.claude.session_target("codex:other").is_none());
+        std::fs::create_dir(&dir).unwrap();
+        poll(&mut app);
+        assert!(matches!(
+            app.claude.session_target(&key),
             Some(SessionTarget::Resume(_))
         ));
     }

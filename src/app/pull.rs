@@ -82,6 +82,10 @@ impl MyApp {
         if self.refuse_while_busy() {
             return;
         }
+        if self.projects.works_on(&path) {
+            self.set_status(tr(self.config.language, "project_busy"));
+            return;
+        }
         self.set_git_busy(GitBusy::Pull { repo: path.clone() });
         let tx = self.pull_ui.tx.clone();
         std::thread::spawn(move || {
