@@ -3,8 +3,9 @@
 # Branches, ahead/behind, Änderungen, Konflikt, verwaiste Upstreams).
 # Remotes zeigen auf gitlab.example.com, ohne Netz: Remote-Branches sind lokale Refs.
 set -euo pipefail
-CODE="${DEMO_HOME:?}/Code"
-rm -rf "$CODE" && mkdir -p "$CODE"
+[[ -f /.dockerenv && ${DEMO_HOME:-} == /home/demo && $HOME == /home/demo ]] || exit 1
+CODE="$DEMO_HOME/Code"
+mkdir "$CODE"
 
 export GIT_AUTHOR_NAME="Alex Berger" GIT_AUTHOR_EMAIL="alex.berger@example.com"
 export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
@@ -56,6 +57,16 @@ track "$W" feature/checkout-redesign
 commit "$W" src/Checkout/CheckoutPage.cs "Redesign checkout summary"
 commit "$W" src/Checkout/CheckoutPage.cs "Show delivery estimate"
 git -C "$R" worktree add -q "$CODE/review/shop-backend-mr-134" feature/region-prices
+if [[ ${DEMO_SCENE:-} == build ]]; then
+  # Startbares Beispielprogramm nur für die Aufnahme von „Start“ und „Running“
+  mkdir -p "$W/src/ShopBackend/bin/Debug/net8.0"
+  printf 'Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ShopBackend", "src\\ShopBackend\\ShopBackend.csproj", "{22222222-2222-2222-2222-222222222222}"\nEndProject\n' >> "$W/ShopBackend.sln"
+  printf '<Project Sdk="Microsoft.NET.Sdk">\n  <PropertyGroup>\n    <OutputType>Exe</OutputType>\n    <TargetFramework>net8.0</TargetFramework>\n  </PropertyGroup>\n</Project>\n' > "$W/src/ShopBackend/ShopBackend.csproj"
+  echo "bin/" >> "$W/.git/info/exclude"
+  printf '#!/bin/sh\nexec sleep 600\n' > "$W/src/ShopBackend/bin/Debug/net8.0/ShopBackend.exe"
+  chmod +x "$W/src/ShopBackend/bin/Debug/net8.0/ShopBackend.exe"
+  commit "$W" src/Checkout/CheckoutPage.cs "Show the total before checkout"
+fi
 
 # payment-service: main ist 3 Commits hinter origin/main
 R="$CODE/payment-service"
@@ -123,4 +134,12 @@ commit "$R" src/Stock/StockLevel.cs "Track stock per bin"
 git -C "$R" checkout -q feature/warehouse-transfer-reservations-with-partial-allocation
 git -C "$R" merge -q tmp-main >/dev/null 2>&1 || true
 git -C "$R" branch -q -D tmp-main 2>/dev/null || true
+# Lokale Bare-Repos für das Aufräumen. Nur die simulierten origin-Branches
+# exportieren, damit die verschwundenen Upstreams auch wirklich fehlen.
+for repo in "$CODE"/*; do
+  [[ -d "$repo/.git" ]] || continue
+  mirror="$HOME/remotes/$(basename "$repo").git"
+  git init -q --bare -b main "$mirror"
+  git -C "$mirror" fetch -q "$repo" 'refs/remotes/origin/*:refs/heads/*'
+done
 echo "demo repos: $(find "$CODE" -maxdepth 3 -name .git | wc -l)"

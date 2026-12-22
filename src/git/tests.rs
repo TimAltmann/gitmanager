@@ -233,6 +233,25 @@ fn is_dirty_clean_false() {
 }
 
 #[test]
+fn status_queries_leave_the_index_untouched() {
+    let dir = tempdir().unwrap();
+    let repo = init_repo_with_commit(dir.path(), "main");
+    let index = repo.path().join("index");
+    let before = fs::read(&index).unwrap();
+    // Nur die Dateizeit ändern, damit libgit2 den Stat-Cache erneuern könnte.
+    fs::File::options()
+        .write(true)
+        .open(dir.path().join("README.md"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(60))
+        .unwrap();
+    assert_eq!(dirty_at(dir.path()), Some(false));
+    assert_eq!(fs::read(&index).unwrap(), before);
+    assert_eq!(get_detailed_status(&repo), (Vec::new(), false));
+    assert_eq!(fs::read(&index).unwrap(), before);
+}
+
+#[test]
 fn is_dirty_modified_true() {
     let dir = tempdir().unwrap();
     let repo = init_repo_with_commit(dir.path(), "main");
@@ -1317,7 +1336,7 @@ fn stash_and_checkout_on_unborn_head_switches_without_stash() {
     init_repo_with_commit(upstream.path(), "main");
     let dir = tempdir().unwrap();
     let mut opts = git2::RepositoryInitOptions::new();
-    opts.initial_head("trunk");
+    opts.initial_head("trunk").unwrap();
     let repo = Repository::init_opts(dir.path(), &opts).unwrap();
     let mut remote = repo
         .remote("origin", upstream.path().to_str().unwrap())
@@ -1609,7 +1628,7 @@ fn checkout_force_remote_only_branch_attaches_local_branch() {
     let local = repo.find_branch("only-remote", BranchType::Local).unwrap();
     assert_eq!(
         local.upstream().unwrap().name().unwrap(),
-        Some("origin/only-remote")
+        "origin/only-remote"
     );
     assert!(!is_dirty(&repo), "Force verwirft die Änderung");
     assert!(c1.join("r.txt").exists());
@@ -1630,7 +1649,7 @@ fn checkout_safe_remote_only_branch_creates_tracking_branch() {
     let local = repo.find_branch("feature/x", BranchType::Local).unwrap();
     assert_eq!(
         local.upstream().unwrap().name().unwrap(),
-        Some("origin/feature/x")
+        "origin/feature/x"
     );
 }
 
@@ -1745,30 +1764,116 @@ fn checkout_rejects_branch_checked_out_in_linked_worktree() {
 }
 
 #[test]
+fn reftable_checkout_preserves_both_worktrees_and_their_branches() {
+    // Auch mit älterem System-git testbar: das Reftable-Repo mit libgit2 anlegen.
+    let dir = tempdir().unwrap();
+    let main = dir.path().join("main");
+    let wt = dir.path().join("wt");
+    let mut opts = git2::RepositoryInitOptions::new();
+    opts.ref_format(git2::RefFormat::Reftable);
+    opts.initial_head("main").unwrap();
+    let repo = Repository::init_opts(&main, &opts).unwrap();
+    assert_eq!(get_branch(&repo), ("main".into(), false));
+    let sig = git2::Signature::now("Test", "test@test.com").unwrap();
+    let mut builder = repo.treebuilder(None).unwrap();
+    let empty = repo.find_tree(builder.write().unwrap()).unwrap();
+    let initial = repo
+        .commit(Some("HEAD"), &sig, &sig, "init", &empty, &[])
+        .unwrap();
+    let first = repo.find_commit(initial).unwrap();
+    repo.branch("feat", &first, false).unwrap();
+    builder
+        .insert("a", repo.blob(b"changed").unwrap(), 0o100644)
+        .unwrap();
+    let tree = repo.find_tree(builder.write().unwrap()).unwrap();
+    let next = repo
+        .commit(Some("HEAD"), &sig, &sig, "next", &tree, &[&first])
+        .unwrap();
+    repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
+        .unwrap();
+    repo.reference("refs/remotes/origin/feat", next, false, "fetch")
+        .unwrap();
+    add_worktree(&main, &wt, "feat").unwrap();
+
+    for (from, target) in [(&main, "origin/feat"), (&main, "feat"), (&wt, "main")] {
+        let err = checkout_branch(from, target).unwrap_err();
+        assert_eq!(ref_oid(&wt, "HEAD"), initial);
+        assert_eq!(ref_oid(&main, "HEAD"), next);
+        assert!(!dirty(&wt) && !dirty(&main));
+        assert!(
+            matches!(
+                err.downcast_ref::<BranchSwitchBlocked>(),
+                Some(BranchSwitchBlocked::CheckedOutElsewhere { .. })
+            ),
+            "{err}"
+        );
+    }
+    assert!(matches!(
+        prepare_mr_branch(&main, &mr_plan("feat")),
+        Err(CheckoutError::CheckedOutElsewhere { .. })
+    ));
+    assert_eq!(ref_oid(&wt, "HEAD"), initial);
+}
+
+#[test]
+fn worktree_entry_without_gitdir_only_blocks_while_locked() {
+    // Wie `git worktree prune`: ohne `gitdir` verwaist, außer `git worktree
+    // add` legt den Eintrag gerade an und hat ihn deshalb gesperrt.
+    let base = tempdir().unwrap();
+    let main = base.path().join("main");
+    init_repo_with_commit(&main, "main");
+    git_cmd(&main, &["branch", "free"]);
+    let admin = main.join(".git/worktrees/stale");
+    fs::create_dir_all(&admin).unwrap();
+    fs::write(admin.join("locked"), "initializing").unwrap();
+    assert!(checkout_branch(&main, "free").is_err());
+    fs::remove_file(admin.join("locked")).unwrap();
+    checkout_branch(&main, "free").unwrap();
+    assert_eq!(head_target(&main), "refs/heads/free");
+}
+
+#[test]
 fn branch_checked_out_elsewhere_reads_all_worktrees() {
     // E15: Haupt-Worktree und verknüpfte Worktrees, der eigene zählt nicht.
     let base = tempdir().unwrap();
     let c1 = origin_and_clone_with_feature(base.path());
     let wt = base.path().join("wt");
     git_cmd(&c1, &["worktree", "add", wt.to_str().unwrap(), "feature/x"]);
+    fs::write(c1.join(".git/worktrees/desktop.ini"), "").unwrap();
     let main_repo = Repository::open(&c1).unwrap();
     assert_eq!(
-        branch_checked_out_elsewhere(&main_repo, "feature/x").map(|p| canon(&p)),
+        branch_checked_out_elsewhere(&main_repo, "feature/x")
+            .unwrap()
+            .map(|p| canon(&p)),
         Some(canon(&wt))
     );
-    assert_eq!(branch_checked_out_elsewhere(&main_repo, "main"), None);
-    assert_eq!(branch_checked_out_elsewhere(&main_repo, "other"), None);
+    assert_eq!(
+        branch_checked_out_elsewhere(&main_repo, "main").unwrap(),
+        None
+    );
+    assert_eq!(
+        branch_checked_out_elsewhere(&main_repo, "other").unwrap(),
+        None
+    );
     let wt_repo = Repository::open(&wt).unwrap();
     assert_eq!(
-        branch_checked_out_elsewhere(&wt_repo, "main").map(|p| canon(&p)),
+        branch_checked_out_elsewhere(&wt_repo, "main")
+            .unwrap()
+            .map(|p| canon(&p)),
         Some(canon(&c1))
     );
-    assert_eq!(branch_checked_out_elsewhere(&wt_repo, "feature/x"), None);
+    assert_eq!(
+        branch_checked_out_elsewhere(&wt_repo, "feature/x").unwrap(),
+        None
+    );
     drop(wt_repo);
     // Verwaister Worktree (Ordner gelöscht, nicht gesperrt) zählt wie
     // bei `git worktree prune` nicht mehr.
     fs::remove_dir_all(&wt).unwrap();
-    assert_eq!(branch_checked_out_elsewhere(&main_repo, "feature/x"), None);
+    assert_eq!(
+        branch_checked_out_elsewhere(&main_repo, "feature/x").unwrap(),
+        None
+    );
     drop(main_repo);
     checkout_branch(&c1, "feature/x").unwrap();
     assert_eq!(head_target(&c1), "refs/heads/feature/x");
@@ -1786,7 +1891,9 @@ fn branch_checked_out_elsewhere_normalizes_relative_gitdir() {
     // <c1>/.git/worktrees/wt → vier Ebenen hoch bis base.
     fs::write(c1.join(".git/worktrees/wt/gitdir"), "../../../../wt/.git\n").unwrap();
     let repo = Repository::open(&c1).unwrap();
-    let path = branch_checked_out_elsewhere(&repo, "feature/x").expect("Worktree erkannt");
+    let path = branch_checked_out_elsewhere(&repo, "feature/x")
+        .unwrap()
+        .expect("Worktree erkannt");
     assert!(
         !path.components().any(|c| c == Component::ParentDir),
         "kein `..` im Pfad: {}",
@@ -2438,6 +2545,23 @@ fn create_worktree_from_remote_branch_rejects_diverged_local() {
 }
 
 #[test]
+fn create_worktree_prefers_start_branch_over_same_named_tag() {
+    let base = tempdir().unwrap();
+    let c1 = origin_and_clone_with_feature(base.path());
+    let feature = ref_oid(&c1, "refs/heads/feature/x");
+    for (name, start) in [("local", "feature/x"), ("remote", "origin/feature/x")] {
+        git_cmd(&c1, &["tag", start, "main"]);
+        let target = base.path().join(name);
+        let branch = WorktreeBranch::New {
+            name: name.into(),
+            start: Some(start.into()),
+        };
+        create_worktree(&c1, &target, &branch).unwrap();
+        assert_eq!(ref_oid(&target, "HEAD"), feature, "{start}");
+    }
+}
+
+#[test]
 fn create_worktree_with_new_branch_from_head_and_start() {
     let base = tempdir().unwrap();
     let c1 = origin_and_clone_with_feature(base.path());
@@ -2704,6 +2828,56 @@ fn get_repo_info_lists_other_worktrees() {
     fs::create_dir(&other).unwrap();
     init_repo_with_commit(&other, "main");
     assert!(get_repo_info(other).unwrap().worktrees.is_empty());
+}
+
+#[test]
+fn get_repo_info_keeps_healthy_worktrees_when_an_admin_is_broken() {
+    let base = tempdir().unwrap();
+    let main = base.path().join("main");
+    let repo = init_repo_with_commit(&main, "main");
+    let first = base.path().join("a");
+    let last = base.path().join("z");
+    repo.worktree("a", &first, None).unwrap();
+    repo.worktree("z", &last, None).unwrap();
+    git_cmd(&main, &["branch", "free"]);
+    let broken = main.join(".git/worktrees/broken");
+    fs::create_dir_all(broken.join("gitdir")).unwrap();
+
+    let heads = |root: &Path| {
+        get_repo_info(root.to_path_buf())
+            .unwrap()
+            .worktrees
+            .into_iter()
+            .map(|w| (canon(&w.path), w.branch.unwrap()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        heads(&main),
+        [(canon(&first), "a".into()), (canon(&last), "z".into())]
+    );
+    assert_eq!(
+        heads(&first),
+        [(canon(&main), "main".into()), (canon(&last), "z".into())]
+    );
+    // Beim Wechsel muss die unvollständige Prüfung weiterhin abbrechen
+    // und den defekten Eintrag nennen.
+    let err = checkout_branch(&main, "free").unwrap_err();
+    assert!(err.to_string().contains("broken"), "{err}");
+    let german = crate::app::branch_switch_error_detail(crate::i18n::Language::De, &err);
+    let english = crate::app::branch_switch_error_detail(crate::i18n::Language::En, &err);
+    assert!(
+        german.contains("nicht geprüft") && german.contains("broken"),
+        "{german}"
+    );
+    assert!(
+        english.contains("Could not check") && english.contains("broken"),
+        "{english}"
+    );
+    assert!(matches!(
+        err.downcast_ref::<CheckoutError>(),
+        Some(CheckoutError::WorktreeUnreadable { .. })
+    ));
+    assert_eq!(head_target(&main), "refs/heads/main");
 }
 
 #[test]

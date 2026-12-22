@@ -85,11 +85,11 @@ pub fn preselect(
 
 /// Suche: jedes Wort muss in Name, Branch, Pfad oder Haupt-Repo vorkommen.
 pub fn target_matches_search(t: &NewSessionTarget, query: &str) -> bool {
-    let path = t.path.display().to_string();
+    let path = t.path.to_string_lossy();
     let fields = [
         t.name.as_str(),
         t.branch.as_deref().unwrap_or(""),
-        path.as_str(),
+        &path,
         t.main_name.as_deref().unwrap_or(""),
     ];
     matches_words(&fields, query)

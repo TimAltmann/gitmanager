@@ -173,6 +173,10 @@ pub fn get_branch(repo: &Repository) -> (String, bool) {
             ("detached".to_string(), true)
         }
         Err(e) => {
+            // Ein noch ungeborener Branch hat nur einen symbolischen HEAD.
+            if let Ok(Some(name)) = head_branch(repo) {
+                return (name, false);
+            }
             if let Some(name) = parse_head_file(repo.path()) {
                 return (name, false);
             }
@@ -182,13 +186,23 @@ pub fn get_branch(repo: &Repository) -> (String, bool) {
     }
 }
 
+/// Über die Ref-Datenbank lesen. Bei Reftable enthält die Datei HEAD nur
+/// den Platzhalter refs/heads/.invalid, auch für verknüpfte Worktrees.
+fn head_branch(repo: &Repository) -> Result<Option<String>, git2::Error> {
+    let head = repo.find_reference("HEAD")?;
+    Ok(head
+        .symbolic_target()?
+        .and_then(|name| name.strip_prefix("refs/heads/"))
+        .map(str::to_owned))
+}
+
 fn parse_head_file(git_dir: &Path) -> Option<String> {
     let head_path = git_dir.join("HEAD");
     let content = std::fs::read_to_string(head_path).ok()?;
     let content = content.trim();
     if let Some(stripped) = content.strip_prefix("ref: ") {
         if let Some(branch) = stripped.strip_prefix("refs/heads/") {
-            return Some(branch.to_string());
+            return (branch != ".invalid").then(|| branch.to_string());
         }
         return Some(stripped.to_string());
     }
@@ -220,12 +234,20 @@ pub fn dirty_at(path: &Path) -> Option<bool> {
     try_dirty_count(&repo).map(|count| count > 0)
 }
 
-fn try_dirty_count(repo: &Repository) -> Option<usize> {
+/// Statusabfragen laufen neben anderen Git-Clients. libgit2 2 aktualisiert
+/// sonst den Stat-Cache auf der Platte und belegt dabei index.lock.
+fn status_options() -> StatusOptions {
     let mut opts = StatusOptions::new();
-    opts.include_untracked(true)
+    opts.update_index(false)
+        .include_untracked(true)
         .recurse_untracked_dirs(false)
         .include_ignored(false)
         .include_unmodified(false);
+    opts
+}
+
+fn try_dirty_count(repo: &Repository) -> Option<usize> {
+    let mut opts = status_options();
     repo.statuses(Some(&mut opts)).ok().map(|s| s.len())
 }
 
@@ -243,7 +265,7 @@ pub fn global_user_email() -> Option<String> {
 /// ungültige SHA, kein HEAD).
 pub fn head_contains(path: &Path, sha: &str) -> Option<bool> {
     let repo = Repository::open(path).ok()?;
-    let oid = git2::Oid::from_str(sha).ok()?;
+    let oid = git2::Oid::from_str_ext(sha, repo.object_format()).ok()?;
     let head = repo.head().ok()?.peel_to_commit().ok()?.id();
     if head == oid {
         return Some(true);
@@ -309,13 +331,7 @@ pub const DETAILED_STATUS_CAP: usize = 100;
 /// trunkiert, `truncated` sagt ob gekappt wurde — F1#F3: bei exakt CAP
 /// Einträgen ist nichts abgeschnitten, Label ohne "+").
 pub fn get_detailed_status(repo: &Repository) -> (Vec<String>, bool) {
-    let mut opts = StatusOptions::new();
-    opts.include_untracked(true)
-        // P4: kein recurse in untracked Dirs auf dem UI-Thread — bei großen
-        // Repos (node_modules/target) sonst hunderte ms Freeze. Top-Level
-        // reicht für den Dialog; Details sieht man in der IDE.
-        .recurse_untracked_dirs(false)
-        .include_ignored(false);
+    let mut opts = status_options();
     let mut files = Vec::new();
     if let Ok(statuses) = repo.statuses(Some(&mut opts)) {
         for entry in statuses.iter().take(DETAILED_STATUS_CAP + 1) {
@@ -366,7 +382,7 @@ pub fn list_branches_in(repo: &Repository) -> Vec<String> {
     // Lokale Branches
     if let Ok(iter) = repo.branches(Some(BranchType::Local)) {
         for b in iter.flatten() {
-            if let Ok(Some(name)) = b.0.name() {
+            if let Ok(name) = b.0.name() {
                 branches.push(name.to_string());
             } else if let Ok(sh) = b.0.get().shorthand() {
                 branches.push(sh.to_string());
@@ -487,12 +503,9 @@ pub fn ahead_behind_in(repo: &Repository) -> (usize, usize) {
     if let Ok(remotes) = repo.remotes() {
         // L5: `origin` zuerst prüfen — bei Forks (origin+upstream) würde
         // alphabetisch sonst der falsche Remote den Zähler liefern.
-        let mut names: Vec<String> = remotes
-            .iter()
-            .filter_map(|r| r.ok().flatten().map(|n| n.to_string()))
-            .collect();
-        names.sort_by_key(|n| (n != "origin", n.clone()));
-        for remote_name in &names {
+        let mut names: Vec<_> = remotes.iter().flatten().collect();
+        names.sort_unstable_by_key(|&n| (n != "origin", n));
+        for remote_name in names {
             // F2#2: Graph-Fehler → nächsten Remote versuchen.
             if let Some(counts) = against_remote(remote_name) {
                 return counts;
@@ -544,7 +557,9 @@ pub fn get_repo_info(path: PathBuf) -> Option<RepoInfo> {
     info.remotes = read_remotes(&repo);
     info.common_dir = canonical_key_path(repo.commondir());
     info.dirty_files = dirty_files;
-    info.worktrees = other_worktrees(&repo);
+    // Beim Scan nur den jeweils unlesbaren Worktree auslassen.
+    // Vor einem Wechsel wird die Prüfung mit Fehlerweitergabe wiederholt.
+    info.worktrees = other_worktrees(&repo).filter_map(Result::ok).collect();
     info.is_linked_worktree = repo.is_worktree();
     info.state = repo_state_of(&repo, dirty_files);
     info.last_commit = last_commit_of(&repo);
@@ -553,29 +568,42 @@ pub fn get_repo_info(path: PathBuf) -> Option<RepoInfo> {
 
 /// K1: die übrigen Worktrees desselben Repos mit ihrem Branch – bei einem
 /// verknüpften Worktree der Haupt-Worktree (nicht bei Bare), dazu die
-/// verknüpften außer dem eigenen, nach Admin-Ordner sortiert. Liest nur
-/// Dateien unter `commondir` (ein `readdir` je Repo); verwaiste Einträge
+/// verknüpften außer dem eigenen, nach Admin-Ordner sortiert. Verwaiste Einträge
 /// (Ordner gelöscht, nicht gesperrt) fehlen wie bei `git worktree prune`.
-pub(super) fn other_worktrees(repo: &Repository) -> Vec<WorktreeHead> {
-    let branch_of = |git_dir: &Path| {
-        head_symref(git_dir).and_then(|r| r.strip_prefix("refs/heads/").map(str::to_string))
-    };
+/// Fehler je Eintrag liefern, damit der Scan die übrigen Treffer behält.
+fn other_worktrees(repo: &Repository) -> impl Iterator<Item = Result<WorktreeHead, CheckoutError>> {
     let common = repo.commondir();
+    let unreadable = |path: &Path, e: anyhow::Error| CheckoutError::WorktreeUnreadable {
+        path: path.to_path_buf(),
+        reason: format!("{e:#}"),
+    };
     let mut heads = Vec::new();
     if repo.is_worktree() {
-        let main = Repository::open(common).ok();
-        if let Some(workdir) = main.as_ref().and_then(|r| r.workdir()) {
-            heads.push(WorktreeHead {
-                // Ohne abschließenden Separator (`…/c1/` → `…/c1`)
-                path: workdir.components().collect(),
-                branch: branch_of(common),
-            });
+        heads.extend(
+            main_worktree_head(common)
+                .map_err(|e| unreadable(common, e))
+                .transpose(),
+        );
+    }
+    let admin_root = common.join("worktrees");
+    let entries = match std::fs::read_dir(&admin_root) {
+        Ok(entries) => entries,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                heads.push(Err(unreadable(&admin_root, e.into())));
+            }
+            return heads.into_iter();
+        }
+    };
+    let mut admins = Vec::new();
+    for entry in entries {
+        // Normale Dateien wie desktop.ini sind keine Worktree-Einträge.
+        match entry.and_then(|e| Ok((e.file_type()?, e.path()))) {
+            Ok((kind, path)) if !kind.is_file() => admins.push(path),
+            Ok(_) => {}
+            Err(e) => heads.push(Err(unreadable(&admin_root, e.into()))),
         }
     }
-    let Ok(entries) = std::fs::read_dir(common.join("worktrees")) else {
-        return heads;
-    };
-    let mut admins: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     admins.sort();
     let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     let own = canon(repo.path());
@@ -583,14 +611,35 @@ pub(super) fn other_worktrees(repo: &Repository) -> Vec<WorktreeHead> {
         if canon(&admin) == own {
             continue;
         }
-        if let Some(path) = linked_worktree_path(&admin) {
-            heads.push(WorktreeHead {
-                path,
-                branch: branch_of(&admin),
-            });
-        }
+        heads.extend(
+            linked_worktree_head(&admin)
+                .map_err(|e| unreadable(&admin, e))
+                .transpose(),
+        );
     }
-    heads
+    heads.into_iter()
+}
+
+fn main_worktree_head(common: &Path) -> anyhow::Result<Option<WorktreeHead>> {
+    let main = Repository::open(common)?;
+    let Some(workdir) = main.workdir() else {
+        return Ok(None);
+    };
+    Ok(Some(WorktreeHead {
+        // Ohne abschließenden Separator (`…/c1/` → `…/c1`)
+        path: workdir.components().collect(),
+        branch: head_branch(&main)?,
+    }))
+}
+
+fn linked_worktree_head(admin: &Path) -> anyhow::Result<Option<WorktreeHead>> {
+    let Some(path) = linked_worktree_path(admin)? else {
+        return Ok(None);
+    };
+    Ok(Some(WorktreeHead {
+        path,
+        branch: head_branch(&Repository::open(admin)?)?,
+    }))
 }
 
 /// Kanonischer Pfad als Vergleichsschlüssel (`RepoInfo.common_dir`). libgit2
@@ -635,7 +684,7 @@ fn read_remotes(repo: &Repository) -> Vec<RemoteInfo> {
     };
     let mut remotes: Vec<RemoteInfo> = names
         .iter()
-        .filter_map(|n| n.ok().flatten())
+        .flatten()
         .filter_map(|name| {
             let remote = repo.find_remote(name).ok()?;
             Some(RemoteInfo::new(name, remote.url().ok()?))

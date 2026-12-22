@@ -1,7 +1,6 @@
 # Third-Party Licenses & Notices
 
-This document lists the licenses of direct dependencies bundled with **GitManager**.  
-GitManager itself is licensed under the **MIT License** (see `LICENSE`). All listed dependencies use permissive licenses compatible with MIT for binary distribution. No copyleft code is linked in a way that imposes source-disclosure on the combined work — `libgit2` is used under its **GPL-2.0 with linking exception**, which explicitly permits linking with non-GPL applications.
+GitManager is licensed under the **MIT License** (see `LICENSE`). The table lists direct dependencies for Linux and Windows, including build and test dependencies. Versions come from `Cargo.lock` and license identifiers from each crate’s manifest.
 
 > To generate a full up-to-date list locally, run:
 > ```bash
@@ -13,29 +12,42 @@ GitManager itself is licensed under the **MIT License** (see `LICENSE`). All lis
 
 ## Direct Rust Crates (Cargo)
 
-| Crate | Version (at release) | License | Notes |
+| Crate | Locked version | License | Notes |
 |-------|----------------------|---------|-------|
-| `eframe` | 0.32 | MIT OR Apache-2.0 | egui framework, glow backend |
-| `egui` | 0.32 | MIT OR Apache-2.0 | Immediate-mode GUI |
-| `egui_extras` | 0.32 | MIT OR Apache-2.0 | Image loaders (SVG, file, png/ico/jpg) |
-| `git2` | 0.20 | MIT OR Apache-2.0 | Safe bindings to libgit2 |
-| `libgit2-sys` (transitive) | — | GPL-2.0 **with linking exception** | Vendored C library; exception allows linking without GPL contamination (see https://github.com/libgit2/libgit2/blob/main/COPYING) |
-| `libz-sys` (transitive) | — | MIT OR Apache-2.0 / Zlib | Compression |
-| `openssl-sys` / `vendored-openssl` (transitive) | — | Apache-2.0 | Vendored OpenSSL, only when `vendored-openssl` feature is enabled |
-| `serde` | 1.0 | MIT OR Apache-2.0 | Serialization |
-| `serde_json` | 1.0 | MIT OR Apache-2.0 | JSON |
-| `chrono` | 0.4 | MIT OR Apache-2.0 | Local dates and ISO weeks |
-| `regex` | 1 | MIT OR Apache-2.0 | Ticket matching |
-| `zstd` | 0.13 | BSD-3-Clause | Compressed Codex rollouts |
-| `libc` | 0.2 | MIT OR Apache-2.0 | Linux device numbers for lock inspection |
-| `directories` | 6.0 | MIT OR Apache-2.0 | Platform config dirs (`%APPDATA%` et al.) |
-| `rfd` | 0.15 | MIT OR Apache-2.0 | Native file dialogs |
-| `walkdir` | 2.5 | MIT OR Unlicense | Directory walking |
-| `rayon` | 1.11 | MIT OR Apache-2.0 | Parallel iterators |
-| `anyhow` | 1.0 | MIT OR Apache-2.0 | Error handling |
-| `image` | 0.25 | MIT OR Apache-2.0 | ICO/PNG decoding for window icon (features `png`, `ico` only) |
-| `winres` (build) | 0.1 | MIT | Windows resource embedding (icon + manifest) |
-| `tempfile` (dev) | 3.15 | MIT OR Apache-2.0 | Tests |
+| `eframe` | 0.38.1 | MIT OR Apache-2.0 | egui framework with the glow backend |
+| `egui` | 0.38.1 | MIT OR Apache-2.0 | Immediate-mode GUI |
+| `egui_extras` | 0.38.1 | MIT OR Apache-2.0 | SVG, file and image loaders |
+| `git2` | 0.22.0 | MIT OR Apache-2.0 | Safe bindings to libgit2 |
+| `serde` | 1.0.230 | MIT OR Apache-2.0 | Serialization |
+| `serde_json` | 1.0.157 | MIT OR Apache-2.0 | JSON |
+| `chrono` | 0.4.46 | MIT OR Apache-2.0 | Local dates and ISO weeks |
+| `regex` | 1.13.2 | MIT OR Apache-2.0 | Ticket matching |
+| `zstd` | 0.14.5 | BSD-3-Clause | Compressed Codex rollouts |
+| `libc` | 0.2.192 | MIT OR Apache-2.0 | Linux device numbers for lock inspection |
+| `directories` | 6.0.0 | MIT OR Apache-2.0 | Platform configuration directories |
+| `rfd` | 0.18.0 | MIT | Native file dialogs |
+| `walkdir` | 3.1.1 | Unlicense OR MIT | Directory walking |
+| `rayon` | 1.12.0 | MIT OR Apache-2.0 | Parallel iterators |
+| `anyhow` | 1.0.105 | MIT OR Apache-2.0 | Error handling |
+| `roxmltree` | 0.21.3 | MIT OR Apache-2.0 | XML configuration parsing |
+| `image` | 0.25.10 | MIT OR Apache-2.0 | ICO, PNG and JPEG decoding |
+| `resvg` | 0.51.0 | Apache-2.0 OR MIT | SVG rendering for notification artwork |
+| `ureq` | 3.6.0 | MIT OR Apache-2.0 | HTTP client for update checks |
+| `semver` | 1.0.28 | MIT OR Apache-2.0 | Release version comparison |
+| `tray-icon` | 0.28.0 | MIT OR Apache-2.0 | Windows notification area icon |
+| `winreg` | 0.56.0 | MIT | Windows registry access |
+| `windows` | 0.101.0 | MIT OR Apache-2.0 | Windows toast notifications |
+| `windows-sys` | 0.101.0 | MIT OR Apache-2.0 | Win32 API bindings |
+| `raw-window-handle` | 0.6.2 | MIT OR Apache-2.0 OR Zlib | Native window handles for DPI scaling |
+| `winres` (build) | 0.1.12 | MIT | Windows resource embedding (icon and manifest) |
+| `tempfile` | 3.27.0 | MIT OR Apache-2.0 | Atomic configuration saves, icon imports and tests |
+
+### Selected transitive dependencies
+
+- `libgit2-sys` (MIT OR Apache-2.0) bundles libgit2 (GPL-2.0 with a [linking exception](https://github.com/libgit2/libgit2/blob/main/COPYING)).
+- `libz-sys` (MIT OR Apache-2.0) provides bindings to zlib (Zlib).
+- `openssl-sys` (MIT) provides bindings to OpenSSL (Apache-2.0) with the `vendored-openssl` feature enabled.
+- `epaint_default_fonts` supplies egui’s built-in fonts, including Hack, Noto Emoji and Ubuntu Light. Its manifest lists `(MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0`.
 
 For a complete transitive closure, see `Cargo.lock` and run `cargo tree`.
 
@@ -133,12 +145,7 @@ Trademark guidelines:
 
 - `mingw-w64`, `clang`, `lld`, `cargo-xwin` are used only at build time in Docker/CI. They are not redistributed with the `.exe`. The resulting binary statically links `libgit2` + `libssl` via vendored features and contains the embedded Windows manifest + icon (produced by `winres`).
 
-## Summary
-
-- **Project license:** MIT — permissive, no attribution beyond preserving `LICENSE`.
-- **Dependencies:** All use MIT/Apache-2.0/CC0/Unlicense/Zlib/BSD, except `libgit2` which uses GPL-2.0 **with linking exception** — compatible with MIT for this use case.
-- **Fonts:** `egui` uses built-in `Hack`/`Noto` fonts under their respective permissive licenses (MIT/OFL).
-- **No GPL copyleft is triggered** for end users of the prebuilt `gitmanager.exe`. If you modify `libgit2` itself, consult its `COPYING` file.
+## Distribution notices
 
 If you distribute a fork, please retain:
 - `LICENSE` (MIT)

@@ -26,6 +26,7 @@ use crate::ui::claude_sessions::{
     show_claude_sessions, ClaudeSessionActions, SessionFilters, ViewData,
 };
 use crate::ui::new_claude_session::{show_new_session_contents, DialogOutcome, NewSessionDialog};
+use crate::ui::work_week::SessionTarget;
 use egui::Ui;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -155,12 +156,16 @@ const CODEX_RETRY_MAX: Duration = Duration::from_secs(60);
 
 struct LivePoll {
     claude: Option<Vec<LiveSession>>,
+    // Vor dem ersten Session-Scan laufen nur die Claude-Benachrichtigungen.
+    includes_codex: bool,
     codex: Option<Snapshot>,
 }
 
 /// Zustand der Ansicht (nicht gespeichert).
 pub(super) struct ClaudeViewState {
     pub(super) scan: SessionScan,
+    /// Position im aktuellen Scan für Arbeitswoche und Session-Zähler.
+    entry_by_id: HashMap<String, usize>,
     pub(super) scanning: bool,
     /// Laufende Verzeichnisprüfung vor dem ersten automatischen Scan.
     dir_probe: Option<Receiver<bool>>,
@@ -190,6 +195,7 @@ pub(super) struct ClaudeViewState {
     pub(super) last_live_poll: Option<Instant>,
     // Claude-spezifische Benachrichtigungen und Terminal-PIDs getrennt halten.
     pub(super) codex: Arc<Snapshot>,
+    codex_checked: bool,
     targets: Arc<Targets>,
     live_tx: Sender<LivePoll>,
     live_rx: Receiver<LivePoll>,
@@ -220,6 +226,7 @@ impl ClaudeViewState {
         let (preview_tx, preview_rx) = mpsc::channel();
         Self {
             scan: SessionScan::default(),
+            entry_by_id: HashMap::new(),
             scanning: false,
             dir_probe: None,
             scanned_once: false,
@@ -239,6 +246,7 @@ impl ClaudeViewState {
             live_inflight: false,
             last_live_poll: None,
             codex: Arc::default(),
+            codex_checked: false,
             targets: Arc::default(),
             live_tx,
             live_rx,
@@ -258,17 +266,29 @@ impl ClaudeViewState {
 
     /// Sessions in Repos plus offene außerhalb davon (für den Umschalter).
     pub(super) fn session_count(&self) -> usize {
-        let in_repos: HashSet<&str> = self
-            .scan
-            .entries
-            .iter()
-            .map(|e| e.session.id.as_str())
-            .collect();
         let extra = self
             .live_sessions()
-            .filter(|l| !in_repos.contains(l.session_id.as_str()))
+            .filter(|l| !self.entry_by_id.contains_key(&l.session_id))
             .count();
         self.scan.entries.len() + extra
+    }
+
+    pub(super) fn session_target(&self, id: &str) -> Option<SessionTarget<'_>> {
+        if let Some(live) = self.live_sessions().find(|live| live.session_id == id) {
+            return Some(SessionTarget::Open(live));
+        }
+        let index = *self.entry_by_id.get(id)?;
+        if self.resume_blocked(id) {
+            return None;
+        }
+        Some(SessionTarget::Resume(&self.scan.entries[index]))
+    }
+
+    /// Scan und Live-Abfrage laufen parallel. Eine bekannte Sperre wird
+    /// erst mit dem nächsten Poll nach dem Scan zur Live-Session.
+    fn resume_blocked(&self, id: &str) -> bool {
+        Provider::from_key(id) == Provider::Codex
+            && (!self.codex_checked || self.codex.writer_locked(id))
     }
 
     pub(super) fn live_sessions(&self) -> impl Iterator<Item = &LiveSession> {
@@ -374,6 +394,12 @@ impl MyApp {
             }
         }
         self.claude.targets = Arc::new(Targets::from_scan(&scan));
+        self.claude.entry_by_id = scan
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| (entry.session.id.clone(), index))
+            .collect();
         self.claude.scan = scan;
         self.work_week.invalidate();
         self.claude.live_backoff_until = None;
@@ -422,11 +448,13 @@ impl MyApp {
             let live = claude_live_dir()
                 .filter(|dir| dir.is_dir())
                 .map(|dir| read_live_sessions(&dir, process_alive));
+            let includes_codex = state.is_some();
             let codex = state.and_then(|(previous, targets)| {
                 previous.poll(&codex_sessions::codex_home()?, &targets)
             });
             let _ = tx.send(LivePoll {
                 claude: live,
+                includes_codex,
                 codex,
             });
             // Sonst läge der Stand bis zum nächsten Abfrage-Takt im Kanal
@@ -435,16 +463,19 @@ impl MyApp {
     }
 
     fn apply_live_poll(&mut self, poll: LivePoll) {
-        let has_codex = poll.codex.is_some();
-        let snapshot = poll.codex.unwrap_or_default();
-        if snapshot.changed(&self.claude.codex) {
-            self.claude.rescan_pending = true;
-            self.claude.codex_retry_interval = RESCAN_ON_LIVE_CHANGE;
-            self.claude.codex_gave_up = None;
+        // Bei Lesefehlern bekannte Sperren behalten und erst nach einer
+        // erfolgreichen Prüfung wieder „Fortsetzen“ anbieten.
+        self.claude.codex_checked = poll.codex.is_some();
+        if let Some(snapshot) = poll.codex {
+            if snapshot.changed(&self.claude.codex) {
+                self.claude.rescan_pending = true;
+                self.claude.codex_retry_interval = RESCAN_ON_LIVE_CHANGE;
+                self.claude.codex_gave_up = None;
+            }
+            self.claude.codex = Arc::new(snapshot);
         }
-        self.claude.codex = Arc::new(snapshot);
         self.apply_live_result(poll.claude);
-        if has_codex {
+        if self.claude.codex_checked || (self.claude.scanned_once && !poll.includes_codex) {
             self.claude.live_backoff_until = None;
         }
     }
@@ -745,7 +776,14 @@ impl MyApp {
             self.config.toggle_favorite_session(&id);
             self.save_config();
         }
-        if let Some(entry) = actions.resume {
+        let resume = actions.resume.filter(|entry| {
+            let blocked = self.claude.resume_blocked(&entry.session.id);
+            if blocked {
+                self.set_status(tr(self.config.language, "codex_resume_blocked"));
+            }
+            !blocked
+        });
+        if let Some(entry) = resume {
             self.record_usage(&entry.repo_path, super::UsageType::Open);
             let session = entry.session;
             let agent_id = Provider::from_key(&session.id).agent_id();
@@ -838,7 +876,7 @@ impl MyApp {
             "new_session_label",
             &[dialog.provider.label()],
         ))
-        .id(egui::Id::new((
+        .id(egui::Id::unique((
             "new_session_dialog",
             dialog.provider.agent_id(),
         )))
@@ -879,16 +917,7 @@ impl MyApp {
         });
     }
 
-    /// Vorlagedateien aus den Einstellungen in `dir` anlegen, soweit sie
-    /// dort fehlen; Rückgabe = Zusatz für die Statusmeldung.
-    pub(super) fn apply_folder_files(&mut self, dir: &std::path::Path) -> Option<String> {
-        if self.config.folder_files.is_empty() {
-            return None;
-        }
-        let res = crate::config::write_folder_files(&self.config.folder_files, dir);
-        self.folder_files_message(res)
-    }
-
+    /// Zusatz für die Statusmeldung, wenn der Worker Vorlagen angelegt hat oder Fehler meldet.
     pub(super) fn folder_files_message(
         &self,
         res: crate::config::FolderFilesResult,
@@ -1003,21 +1032,33 @@ mod tests {
     fn new_claude_session_writes_folder_files_if_missing() {
         let mut app = test_app();
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(
-            app.apply_folder_files(dir.path()),
-            None,
-            "ohne Einstellung nichts"
-        );
+        assert_eq!(app.folder_files_message(Default::default()), None);
         app.config.folder_files = vec![crate::config::FolderFile {
             path: "dev_config.xml".to_string(),
             content: "<vorlage/>".to_string(),
         }];
-        assert!(app.apply_folder_files(dir.path()).is_some());
+        let claude = app
+            .config
+            .agents
+            .iter()
+            .find(|a| a.id == "claude")
+            .unwrap()
+            .clone();
+        let mut start = || {
+            app.start_new_session(claude.clone(), dir.path().to_path_buf());
+            let ScanResult::SessionReady { files, .. } =
+                app.scan_rx.recv_timeout(Duration::from_secs(5)).unwrap()
+            else {
+                panic!("Session fehlt")
+            };
+            app.folder_files_message(files)
+        };
+        assert!(start().is_some());
         assert_eq!(
             std::fs::read_to_string(dir.path().join("dev_config.xml")).unwrap(),
             "<vorlage/>"
         );
-        assert_eq!(app.apply_folder_files(dir.path()), None, "schon vorhanden");
+        assert_eq!(start(), None, "schon vorhanden");
     }
 
     #[test]
@@ -1179,6 +1220,114 @@ mod tests {
     }
 
     #[test]
+    fn week_waits_for_first_live_poll_before_resuming_codex() {
+        let mut app = test_app();
+        app.claude.scanned_once = true;
+        app.apply_claude_result(SessionScan {
+            entries: vec![entry("codex:b")],
+            ..Default::default()
+        });
+        assert!(app.claude.session_target("codex:b").is_none());
+        // Eine vor dem Scan gestartete Claude-Abfrage kann später eintreffen.
+        app.apply_live_poll(LivePoll {
+            claude: None,
+            includes_codex: false,
+            codex: None,
+        });
+        assert!(app.claude.session_target("codex:b").is_none());
+        assert!(app.live_poll_due(Instant::now() + LIVE_POLL_HIDDEN));
+        app.apply_live_poll(LivePoll {
+            claude: None,
+            includes_codex: true,
+            codex: Some(Snapshot::default()),
+        });
+        assert!(matches!(
+            app.claude.session_target("codex:b"),
+            Some(SessionTarget::Resume(_))
+        ));
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn failed_codex_poll_preserves_locks_and_blocks_resume_until_recovery() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("thread-writer-locks");
+        let id = "019b1122-aabb-7ccd-8eff-000011112222";
+        let key = format!("codex:{id}");
+        let mut app = test_app();
+        app.apply_claude_result(SessionScan {
+            entries: vec![entry(&key), entry("codex:other")],
+            ..Default::default()
+        });
+        let poll = |app: &mut MyApp| {
+            app.apply_live_poll(LivePoll {
+                claude: Some(vec![]),
+                includes_codex: true,
+                codex: app.claude.codex.poll(home.path(), &app.claude.targets),
+            });
+        };
+        // Codex legt den Ordner erst mit der ersten Sperre an.
+        poll(&mut app);
+        assert!(matches!(
+            app.claude.session_target(&key),
+            Some(SessionTarget::Resume(_))
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join(format!("{id}.lock"));
+        let lock = std::fs::File::create(&path).unwrap();
+        lock.lock().unwrap();
+        poll(&mut app);
+        assert!(app.claude.codex.writer_locked(&key));
+        assert!(app.claude.session_target("codex:other").is_some());
+        drop(lock);
+        // Auch bei lesbarem Ordner kann eine einzelne Sperre unprüfbar sein.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        poll(&mut app);
+        assert!(app.claude.codex.writer_locked(&key));
+        assert!(app.claude.session_target(&key).is_none());
+        assert!(app.claude.session_target("codex:other").is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+        poll(&mut app);
+        assert!(app.claude.codex.writer_locked(&key));
+        assert!(app.claude.session_target("codex:other").is_none());
+        std::fs::create_dir(&dir).unwrap();
+        poll(&mut app);
+        assert!(matches!(
+            app.claude.session_target(&key),
+            Some(SessionTarget::Resume(_))
+        ));
+    }
+
+    #[test]
+    fn week_uses_live_target_or_latest_scan_and_ignores_stale_rows() {
+        let mut app = test_app();
+        app.claude.codex_checked = true;
+        let mut session = entry("codex:b");
+        session.session.work_dirs = vec![r"C:\updated".into()];
+        app.apply_claude_result(SessionScan {
+            entries: vec![entry("a"), session.clone()],
+            ..Default::default()
+        });
+        assert!(
+            matches!(app.claude.session_target("codex:b"), Some(SessionTarget::Resume(e)) if e == &session)
+        );
+        app.claude.live.push(live("a", LiveStatus::Busy));
+        Arc::get_mut(&mut app.claude.codex)
+            .unwrap()
+            .live
+            .push(live("codex:b", LiveStatus::Open));
+        for id in ["a", "codex:b"] {
+            assert!(
+                matches!(app.claude.session_target(id), Some(SessionTarget::Open(l)) if l.session_id == id)
+            );
+        }
+        app.claude.live.clear();
+        app.apply_claude_result(SessionScan::default());
+        assert!(app.claude.session_target("a").is_none());
+    }
+
+    #[test]
     fn live_sessions_follow_scan_into_worktree() {
         let mut app = test_app();
         // Gestartet in C:\worktrees, gearbeitet im Worktree C:\worktrees\wt
@@ -1291,6 +1440,7 @@ mod tests {
             let codex = app.claude.codex.poll(home.path(), &app.claude.targets);
             app.apply_live_poll(LivePoll {
                 claude: None,
+                includes_codex: true,
                 codex,
             });
         };
@@ -1316,7 +1466,8 @@ mod tests {
             "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n",
         )
         .unwrap();
-        let mut found = entry(&format!("codex:{id}"));
+        let key = format!("codex:{id}");
+        let mut found = entry(&key);
         found.session.rollout = Some(path);
         app.claude.last_scan_start = None;
         poll(&mut app);
@@ -1325,13 +1476,29 @@ mod tests {
             entries: vec![found],
             ..Default::default()
         });
+        assert!(
+            app.claude.session_target(&key).is_none(),
+            "Die Arbeitswoche darf einen gesperrten Thread vor dem nächsten Poll nicht fortsetzen"
+        );
         app.claude.last_scan_start = None;
         poll(&mut app);
         assert_eq!(app.claude.codex.live[0].status, LiveStatus::Busy);
+        assert!(matches!(
+            app.claude.session_target(&key),
+            Some(SessionTarget::Open(_))
+        ));
         assert_eq!(
             app.claude.scan_generation, 3,
             "gefunden, kein weiterer Scan"
         );
+        // Ein zeitgleich gestarteter Kindprozess kann den Deskriptor bis
+        // zum exec mitführen. Vor dem nächsten Poll explizit entsperren.
+        lock.unlock().unwrap();
+        poll(&mut app);
+        assert!(matches!(
+            app.claude.session_target(&key),
+            Some(SessionTarget::Resume(_))
+        ));
     }
 
     #[test]
@@ -1351,6 +1518,7 @@ mod tests {
             let codex = app.claude.codex.poll(home.path(), &app.claude.targets);
             app.apply_live_poll(LivePoll {
                 claude: None,
+                includes_codex: true,
                 codex,
             });
             app.apply_claude_result(SessionScan::default());
@@ -1386,12 +1554,14 @@ mod tests {
         snap.live.push(live("codex:thread", LiveStatus::Busy));
         app.apply_live_poll(LivePoll {
             claude: None,
+            includes_codex: true,
             codex: Some(snap),
         });
         let mut snap = Snapshot::default();
         snap.live.push(live("codex:thread", LiveStatus::Waiting));
         app.apply_live_poll(LivePoll {
             claude: None,
+            includes_codex: true,
             codex: Some(snap),
         });
         assert!(app.live_poll_due(Instant::now() + Duration::from_secs(2)));
@@ -1642,8 +1812,31 @@ mod tests {
     }
 
     #[test]
+    fn ai_sessions_do_not_resume_codex_while_its_lock_is_unresolved() {
+        let mut app = test_app();
+        let resume = |app: &mut MyApp, id: &str| {
+            app.status_message = None;
+            app.config.repo_usage.clear();
+            app.apply_claude_actions(ClaudeSessionActions {
+                resume: Some(entry(id)),
+                ..Default::default()
+            });
+            !app.config.repo_usage.is_empty()
+        };
+        assert!(!resume(&mut app, "codex:b"));
+        assert_eq!(
+            app.status_message,
+            Some(tr(app.config.language, "codex_resume_blocked"))
+        );
+        assert!(resume(&mut app, "claude-session"));
+        app.claude.codex_checked = true;
+        assert!(resume(&mut app, "codex:b"));
+    }
+
+    #[test]
     fn codex_resume_records_the_assigned_worktree_once() {
         let mut app = test_app();
+        app.claude.codex_checked = true;
         let mut session = entry("codex:019b1122-aabb-7ccd-8eff-000011112222");
         session.repo_path = PathBuf::from("worktree");
         session.is_worktree = true;

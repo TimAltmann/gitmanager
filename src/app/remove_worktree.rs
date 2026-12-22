@@ -36,6 +36,7 @@ enum RemoveMsg {
         path: PathBuf,
         safety: Option<BranchSafety>,
         head_unreachable: bool,
+        programs: Vec<PathBuf>,
     },
     /// Der Zustand hat sich seit dem Öffnen geändert: nichts entfernt, der
     /// Dialog zeigt den neuen Stand und will eine neue Bestätigung
@@ -70,6 +71,9 @@ pub(super) struct RemoveDialog {
     pub safety: Option<BranchSafety>,
     pub delete_branch: bool,
     pub claude_running: bool,
+    /// Aus dem Ordner laufende Programme. Windows sperrt deren Dateien,
+    /// das Entfernen bliebe dann unvollständig.
+    pub programs: Vec<PathBuf>,
     /// `safety` und `head_unreachable` werden noch im Worker ermittelt
     /// (Graph-Läufe, bei vielen Refs oder langsamer Platte spürbar)
     pub checking: bool,
@@ -90,6 +94,7 @@ impl RemoveDialog {
             safety: None,
             delete_branch: false,
             claude_running,
+            programs: vec![],
             checking: true,
             running: false,
         }
@@ -102,6 +107,7 @@ impl RemoveDialog {
         let (safety, head_unreachable) = dialog.inspect();
         dialog.safety = safety;
         dialog.head_unreachable = head_unreachable;
+        dialog.programs = crate::project::running_below(&dialog.path);
         dialog.checking = false;
         dialog
     }
@@ -142,6 +148,8 @@ impl RemoveDialog {
             || fresh.ahead != self.ahead
             || fresh.head_unreachable != self.head_unreachable
             || fresh.safety != self.safety
+            // Beendete Programme brauchen keine neue Bestätigung.
+            || fresh.programs.iter().any(|exe| !self.programs.contains(exe))
     }
 }
 
@@ -152,6 +160,10 @@ fn run_remove(confirmed: &RemoveDialog) -> RemoveMsg {
     let path = confirmed.path.clone();
     if let Some(info) = git::get_repo_info(path.clone()) {
         let mut fresh = RemoveDialog::new(&info, confirmed.claude_running);
+        // Die Zustimmung zum Löschen gilt nur für den angezeigten Branch.
+        if fresh.main != confirmed.main || fresh.branch != confirmed.branch {
+            return RemoveMsg::Changed(Box::new(fresh));
+        }
         if confirmed.differs_from(&fresh) {
             fresh.delete_branch = confirmed.delete_branch && fresh.can_delete_branch();
             return RemoveMsg::Changed(Box::new(fresh));
@@ -206,10 +218,12 @@ impl MyApp {
             // löschbar, Entfernen nur mit „Trotzdem“
             let (safety, head_unreachable) =
                 catch_unwind(AssertUnwindSafe(|| probe.inspect())).unwrap_or((None, true));
+            let programs = crate::project::running_below(&probe.path);
             let _ = tx.send(RemoveMsg::Checked {
                 path: probe.path,
                 safety,
                 head_unreachable,
+                programs,
             });
             ctx.request_repaint();
         });
@@ -224,12 +238,13 @@ impl MyApp {
         let mut confirm = false;
         let mut cancel = false;
         let busy = (self.git_busy.holds_refs() && !dialog.running)
+            || self.projects.works_on(&dialog.path)
             || self.auto_fetching
             || self.branch_switch.is_some();
         let red = crate::ui::theme::COLOR_ERROR;
 
         egui::Window::new(tr(lang, "rm_wt_title"))
-            .id(egui::Id::new("remove_worktree_dialog"))
+            .id(egui::Id::unique("remove_worktree_dialog"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -256,6 +271,17 @@ impl MyApp {
                     if dialog.claude_running {
                         ui.label(
                             RichText::new(tr(lang, "rm_wt_claude"))
+                                .color(crate::ui::theme::COLOR_WARN),
+                        );
+                    }
+                    if !dialog.programs.is_empty() {
+                        let names: Vec<_> = dialog
+                            .programs
+                            .iter()
+                            .map(|exe| exe.file_name().unwrap_or(exe.as_os_str()).to_string_lossy())
+                            .collect();
+                        ui.label(
+                            RichText::new(tr_fmt(lang, "rm_wt_program", &[&names.join(", ")]))
                                 .color(crate::ui::theme::COLOR_WARN),
                         );
                     }
@@ -330,7 +356,7 @@ impl MyApp {
         let Some(dialog) = self.remove_ui.dialog.as_mut() else {
             return;
         };
-        if dialog.running || dialog.checking {
+        if dialog.running || dialog.checking || self.projects.works_on(&dialog.path) {
             return;
         }
         dialog.running = true;
@@ -365,6 +391,7 @@ impl MyApp {
                     path,
                     safety,
                     head_unreachable,
+                    programs,
                 } => {
                     // Nur der noch offene, ungeprüfte Dialog dieses Ordners
                     if let Some(d) = self
@@ -375,6 +402,7 @@ impl MyApp {
                     {
                         d.safety = safety;
                         d.head_unreachable = head_unreachable;
+                        d.programs = programs;
                         d.checking = false;
                     }
                 }
@@ -466,6 +494,7 @@ mod tests {
             safety: None,
             delete_branch: false,
             claude_running: false,
+            programs: vec![],
             checking: false,
             running: false,
         }
@@ -496,6 +525,45 @@ mod tests {
         assert!(dialog(2, 0, false).needs_force());
         assert!(dialog(0, 1, false).needs_force());
         assert!(dialog(0, 0, true).needs_force());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dialog_lists_programs_running_from_the_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("wt");
+        std::fs::create_dir_all(wt.join("bin")).unwrap();
+        let exe = wt.join("bin/App.exe");
+        // Per `cp`: Ein eigener Schreib-Deskriptor könnte in gleichzeitig
+        // gestartete Kinder anderer Tests gelangen (ETXTBSY).
+        let copied = std::process::Command::new("cp")
+            .arg("/bin/sh")
+            .arg(&exe)
+            .status();
+        assert!(copied.unwrap().success());
+        let mut app = test_app();
+        let mut info = RepoInfo::new(wt.clone(), "feat".into(), false, false);
+        info.is_linked_worktree = true;
+        info.common_dir = tmp.path().join("main/.git");
+        app.repos = vec![info.clone()];
+        // `read` läuft in der Shell selbst und wartet auf die offene Pipe.
+        let mut child = std::process::Command::new(&exe)
+            .args(["-c", "read line"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        app.open_remove_worktree(&wt);
+        settle(&mut app);
+        let confirmed = app.remove_ui.dialog.take().unwrap();
+        assert_eq!(confirmed.programs, [exe.canonicalize().unwrap()]);
+        let before = dialog(0, 0, false);
+        let mut started = before.clone();
+        started.programs.clone_from(&confirmed.programs);
+        assert!(before.differs_from(&started), "neu gestartet");
+        assert!(!started.differs_from(&before), "inzwischen beendet");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(RemoveDialog::new(&info, false).programs.is_empty());
     }
 
     #[test]
@@ -623,6 +691,28 @@ mod tests {
             app.status_message,
             Some(tr(app.config.language, "rm_wt_changed"))
         );
+    }
+
+    #[test]
+    fn confirm_requires_new_consent_after_switching_branches_at_same_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, main, wt) = setup(tmp.path());
+        git(&main, &["update-ref", "refs/remotes/origin/main", "main"]);
+        app.open_remove_worktree(&wt);
+        settle(&mut app);
+        let dialog = app.remove_ui.dialog.as_mut().unwrap();
+        assert!(dialog.can_delete_branch());
+        dialog.delete_branch = true;
+
+        git(&wt, &["switch", "-q", "-c", "other"]);
+        app.confirm_remove_worktree();
+        settle(&mut app);
+
+        assert!(wt.exists(), "Gewechselter Worktree muss erhalten bleiben");
+        git(&main, &["rev-parse", "--verify", "feat"]);
+        let dialog = app.remove_ui.dialog.as_ref().unwrap();
+        assert_eq!(dialog.branch.as_deref(), Some("other"));
+        assert!(!dialog.delete_branch, "Haken galt nur für feat");
     }
 
     #[test]

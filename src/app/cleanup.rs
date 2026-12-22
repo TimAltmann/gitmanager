@@ -262,7 +262,11 @@ fn merged_worktrees(
                             .iter()
                             .filter_map(|n| map.get(n))
                             .flatten()
-                            .filter_map(|(iid, sha)| Some((*iid, git2::Oid::from_str(sha).ok()?)))
+                            .filter_map(|(iid, sha)| {
+                                git2::Oid::from_str_ext(sha, handle.object_format())
+                                    .ok()
+                                    .map(|head| (*iid, head))
+                            })
                             .filter(|(_, head)| git::tip_in_merged_heads(&handle, tip, &[*head]))
                             .collect();
                         let Some(iid) = mrs.iter().map(|(iid, _)| *iid).max() else {
@@ -480,6 +484,12 @@ impl MyApp {
         if jobs.is_empty() {
             return;
         }
+        if jobs.iter().any(|candidate| {
+            matches!(&candidate.target, CleanupTarget::Worktree { path, .. } if self.projects.works_on(path))
+        }) {
+            self.set_status(tr(self.config.language, "project_busy"));
+            return;
+        }
         dialog.phase = CleanupPhase::Running;
         self.set_git_busy(GitBusy::Cleanup);
         let tx = self.cleanup_ui.tx.clone();
@@ -515,13 +525,11 @@ impl MyApp {
                         dialog.phase = CleanupPhase::Ready;
                         dialog.candidates = found.candidates;
                         // Offene MRs und Claude Sessions kennt nur die UI
+                        let live = self.claude.live_any_place();
                         for c in &mut dialog.candidates {
                             if let CleanupTarget::Worktree { path, .. } = &c.target {
                                 let mr = self.repo_mrs.get(path).map(|b| b.iid);
-                                let claude = repo_badges::claude_running_at(
-                                    &self.claude.live_any_place(),
-                                    path,
-                                );
+                                let claude = repo_badges::claude_running_at(&live, path);
                                 c.mark_in_use(mr, claude);
                             }
                         }
@@ -559,7 +567,7 @@ impl MyApp {
         let mut close = false;
 
         egui::Window::new(tr(lang, "cleanup_title"))
-            .id(egui::Id::new("cleanup_dialog"))
+            .id(egui::Id::unique("cleanup_dialog"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -702,7 +710,7 @@ fn show_candidate(ui: &mut egui::Ui, lang: crate::i18n::Language, c: &mut Cleanu
         ),
     };
     ui.checkbox(&mut c.selected, RichText::new(title).strong());
-    ui.indent(egui::Id::new(("cleanup_entry", label(c))), |ui| {
+    ui.indent(egui::Id::unique(("cleanup_entry", label(c))), |ui| {
         ui.label(RichText::new(detail).size(11.0).weak());
         let reasons: Vec<String> = c.reasons.iter().map(|r| reason_text(lang, r)).collect();
         ui.label(RichText::new(reasons.join(" · ")).size(11.0));
@@ -1069,6 +1077,39 @@ mod tests {
         );
         hosts.gitlab_hosts = vec!["gitlab.example.com".into()];
         hosts
+    }
+
+    #[test]
+    fn merged_worktrees_recognizes_sha256_mr_head() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = tmp.path().join("main");
+        let wt = tmp.path().join("wt");
+        git(
+            tmp.path(),
+            &["init", "--object-format=sha256", "-b", "main", "main"],
+        );
+        git(&main, &["commit", "--allow-empty", "-m", "init"]);
+        git(
+            &main,
+            &["worktree", "add", "-b", "feat", wt.to_str().unwrap()],
+        );
+        git(&wt, &["commit", "--allow-empty", "-m", "feature"]);
+        let head = rev(&wt, "HEAD");
+        assert_eq!(head.len(), 64);
+        let mut worktree = git::get_repo_info(wt.clone()).unwrap();
+        worktree.remotes = vec![RemoteInfo::new(
+            "origin",
+            "https://gitlab.example.com/acme/shop.git",
+        )];
+        let runner = FakeGlab::new();
+        runner.push(FakeReply::http(
+            200,
+            &format!(
+                r#"{{"data":{{"p0":{{"mergeRequests":{{"nodes":[{{"iid":"9","sourceBranch":"feat","diffHeadSha":"{head}"}}]}}}}}}}}"#
+            ),
+        ));
+        let merged = merged_worktrees(&[worktree], &gitlab_hosts(), Some(&runner));
+        assert_eq!(merged.iids.get(&wt), Some(&9));
     }
 
     /// Review-Befund: MR mit Kopf = alte Spitze gemergt, danach lokal

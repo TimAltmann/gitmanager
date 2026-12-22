@@ -38,13 +38,11 @@ fn validate_current_version(current_version: &str) -> Result<semver::Version, St
 }
 
 fn github_request_error(e: ureq::Error) -> String {
-    // ureq 2.x liefert non-2xx als Err(Status) – die "Status != 200"-Prüfung
-    // unten sieht 4xx/5xx daher nie. Hier mit eigenem, handlungsfähigem Text.
     match e {
-        ureq::Error::Status(403, _) => {
+        ureq::Error::StatusCode(403) => {
             "GitHub API Rate-Limit erreicht (403) – später erneut versuchen".to_string()
         }
-        ureq::Error::Status(code, _) => {
+        ureq::Error::StatusCode(code) => {
             format!("GitHub-Request fehlgeschlagen: HTTP {code}")
         }
         other => format!("GitHub-Request fehlgeschlagen: {other}"),
@@ -56,21 +54,24 @@ pub fn check_for_update_result(current_version: &str) -> Result<Option<UpdateInf
     let url = "https://api.github.com/repos/TimAltmann/gitmanager/releases/latest";
     // Lokale Version zuerst validieren: spart bis zu 5s Timeout bei kaputter Version.
     let current_ver = validate_current_version(current_version)?;
-    let resp = ureq::get(url)
-        .set("User-Agent", "gitmanager")
-        .set("Accept", "application/vnd.github.v3+json")
-        .timeout(std::time::Duration::from_secs(5))
+    let mut resp = ureq::get(url)
+        .header("User-Agent", "gitmanager")
+        .header("Accept", "application/vnd.github.v3+json")
+        .config()
+        .timeout_global(Some(std::time::Duration::from_secs(5)))
+        .build()
         .call()
         .map_err(github_request_error)?;
 
     // Nur für 2xx-non-200 / ungefolgte 3xx erreichbar (4xx/5xx kommen als
-    // Err(Status) aus call() und landen in github_request_error).
+    // Err(StatusCode) aus call() und landen in github_request_error).
     if resp.status() != 200 {
         return Err(format!("GitHub-Status {} (erwartet 200)", resp.status()));
     }
 
     let release: GithubRelease = resp
-        .into_json()
+        .body_mut()
+        .read_json()
         .map_err(|e| format!("Release-JSON ungültig: {e}"))?;
     // Ignore drafts and prereleases
     if release.draft.unwrap_or(false) || release.prerelease.unwrap_or(false) {

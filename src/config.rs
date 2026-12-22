@@ -5,10 +5,11 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 // --- Default helpers ---
 fn default_config_version() -> u32 {
-    15
+    16
 }
 fn default_sort_mode() -> RepoSortMode {
     RepoSortMode::LastUsed
@@ -633,12 +634,14 @@ impl LanguageProfile {
     }
 }
 
+const DOTNET_SOLUTIONS: &str = "*.sln,*.slnf,*.slnx";
+
 fn default_dotnet_profile() -> LanguageProfile {
     LanguageProfile {
         id: "dotnet".to_string(),
         display_name: ".NET".to_string(),
         file_extension: ".sln".to_string(),
-        file_pattern: Some("*.sln".to_string()),
+        file_pattern: Some(DOTNET_SOLUTIONS.to_string()),
         max_scan_depth: 3,
         default_ide_id: Some("vs2022".to_string()),
         ides: vec![
@@ -795,6 +798,9 @@ pub struct RepoUiState {
     /// der Claude-Sessions-Ansicht; gilt auch für Worktrees des Repos
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub favorite_solution: Option<PathBuf>,
+    /// Bevorzugte ausführbare Datei je Solution, jeweils relativ zum Repo.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub startup_programs: HashMap<String, PathBuf>,
 }
 
 // --- AppConfig ---
@@ -909,50 +915,130 @@ pub struct AppConfig {
     pub favorite_sessions: Vec<String>,
 }
 
+/// Eine eigene temporäre Datei im Zielordner verhindert Namenskonflikte
+/// und erlaubt den atomaren Austausch auch auf einem anderen Laufwerk.
+pub fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let parent = path.parent().context("Datei ohne übergeordneten Ordner")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("Temporäre Datei in {} anlegen", parent.display()))?;
+    tmp.write_all(content).context("Schreiben fehlgeschlagen")?;
+    #[cfg(unix)]
+    if let Ok(meta) = path.metadata() {
+        tmp.as_file().set_permissions(meta.permissions())?;
+    }
+    tmp.as_file().sync_all().context("Sync fehlgeschlagen")?;
+    tmp.persist(path)
+        .with_context(|| format!("Konnte {} nicht ersetzen", path.display()))?;
+    #[cfg(unix)]
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
 /// Serialisierter Stand der Config ([`AppConfig::snapshot`]) mit laufender
 /// Nummer.
 pub struct ConfigSnapshot {
     seq: u64,
     json: String,
+    icons: Vec<PathBuf>,
+}
+
+fn next_config_seq() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+#[derive(Default)]
+struct SavedConfig {
+    seq: u64,
+    icons: Vec<PathBuf>,
+}
+
+/// Schreib-Thread und abschließendes Speichern teilen sich den letzten Stand.
+/// Bis zur ersten erfolgreichen Speicherung bleiben Importe temporär.
+#[derive(Default)]
+pub struct ConfigSaveState {
+    last: Mutex<SavedConfig>,
+    pending_icons: Mutex<Vec<(u64, tempfile::TempPath)>>,
+}
+
+impl ConfigSaveState {
+    pub fn new(config: &AppConfig) -> Self {
+        Self {
+            last: Mutex::new(SavedConfig {
+                seq: 0,
+                icons: config.icon_paths().map(Path::to_owned).collect(),
+            }),
+            ..Self::default()
+        }
+    }
+
+    pub fn accept_icons(&self, imports: Vec<tempfile::TempPath>) {
+        let mut pending = self.pending_icons.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = next_config_seq();
+        pending.extend(imports.into_iter().map(|path| (seq, path)));
+    }
+
+    fn save_icons(&self, parent: &Path, last: &SavedConfig, snapshot: &ConfigSnapshot) {
+        // Ein noch laufender älterer Stand darf neue Importe nicht verwerfen.
+        // Die UI wartet beim Übernehmen eines Entwurfs auf keine Dateioperation.
+        let imports = {
+            let mut pending = self.pending_icons.lock().unwrap_or_else(|e| e.into_inner());
+            let count = pending.partition_point(|(seq, _)| *seq < snapshot.seq);
+            pending.drain(..count).collect::<Vec<_>>()
+        };
+        let used = |path: &Path| snapshot.icons.iter().any(|icon| same_icon(icon, path));
+        for (_, path) in imports {
+            if used(&path) {
+                // keep entfernt unter Windows das temporäre Dateiattribut.
+                if let Err(mut err) = path.keep() {
+                    err.path.disable_cleanup(true);
+                    eprintln!("Icon konnte nicht dauerhaft markiert werden: {err}");
+                }
+            }
+        }
+        if snapshot.icons != last.icons {
+            let dir = parent.join("icons");
+            for old in &last.icons {
+                if old.parent() == Some(&dir) && !used(old) {
+                    let _ = std::fs::remove_file(old);
+                }
+            }
+        }
+    }
+}
+
+fn same_icon(a: &Path, b: &Path) -> bool {
+    a == b || (cfg!(windows) && AppConfig::repo_state_key(a) == AppConfig::repo_state_key(b))
 }
 
 impl ConfigSnapshot {
     /// Schreibt atomar (`*.tmp` → `rename`). Schreiber aus mehreren Threads
     /// laufen nacheinander, und ein älterer Stand überschreibt nie einen
     /// schon geschriebenen neueren.
-    pub fn write(&self) -> Result<()> {
-        static LAST_WRITTEN: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
-        let mut last = LAST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-        if self.seq <= *last {
+    pub fn write(self, state: &ConfigSaveState) -> Result<()> {
+        let path = AppConfig::config_path().context("Kein Config-Pfad ermittelbar")?;
+        self.write_to(&path, state)
+    }
+
+    fn write_to(self, path: &Path, state: &ConfigSaveState) -> Result<()> {
+        let mut last = state.last.lock().unwrap_or_else(|e| e.into_inner());
+        if self.seq <= last.seq {
             return Ok(());
         }
-        let path = AppConfig::config_path().context("Kein Config-Pfad ermittelbar")?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).with_context(|| {
-                format!(
-                    "Konnte Config-Verzeichnis nicht erstellen: {}",
-                    parent.display()
-                )
-            })?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        {
-            use std::io::Write;
-            let mut file = std::fs::File::create(&tmp)
-                .with_context(|| format!("Konnte Config nicht schreiben: {}", tmp.display()))?;
-            file.write_all(self.json.as_bytes())
-                .with_context(|| format!("Konnte Config nicht schreiben: {}", tmp.display()))?;
-            file.sync_all()
-                .with_context(|| format!("Konnte Config nicht syncen: {}", tmp.display()))?;
-        }
-        std::fs::rename(&tmp, &path)
-            .with_context(|| format!("Konnte Config nicht finalisieren: {}", path.display()))?;
-        // Best effort: sync parent dir (auf Unix)
-        #[cfg(unix)]
-        if let Some(dir) = path.parent().and_then(|p| std::fs::File::open(p).ok()) {
-            let _ = dir.sync_all();
-        }
-        *last = self.seq;
+        let parent = path.parent().context("Config ohne übergeordneten Ordner")?;
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "Konnte Config-Verzeichnis nicht erstellen: {}",
+                parent.display()
+            )
+        })?;
+        write_atomic(path, self.json.as_bytes())?;
+        state.save_icons(parent, &last, &self);
+        last.seq = self.seq;
+        last.icons = self.icons;
         Ok(())
     }
 }
@@ -1018,6 +1104,11 @@ impl FolderFile {
         for c in rel.components() {
             match c {
                 std::path::Component::Normal(part) => {
+                    // Auch mitten im Pfad kann `push` unter Windows ein
+                    // Laufwerkspräfix wie D: als neuen Pfadanfang deuten.
+                    if cfg!(windows) && part.as_encoded_bytes().contains(&b':') {
+                        return None;
+                    }
                     out.push(part);
                     any = true;
                 }
@@ -1026,6 +1117,31 @@ impl FolderFile {
             }
         }
         any.then_some(out)
+    }
+
+    fn create_if_missing(&self, dir: &Path) -> std::io::Result<bool> {
+        use std::io::{Error, ErrorKind, Write};
+
+        let invalid = || Error::new(ErrorKind::InvalidInput, "ungültiger Pfad");
+        let target = self.target(dir).ok_or_else(invalid)?;
+        let parent = create_template_parent(dir, target.parent().ok_or_else(invalid)?)?;
+        let target = parent.join(target.file_name().ok_or_else(invalid)?);
+        if target.symlink_metadata().is_ok() {
+            return Ok(false);
+        }
+
+        // Parallele Starts sollen nur die vollständige Vorlage sehen.
+        // Die letzte Prüfung auf einen vorhandenen Namen übernimmt das Dateisystem.
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+        let mut tmp = builder.prefix(".template-").tempfile_in(parent)?;
+        tmp.write_all(self.content.as_bytes())?;
+        match tmp.into_temp_path().persist_noclobber(target) {
+            Ok(()) => Ok(true),
+            Err(e) if e.error.kind() == ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e.error),
+        }
     }
 }
 
@@ -1038,32 +1154,38 @@ pub struct FolderFilesResult {
     pub failed: Vec<(String, String)>,
 }
 
+/// Verzeichnislinks dürfen keine Vorlagen aus dem Arbeitsordner herausleiten.
+/// Die Prüfung muss vor dem Anlegen des ersten fehlenden Unterordners erfolgen.
+fn create_template_parent(dir: &Path, parent: &Path) -> std::io::Result<PathBuf> {
+    let outside = || std::io::Error::other("Pfad außerhalb des Arbeitsordners");
+    let relative = parent.strip_prefix(dir).map_err(|_| outside())?;
+    let root = dir.canonicalize()?;
+    let mut path = root.clone();
+    for part in relative {
+        path.push(part);
+        if let Err(e) = std::fs::create_dir(&path) {
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(e);
+            }
+        }
+        // Auch den von einer anderen Session erzeugten Ordner prüfen.
+        path = path.canonicalize()?;
+        if !path.starts_with(&root) {
+            return Err(outside());
+        }
+    }
+    Ok(path)
+}
+
 /// Legt jede Datei aus `files` unter `dir` an, die dort noch fehlt
 /// (Unterordner werden erzeugt); bestehende Dateien bleiben unverändert.
 pub fn write_folder_files(files: &[FolderFile], dir: &Path) -> FolderFilesResult {
     let mut result = FolderFilesResult::default();
     for file in files.iter().filter(|f| !f.path.trim().is_empty()) {
         let name = file.path.trim().to_string();
-        let Some(target) = file.target(dir) else {
-            result.failed.push((name, "ungültiger Pfad".to_string()));
-            continue;
-        };
-        if target.exists() {
-            continue;
-        }
-        let written = if dir.is_dir() {
-            target
-                .parent()
-                .map_or(Ok(()), std::fs::create_dir_all)
-                .and_then(|()| std::fs::write(&target, &file.content))
-        } else {
-            Err(std::io::Error::other(format!(
-                "Ordner fehlt: {}",
-                dir.display()
-            )))
-        };
-        match written {
-            Ok(()) => result.written.push(name),
+        match file.create_if_missing(dir) {
+            Ok(true) => result.written.push(name),
+            Ok(false) => {}
             Err(e) => result.failed.push((name, e.to_string())),
         }
     }
@@ -1174,9 +1296,30 @@ impl AppConfig {
         Self::config_path().and_then(|p| p.parent().map(|d| d.join("icons")))
     }
 
-    pub fn copy_icon_to_storage(src: &Path) -> Result<PathBuf, String> {
+    pub fn icon_paths(&self) -> impl Iterator<Item = &Path> {
+        self.agents
+            .iter()
+            .filter_map(|a| a.icon.as_deref())
+            .chain(
+                self.profiles
+                    .iter()
+                    .flat_map(|p| &p.ides)
+                    .filter_map(|ide| ide.icon.as_deref()),
+            )
+            .map(Path::new)
+    }
+
+    pub fn uses_icon(&self, path: &Path) -> bool {
+        self.icon_paths().any(|icon| same_icon(icon, path))
+    }
+
+    pub fn copy_icon_to_storage(src: &Path) -> Result<tempfile::TempPath, String> {
         let dir = Self::icons_dir().ok_or_else(|| "Kein Config-Pfad ermittelbar".to_string())?;
-        std::fs::create_dir_all(&dir)
+        Self::copy_icon_into(src, &dir)
+    }
+
+    fn copy_icon_into(src: &Path, dir: &Path) -> Result<tempfile::TempPath, String> {
+        std::fs::create_dir_all(dir)
             .map_err(|e| format!("Icons-Verzeichnis erstellen fehlgeschlagen: {e}"))?;
         let ext = src
             .extension()
@@ -1190,51 +1333,22 @@ impl AppConfig {
                 ext
             ));
         }
-        // Size limit 2 MB
-        if let Ok(meta) = std::fs::metadata(src) {
-            if meta.len() > 2 * 1024 * 1024 {
-                return Err("Icon-Datei zu groß (max 2 MB)".to_string());
-            }
+        use std::io::Read;
+        const MAX_BYTES: u64 = 2 * 1024 * 1024;
+        let mut input = std::fs::File::open(src)
+            .map_err(|e| format!("Icon öffnen fehlgeschlagen: {e}"))?
+            .take(MAX_BYTES + 1);
+        let mut dest = tempfile::Builder::new()
+            .prefix("icon-")
+            .suffix(&format!(".{ext}"))
+            .tempfile_in(dir)
+            .map_err(|e| format!("Icon anlegen fehlgeschlagen: {e}"))?;
+        let copied = std::io::copy(&mut input, &mut dest)
+            .map_err(|e| format!("Icon kopieren fehlgeschlagen: {e}"))?;
+        if copied > MAX_BYTES {
+            return Err("Icon-Datei zu groß (max 2 MB)".to_string());
         }
-        let stem = src
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("icon")
-            .replace(' ', "_")
-            .chars()
-            .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
-            .collect::<String>();
-        let stem = if stem.is_empty() {
-            "icon".to_string()
-        } else {
-            stem
-        };
-        // Unique suffix via timestamp + random
-        let uniq = format!(
-            "{}{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis().to_string())
-                .unwrap_or_else(|_| "0".to_string()),
-            std::process::id()
-        );
-        let dest_name = format!("{}_{}.{}", stem, &uniq[uniq.len().saturating_sub(6)..], ext);
-        let dest = dir.join(dest_name);
-        std::fs::copy(src, &dest).map_err(|e| format!("Icon kopieren fehlgeschlagen: {e}"))?;
-        Ok(dest)
-    }
-
-    pub fn remove_icon_file(path_str: &str) {
-        if path_str.is_empty() {
-            return;
-        }
-        let p = PathBuf::from(path_str);
-        // Only remove files inside icons_dir for safety
-        if let Some(dir) = Self::icons_dir() {
-            if p.starts_with(&dir) && p.exists() {
-                let _ = std::fs::remove_file(p);
-            }
-        }
+        Ok(dest.into_temp_path())
     }
 
     /// Lädt die Config von Disk. Ist sie nicht lesbar (abgeschnitten, von
@@ -1446,6 +1560,19 @@ impl AppConfig {
             // Alte Configs ohne Feld erhalten automatisch die Defaults — hier nur Version bump.
             cfg.config_version = 15;
         }
+        if cfg.config_version < 16 {
+            // Nur das frühere Standardmuster erweitern, benutzerdefinierte
+            // Filter wie "*.slnf" unverändert lassen.
+            for profile in &mut cfg.profiles {
+                if profile.id == "dotnet"
+                    && profile.file_extension == ".sln"
+                    && profile.file_pattern.as_deref() == Some("*.sln")
+                {
+                    profile.file_pattern = Some(DOTNET_SOLUTIONS.to_string());
+                }
+            }
+            cfg.config_version = 16;
+        }
         // M5: auch laufende Configs clampen (JSON-Handedit mit 1000 o.ä.).
         // K1/K2/N2: alle numerischen Clamps gleich behandeln — bei tatsächlicher
         // Änderung einmalig speichern (statt drei Zwischen-Saves / stiller Clamps).
@@ -1477,7 +1604,7 @@ impl AppConfig {
         cfg.tray_branch_limit = clamped_tray;
         cfg.tray_icons.max_display = clamped_max;
         if legacy.is_some() || cfg.config_version != loaded_version || clamp_changed {
-            let _ = cfg.save();
+            let _ = cfg.save(&ConfigSaveState::default());
         }
         cfg.tray_icons.hidden_icon_ids.sort();
         cfg.tray_icons.hidden_icon_ids.dedup();
@@ -1616,17 +1743,17 @@ impl AppConfig {
 
     /// Aktueller Stand zum Schreiben, auch aus einem anderen Thread.
     pub fn snapshot(&self) -> Result<ConfigSnapshot> {
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let json =
             serde_json::to_string_pretty(self).context("Config serialisieren fehlgeschlagen")?;
-        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        Ok(ConfigSnapshot { seq, json })
+        let seq = next_config_seq();
+        let icons = self.icon_paths().map(Path::to_owned).collect();
+        Ok(ConfigSnapshot { seq, json, icons })
     }
 
     /// Schreibt die Config sofort (blockiert für Schreiben und fsync). Im
     /// UI-Thread nur beim Beenden; sonst über `snapshot` in einem Thread.
-    pub fn save(&self) -> Result<()> {
-        self.snapshot()?.write()
+    pub fn save(&self, state: &ConfigSaveState) -> Result<()> {
+        self.snapshot()?.write(state)
     }
 
     pub fn add_root(&mut self, path: PathBuf) {
@@ -2322,7 +2449,7 @@ mod tests {
         assert_eq!(p.id, "dotnet");
         assert_eq!(p.display_name, ".NET");
         assert_eq!(p.file_extension, ".sln");
-        assert_eq!(p.file_pattern, Some("*.sln".to_string()));
+        assert_eq!(p.file_pattern.as_deref(), Some(DOTNET_SOLUTIONS));
         assert_eq!(p.ides.len(), 3);
         assert_eq!(p.default_ide_id, Some("vs2022".to_string()));
         assert!(p.ides.iter().any(|i| i.id == "vs2022"));
@@ -2424,6 +2551,15 @@ mod tests {
 
     // --- RepoUiState ---
     #[test]
+    fn default_profile_includes_solution_filters() {
+        let profile = default_dotnet_profile();
+        for file in ["app.sln", "app.SLNF", "app.slnx"] {
+            assert!(profile.matches_file(Path::new(file)), "{file}");
+        }
+        assert!(!profile.matches_file(Path::new("app.sln.bak")));
+    }
+
+    #[test]
     fn repo_ui_state_default_none() {
         let s = RepoUiState::default();
         assert!(s.selected_solution.is_none());
@@ -2438,6 +2574,7 @@ mod tests {
             selected_ide: Some("vscode".to_string()),
             profile_override: Some("dotnet".to_string()),
             favorite_solution: None,
+            ..Default::default()
         };
         assert_eq!(s.selected_solution, Some(PathBuf::from("/tmp/foo.sln")));
         assert_eq!(s.selected_ide, Some("vscode".to_string()));
@@ -2451,11 +2588,13 @@ mod tests {
             selected_ide: Some("vs2022".to_string()),
             profile_override: Some("dotnet".to_string()),
             favorite_solution: Some(PathBuf::from("src/b.sln")),
+            startup_programs: HashMap::from([("src/b.sln".into(), "bin/b.exe".into())]),
         };
         let json = serde_json::to_string(&s).unwrap();
         let de: RepoUiState = serde_json::from_str(&json).unwrap();
         assert_eq!(de.selected_solution, s.selected_solution);
         assert_eq!(de.favorite_solution, s.favorite_solution);
+        assert_eq!(de.startup_programs, s.startup_programs);
         assert_eq!(de.profile_override, s.profile_override);
     }
 
@@ -2473,7 +2612,7 @@ mod tests {
     fn config_default_has_valid_state() {
         let cfg = AppConfig::default();
         assert_eq!(cfg.max_depth, 2);
-        assert_eq!(cfg.config_version, 15);
+        assert_eq!(cfg.config_version, default_config_version());
         assert_eq!(cfg.active_profile_id, "dotnet");
         assert!(!cfg.profiles.is_empty());
         assert_eq!(cfg.agents.len(), 6);
@@ -2821,7 +2960,7 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(loaded.roots.len(), 2);
         assert_eq!(loaded.max_depth, 3);
-        assert_eq!(loaded.config_version, 15);
+        assert_eq!(loaded.config_version, default_config_version());
     }
 
     #[test]
@@ -3207,18 +3346,123 @@ mod tests {
     fn config_save_creates_directory() {
         let dir = tempdir().unwrap();
         let cfg_path = dir.path().join("nested").join("config.json");
-        // simulate save logic create_dir_all
-        if let Some(parent) = cfg_path.parent() {
-            std::fs::create_dir_all(parent).unwrap();
-            assert!(parent.exists());
-        }
-        // ensure save would succeed if we used custom path (via direct write)
         let cfg = AppConfig::default();
-        let data = serde_json::to_string_pretty(&cfg).unwrap();
+        let saved = ConfigSaveState::default();
+        cfg.snapshot().unwrap().write_to(&cfg_path, &saved).unwrap();
         let tmp = cfg_path.with_extension("json.tmp");
-        std::fs::write(&tmp, data).unwrap();
-        std::fs::rename(&tmp, &cfg_path).unwrap();
-        assert!(cfg_path.exists());
+        std::fs::write(&tmp, "unrelated").unwrap();
+        cfg.snapshot().unwrap().write_to(&cfg_path, &saved).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(cfg_path).unwrap(),
+            cfg.snapshot().unwrap().json
+        );
+        assert_eq!(std::fs::read_to_string(tmp).unwrap(), "unrelated");
+    }
+
+    #[test]
+    fn replaced_icons_are_removed_after_skipped_or_failed_saves() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let source = dir.path().join("source.png");
+        std::fs::write(&source, "image").unwrap();
+        let icons = dir.path().join("icons");
+        let mut cfg = AppConfig::default();
+        let saved = ConfigSaveState::default();
+        let import = |cfg: &mut AppConfig| {
+            let import = AppConfig::copy_icon_into(&source, &icons).unwrap();
+            let path = import.to_path_buf();
+            cfg.agents[0].icon = Some(import.display().to_string());
+            saved.accept_icons(vec![import]);
+            path
+        };
+        let skipped = import(&mut cfg);
+        drop(cfg.snapshot().unwrap());
+        let failed = import(&mut cfg);
+        assert!(cfg.snapshot().unwrap().write_to(&icons, &saved).is_err());
+        assert!(failed.exists());
+        let current = import(&mut cfg);
+        cfg.snapshot().unwrap().write_to(&path, &saved).unwrap();
+        assert!(!skipped.exists() && !failed.exists());
+        drop(saved);
+        assert!(current.exists() && source.exists());
+    }
+
+    #[test]
+    fn failed_shutdown_save_discards_only_pending_icon() {
+        let dir = tempdir().unwrap();
+        let icons = dir.path().join("icons");
+        std::fs::create_dir(&icons).unwrap();
+        let old = icons.join("original.png");
+        std::fs::write(&old, "original").unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.agents[0].icon = Some(old.display().to_string());
+        let state = ConfigSaveState::new(&cfg);
+        let import = AppConfig::copy_icon_into(&old, &icons).unwrap();
+        let pending = import.to_path_buf();
+        cfg.agents[0].icon = Some(pending.display().to_string());
+        state.accept_icons(vec![import]);
+        assert!(cfg.snapshot().unwrap().write_to(&icons, &state).is_err());
+        assert!(pending.exists());
+        drop(state);
+        assert!(!pending.exists());
+        assert_eq!(std::fs::read_to_string(old).unwrap(), "original");
+    }
+
+    #[test]
+    fn late_background_save_cannot_remove_newer_icon_or_revert_shutdown_save() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut cfg = AppConfig::default();
+        let saved = ConfigSaveState::new(&cfg);
+        let running = cfg.snapshot().unwrap();
+        let queued = cfg.snapshot().unwrap();
+        let import = tempfile::NamedTempFile::new_in(dir.path())
+            .unwrap()
+            .into_temp_path();
+        let icon = import.to_path_buf();
+        cfg.agents[0].icon = Some(icon.display().to_string());
+        saved.accept_icons(vec![import]);
+        running.write_to(&path, &saved).unwrap();
+        assert!(icon.exists());
+        cfg.snapshot().unwrap().write_to(&path, &saved).unwrap();
+        queued.write_to(&path, &saved).unwrap();
+        drop(saved);
+        let disk: AppConfig = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(disk.agents[0].icon, cfg.agents[0].icon);
+        assert!(icon.exists());
+    }
+
+    #[test]
+    fn icons_survive_failed_saves_and_shared_references() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("source.png");
+        std::fs::write(&source, "first").unwrap();
+        let icons = dir.path().join("icons");
+        let first = AppConfig::copy_icon_into(&source, &icons)
+            .unwrap()
+            .keep()
+            .unwrap();
+        std::fs::write(&source, "second").unwrap();
+        let second = AppConfig::copy_icon_into(&source, &icons).unwrap();
+        assert_ne!(first, second.to_path_buf());
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "first");
+        let path = dir.path().join("config.json");
+        let mut cfg = AppConfig::default();
+        let saved = ConfigSaveState::default();
+        cfg.agents[0].icon = Some(first.display().to_string());
+        cfg.agents[1].icon = Some(source.display().to_string());
+        cfg.profiles[0].ides[0].icon = cfg.agents[0].icon.clone();
+        cfg.snapshot().unwrap().write_to(&path, &saved).unwrap();
+        cfg.agents[0].icon = None;
+        cfg.agents[1].icon = None;
+        cfg.snapshot().unwrap().write_to(&path, &saved).unwrap();
+        assert!(first.exists() && source.exists());
+        cfg.profiles[0].ides[0].icon = None;
+        assert!(cfg.snapshot().unwrap().write_to(&icons, &saved).is_err());
+        assert!(first.exists());
+        cfg.snapshot().unwrap().write_to(&path, &saved).unwrap();
+        assert!(!first.exists());
+        assert!(source.exists() && second.exists());
     }
 
     #[test]
@@ -3478,7 +3722,7 @@ mod tests {
     fn sort_mode_default_is_last_used() {
         let cfg = AppConfig::default();
         assert_eq!(cfg.main_sort_mode, RepoSortMode::LastUsed);
-        assert_eq!(cfg.config_version, 15);
+        assert_eq!(cfg.config_version, default_config_version());
     }
 
     #[test]
@@ -3562,7 +3806,7 @@ mod tests {
         );
         let cfg = AppConfig::default();
         assert_eq!(cfg.merge_requests, mr);
-        assert_eq!(cfg.config_version, 15);
+        assert_eq!(cfg.config_version, default_config_version());
     }
 
     #[test]
@@ -3937,6 +4181,32 @@ mod tests {
     }
 
     #[test]
+    fn folder_files_concurrent_sessions_see_complete_templates() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = [folder_file(
+            "config/local/dev.xml",
+            &"x".repeat(1024 * 1024),
+        )];
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        let result = write_folder_files(&files, dir.path());
+                        assert!(result.failed.is_empty(), "{:?}", result.failed);
+                        let path = dir.path().join(&files[0].path);
+                        assert!(std::fs::read_to_string(path).unwrap() == files[0].content);
+                        result.written.len()
+                    })
+                })
+                .collect();
+            let writes: usize = workers.into_iter().map(|w| w.join().unwrap()).sum();
+            assert_eq!(writes, 1);
+        });
+    }
+
+    #[test]
     fn folder_files_written_only_when_missing() {
         let dir = tempfile::tempdir().unwrap();
         let files = [
@@ -3957,10 +4227,34 @@ mod tests {
         std::fs::write(dir.path().join("dev_config.xml"), "<eigen/>").unwrap();
         let res = write_folder_files(&files, dir.path());
         assert!(res.written.is_empty());
+        assert!(res.failed.is_empty());
         assert_eq!(
             std::fs::read_to_string(dir.path().join("dev_config.xml")).unwrap(),
             "<eigen/>"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_files_reject_parent_link_outside_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("config")).unwrap();
+        let files = [folder_file("config/local/dev.xml", "template")];
+        let result = write_folder_files(&files, dir.path());
+        assert!(!outside.path().join("local").exists());
+        assert_eq!(result.failed.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_files_skip_existing_dangling_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("missing.xml");
+        std::os::unix::fs::symlink(&target, dir.path().join("dev.xml")).unwrap();
+        let result = write_folder_files(&[folder_file("dev.xml", "template")], dir.path());
+        assert!(!target.exists());
+        assert_eq!(result, FolderFilesResult::default());
     }
 
     #[test]
@@ -3969,6 +4263,10 @@ mod tests {
         assert_eq!(folder_file("../x", "").target(dir), None);
         assert_eq!(folder_file("/etc/x", "").target(dir), None);
         assert_eq!(folder_file("", "").target(dir), None);
+        #[cfg(windows)]
+        for path in ["./D:/config/a", "config/D:dev.xml"] {
+            assert_eq!(folder_file(path, "").target(dir), None);
+        }
         assert_eq!(
             folder_file("./a/b.txt", "").target(dir),
             Some(dir.join("a").join("b.txt"))

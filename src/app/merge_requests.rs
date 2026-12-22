@@ -27,8 +27,8 @@ use crate::ui::merge_requests::{show_merge_requests, MrViewActions, MrViewInput}
 use crate::ui::settings::SettingsState;
 use crate::ui::theme::mr_palette;
 use egui::{
-    vec2, Align2, Atom, Atoms, Button, Color32, FontId, Frame, Id, Image, ImageSource, Response,
-    RichText, Stroke, Ui, WidgetInfo, WidgetType,
+    vec2, Align2, Atom, Atoms, Button, Color32, FontId, Frame, IdSalt, Image, ImageSource,
+    Response, RichText, Role, Stroke, Ui, WidgetInfo,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -699,7 +699,7 @@ impl MyApp {
 
                 let mrs_on = self.main_view == MainView::MergeRequests;
                 let mut atoms = Atoms::new(RichText::new(tr(lang, "view_mrs")).size(12.0));
-                let badge_id = Id::new("mr_view_badge");
+                let badge_id = IdSalt::new("mr_view_badge");
                 let galley = badge.map(|n| {
                     ui.painter().layout_no_wrap(
                         n.to_string(),
@@ -726,7 +726,7 @@ impl MyApp {
                     None => tr(lang, "view_mrs"),
                 };
                 out.response
-                    .widget_info(|| WidgetInfo::selected(WidgetType::Button, true, mrs_on, &name));
+                    .widget_info(|| WidgetInfo::selected(Role::Button, true, mrs_on, &name));
                 let tooltip = match badge {
                     Some(n) => badge_tooltip(lang, n),
                     None => tr(lang, "view_mrs_tt"),
@@ -741,7 +741,7 @@ impl MyApp {
                 // der Gesamtzahl. Gemalt statt „● n“: ● zeichnet die
                 // egui-Standardschrift als Quadrat.
                 let waiting = self.claude.waiting_count();
-                let claude_badge_id = Id::new("claude_view_badge");
+                let claude_badge_id = IdSalt::new("claude_view_badge");
                 let waiting_galley = (waiting > 0).then(|| {
                     ui.painter().layout_no_wrap(
                         waiting.to_string(),
@@ -771,9 +771,7 @@ impl MyApp {
                 }
                 let response = out.response;
                 let name = tr(lang, "view_claude");
-                response.widget_info(|| {
-                    WidgetInfo::selected(WidgetType::Button, true, claude_on, &name)
-                });
+                response.widget_info(|| WidgetInfo::selected(Role::Button, true, claude_on, &name));
                 let tooltip = if waiting > 0 {
                     tr_fmt(lang, "claude_waiting_tt", &[&waiting.to_string()])
                 } else {
@@ -1131,7 +1129,7 @@ pub(super) fn top_bar_button(
         .tint(ui.visuals().text_color());
     if compact {
         let response = ui.add_enabled(enabled, Button::image(image));
-        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, label));
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
         response
     } else {
         ui.add_enabled(

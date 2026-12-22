@@ -56,6 +56,9 @@ fn settings_tabs(lang: Language) -> Vec<(SettingsTab, String)> {
 
 pub struct SettingsState {
     pub draft: AppConfig,
+    /// Nur neue Importe gehören dem Entwurf.
+    imported_icons: Vec<tempfile::TempPath>,
+    icon_imports: Vec<IconImport>,
     pub error: Option<String>,
     pub success: Option<String>,
     pub auto_detect_toast: Option<(String, std::time::Instant, bool)>,
@@ -73,6 +76,52 @@ pub struct SettingsState {
     prev_ide_args: std::collections::HashMap<String, Vec<String>>,
     /// Tab „Merge Requests“ (Token-Formular, erste Prüfung)
     mr: merge_requests::MrSettingsState,
+}
+
+/// TempPath löscht die Datei beim Drop. Auch beim Abbrechen und beim
+/// Schließen über das Fensterkreuz muss das außerhalb des UI-Threads laufen.
+fn discard_icons(icons: Vec<tempfile::TempPath>) {
+    if !icons.is_empty() {
+        rayon::spawn(move || drop(icons));
+    }
+}
+
+impl Drop for SettingsState {
+    fn drop(&mut self) {
+        discard_icons(std::mem::take(&mut self.imported_icons));
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum IconTarget {
+    Ide { profile: String, ide: String },
+    Agent(String),
+}
+
+/// Kopie eines gewählten Icons. Die Quelle kann auf einem langsamen
+/// Netzlaufwerk liegen, daher läuft sie in einem Thread.
+struct IconImport {
+    target: IconTarget,
+    rx: std::sync::mpsc::Receiver<Result<tempfile::TempPath, String>>,
+}
+
+fn start_icon_import(
+    ctx: &egui::Context,
+    target: IconTarget,
+    imports: &mut Vec<IconImport>,
+    copy: impl FnOnce() -> Result<tempfile::TempPath, String> + Send + 'static,
+) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        // Ohne Empfänger (Fenster geschlossen, neue Auswahl) löscht der
+        // zurückgegebene TempPath die Kopie noch in diesem Thread.
+        let _ = tx.send(copy());
+        ctx.request_repaint();
+    });
+    // Je Icon gilt nur die letzte Auswahl.
+    imports.retain(|import| import.target != target);
+    imports.push(IconImport { target, rx });
 }
 
 /// „Auto erkennen“ für eine IDE: `vswhere` bzw. die Suche in der Toolbox
@@ -107,6 +156,48 @@ impl IdeDetect {
 }
 
 impl SettingsState {
+    fn icon_mut(&mut self, target: &IconTarget) -> Option<&mut Option<String>> {
+        match target {
+            IconTarget::Ide { profile, ide } => self
+                .draft
+                .profiles
+                .iter_mut()
+                .find(|p| &p.id == profile)?
+                .ides
+                .iter_mut()
+                .find(|i| &i.id == ide)
+                .map(|i| &mut i.icon),
+            IconTarget::Agent(id) => self
+                .draft
+                .agents
+                .iter_mut()
+                .find(|a| &a.id == id)
+                .map(|a| &mut a.icon),
+        }
+    }
+
+    /// Fertig kopierte Icons in den Entwurf übernehmen.
+    fn poll_icon_imports(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        for import in std::mem::take(&mut self.icon_imports) {
+            match import.rx.try_recv() {
+                Err(TryRecvError::Empty) => self.icon_imports.push(import),
+                Err(TryRecvError::Disconnected) => {
+                    self.error = Some(tr(self.draft.language, "icon_import_failed"));
+                }
+                Ok(Err(error)) => self.error = Some(error),
+                Ok(Ok(path)) => {
+                    self.error = None;
+                    if let Some(icon) = self.icon_mut(&import.target) {
+                        *icon = Some(path.display().to_string());
+                    }
+                    // Ohne Ziel räumt take_icons bzw. Drop die Kopie weg.
+                    self.imported_icons.push(path);
+                }
+            }
+        }
+    }
+
     /// Ergebnis von „Auto erkennen“ in den Entwurf übernehmen.
     fn poll_ide_detect(&mut self) {
         let Some(detect) = &self.ide_detect else {
@@ -368,6 +459,8 @@ impl SettingsState {
         }
         Self {
             draft,
+            imported_icons: Vec::new(),
+            icon_imports: Vec::new(),
             error: None,
             success: None,
             auto_detect_toast: None,
@@ -387,6 +480,15 @@ impl SettingsState {
             prev_ide_args: Default::default(),
             mr: Default::default(),
         }
+    }
+
+    pub fn take_icons(&mut self) -> Vec<tempfile::TempPath> {
+        let (used, unused) = self
+            .imported_icons
+            .drain(..)
+            .partition(|path| self.draft.uses_icon(path));
+        discard_icons(unused);
+        used
     }
 
     pub fn select_work_week_tab(&mut self) {
@@ -483,6 +585,7 @@ pub fn show_settings_window(
     mr_out: &mut MrSettingsOutput,
 ) {
     let mut should_close = false;
+    state.poll_icon_imports();
 
     egui::Window::new(tr(state.draft.language, "settings"))
         .open(open)
@@ -548,8 +651,11 @@ pub fn show_settings_window(
                             {
                                 should_close = true;
                             }
+                            // Der Entwurf enthält ein noch kopiertes Icon nicht.
+                            let importing = !state.icon_imports.is_empty();
                             if ui
-                                .add(
+                                .add_enabled(
+                                    !importing,
                                     egui::Button::new(
                                         RichText::new(tr(state.draft.language, "save"))
                                             .size(12.0)
@@ -679,6 +785,10 @@ pub fn show_settings_window(
                                         state.success = None;
                                     }
                                 }
+                            }
+                            if importing {
+                                ui.label(tr(state.draft.language, "icon_importing"));
+                                ui.spinner();
                             }
                             if ui.button(tr(state.draft.language, "reset")).clicked() {
                                 state.error = None;
@@ -1148,6 +1258,106 @@ mod tests {
         let mut state = SettingsState::from_config(&cfg);
         state.draft.active_profile_id = "changed".to_string();
         assert_ne!(cfg.active_profile_id, "changed");
+    }
+
+    #[test]
+    fn icon_import_runs_in_background_and_only_the_last_choice_counts() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = SettingsState::from_config(&AppConfig::default());
+        let agent = state.draft.agents[0].id.clone();
+        let (profile, ide) = (
+            state.draft.profiles[0].id.clone(),
+            state.draft.profiles[0].ides[0].id.clone(),
+        );
+        let icon = || {
+            tempfile::NamedTempFile::new_in(dir.path())
+                .unwrap()
+                .into_temp_path()
+        };
+        let settle = |state: &mut SettingsState| {
+            let start = std::time::Instant::now();
+            while !state.icon_imports.is_empty() {
+                assert!(start.elapsed() < std::time::Duration::from_secs(5));
+                std::thread::yield_now();
+                state.poll_icon_imports();
+            }
+        };
+        let (first, second, other) = (icon(), icon(), icon());
+        let [old, new, ide_icon] = [&first, &second, &other].map(|p| p.to_path_buf());
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let target = IconTarget::Agent(agent);
+        start_icon_import(&ctx, target.clone(), &mut state.icon_imports, move || {
+            let _ = gate.recv();
+            Ok(first)
+        });
+        state.poll_icon_imports();
+        assert_eq!(
+            state.icon_imports.len(),
+            1,
+            "blockiert die Oberfläche nicht"
+        );
+        start_icon_import(&ctx, target.clone(), &mut state.icon_imports, || Ok(second));
+        let ide = IconTarget::Ide { profile, ide };
+        start_icon_import(&ctx, ide, &mut state.icon_imports, || Ok(other));
+        settle(&mut state);
+        let shown = |p: &std::path::Path| Some(p.display().to_string());
+        assert_eq!(state.draft.agents[0].icon, shown(&new));
+        assert_eq!(state.draft.profiles[0].ides[0].icon, shown(&ide_icon));
+        release.send(()).unwrap();
+        let start = std::time::Instant::now();
+        while old.exists() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        start_icon_import(&ctx, target, &mut state.icon_imports, || {
+            Err("defekt".into())
+        });
+        settle(&mut state);
+        assert_eq!(state.error.as_deref(), Some("defekt"));
+        assert_eq!(state.draft.agents[0].icon, shown(&new));
+    }
+
+    #[test]
+    fn closing_settings_discards_only_uncommitted_icons_in_background() {
+        // Der einzige Worker führt die Löschaufträge erst bei yield_local aus.
+        // So lässt sich synchrones Löschen ohne Zeitmessung erkennen.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let saved = dir.path().join("saved.png");
+        std::fs::write(&saved, "original").unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.agents[0].icon = Some(saved.display().to_string());
+
+        for save in [false, true] {
+            let mut state = SettingsState::from_config(&cfg);
+            let import = tempfile::NamedTempFile::new_in(dir.path())
+                .unwrap()
+                .into_temp_path();
+            let replaced = tempfile::NamedTempFile::new_in(dir.path())
+                .unwrap()
+                .into_temp_path();
+            let path = import.to_path_buf();
+            let unused = replaced.to_path_buf();
+            state.imported_icons.extend([replaced, import]);
+            state.draft.agents[0].icon = Some(path.display().to_string());
+            let imports = pool.install(|| {
+                let imports = save.then(|| state.take_icons());
+                drop(state);
+                assert!(path.exists());
+                assert!(unused.exists());
+                while rayon::yield_local() == Some(rayon::Yield::Executed) {}
+                imports
+            });
+            assert_eq!(path.exists(), save);
+            assert!(!unused.exists());
+            drop(imports);
+            assert!(!path.exists());
+            assert_eq!(std::fs::read_to_string(&saved).unwrap(), "original");
+        }
     }
 
     #[test]

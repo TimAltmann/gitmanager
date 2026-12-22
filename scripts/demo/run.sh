@@ -1,28 +1,37 @@
 #!/bin/bash
-# Erzeugt Screenshots und Videos für das README (Linux-Build in Docker,
-# ohne Netz, nur erfundene Demo-Daten). Ergebnis in assets/media/.
-# Aufruf aus dem Repo-Wurzelordner: scripts/demo/run.sh [szene …]
+# Aufruf aus dem Repo-Wurzelordner: scripts/demo/run.sh [shots|build|repos|mrs|week …]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-OUT=assets/media
-mkdir -p "$OUT"
-docker compose build -q dev
-docker build -q -t gm-capture scripts/demo >/dev/null
-docker compose run --rm dev cargo build --release
-for scene in "${@:-shots repos mrs}"; do
+out=${DEMO_OUT:-assets/media}
+stage=$(mktemp -d)
+trap 'rm -rf -- "$stage"' EXIT
+mkdir -p "$stage/input" "$stage/out" "$out"
+
+# Nur das Linux-Binary und die expliziten Demo-Dateien gelangen in die Aufnahme.
+docker build -q -t gm-capture-isolated - < scripts/demo/Dockerfile
+docker compose run --rm --no-deps -T dev cargo build --locked --release
+docker compose run --rm --no-deps -T dev cat target/release/gitmanager > "$stage/input/gitmanager"
+chmod +x "$stage/input/gitmanager"
+cp scripts/demo/{record.sh,session.sh,config.json,make-demo-repos.sh,make-demo-sessions.py,fake-glab.py} "$stage/input/"
+
+capture() {
+  docker run --rm --network none --user "$(id -u):$(id -g)" \
+    --tmpfs /home/demo:rw,exec,mode=1777 -v "$stage/input:/demo:ro" -v "$stage/out:/out" \
+    gm-capture-isolated "$@"
+}
+for scene in "${@:-shots build repos mrs week}"; do
   for s in $scene; do
     echo "== $s"
-    docker run --rm --network none -v "$PWD:/app:ro" \
-      -v gitmanager_target-cache:/app/target:ro -v "$PWD/$OUT:/out" \
-      gm-capture bash /app/scripts/demo/record.sh "$s"
+    capture bash /demo/record.sh "$s"
   done
 done
-# Kurze Schleifen fürs README (spielen auf GitHub direkt ab)
-for v in "$OUT"/*.mp4; do
-  docker run --rm --network none -v "$PWD/$OUT:/out" gm-capture ffmpeg -y -loglevel error \
-    -i "/out/$(basename "$v")" -vf "fps=12,scale=960:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=128[p];[b][p]paletteuse=dither=bayer:bayer_scale=4" \
-    "/out/$(basename "${v%.mp4}").gif"
+# Ausschließlich Videos aus diesem Lauf in kurze GIF-Schleifen umwandeln.
+shopt -s nullglob
+for video in "$stage/out"/*.mp4; do
+  name=$(basename "$video" .mp4)
+  capture ffmpeg -y -loglevel error -i "/out/$name.mp4" \
+    -vf "fps=12,scale=960:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=128[p];[b][p]paletteuse=dither=bayer:bayer_scale=4" \
+    "/out/$name.gif"
 done
-# Der Container schreibt als root: Dateien dem aufrufenden Benutzer geben
-docker run --rm -v "$PWD/$OUT:/out" gm-capture chown -R "$(id -u):$(id -g)" /out
-ls -lh "$OUT"
+cp "$stage/out/"* "$out/"
+ls -lh "$out"

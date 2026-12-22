@@ -225,7 +225,7 @@ impl MrSettingsState {
     /// Öffnet das Formular für `host` (ein offenes wird vorher geleert).
     fn open_form(&mut self, ctx: &egui::Context, host: &str, protocol: Protocol, full: bool) {
         self.close_form(ctx);
-        let field_id = Id::new((
+        let field_id = Id::unique((
             "mrs_token_field",
             NEXT_TOKEN_FIELD.fetch_add(1, Ordering::Relaxed),
         ));
@@ -314,7 +314,7 @@ impl MrSettingsState {
 
 /// Schlüssel der Liste aller Token-Feld-Ids der Sitzung (temporär).
 fn token_fields_key() -> Id {
-    Id::new("mrs_token_fields")
+    Id::unique("mrs_token_fields")
 }
 
 fn register_token_field(ctx: &egui::Context, id: Id) {

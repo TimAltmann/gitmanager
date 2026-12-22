@@ -6,13 +6,14 @@ mod mr_checkout;
 mod mr_pull_prompt;
 mod mr_settings;
 mod new_worktree;
+mod project;
 mod pull;
 mod remove_worktree;
 pub(crate) mod repo_badges;
 mod work_week;
 
-use crate::config::{AfterAction, AppConfig, RepoSortMode};
-use crate::git::{launch_agent, launch_ide, MrPrep, RepoInfo};
+use crate::config::{AfterAction, AppConfig, ConfigSaveState, RepoSortMode};
+use crate::git::{launch_agent, launch_ide, RepoInfo};
 use crate::gitlab::glab::{GlabErrorKind, GlabRunner};
 use crate::gitlab::model::{MergedList, MrSnapshot};
 use crate::gitlab::remote::{GlabHost, HostMap, LocalProject};
@@ -26,7 +27,7 @@ use crate::ui::{
 };
 use egui::{Color32, RichText, Vec2};
 use merge_requests::{top_bar_button, MrResult, TOP_BAR_CAPTIONS_WIDTH, TOP_BAR_COMPACT_WIDTH};
-use mr_checkout::{MrCheckoutFailure, MrSwitch};
+use mr_checkout::{MrCheckoutResult, MrSwitch};
 use mr_settings::{GlabFactory, MrSettingsCache, MrSettingsResult};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -72,11 +73,10 @@ enum ScanResult {
         job: SwitchJob,
         result: SwitchResult,
     },
-    /// K1: Auschecken eines MR fertig; `Ok(None)` nach dem Klonen, sonst
-    /// der vorbereitete lokale Branch (Worktree, bestehender Klon).
+    /// K1: Auschecken eines MR fertig, einschließlich Vorlagendateien.
     MrCheckoutReady {
         choice: Box<MrCheckoutChoice>,
-        result: Result<Option<MrPrep>, MrCheckoutFailure>,
+        result: MrCheckoutResult,
     },
 }
 
@@ -213,7 +213,10 @@ pub fn branch_switch_error_detail(lang: Language, e: &anyhow::Error) -> String {
             "branch_checked_out_elsewhere",
             &[branch, &path.display().to_string()],
         ),
-        None => format!("{e:#}"),
+        None => match e.downcast_ref::<crate::git::CheckoutError>() {
+            Some(error) => mr_checkout::checkout_error_text(lang, error),
+            None => format!("{e:#}"),
+        },
     }
 }
 
@@ -410,10 +413,11 @@ impl GitBusy {
     /// Pull oder Entfernen arbeitet gerade an diesem Pfad: ein Branch-Wechsel
     /// dort muss warten (sonst setzt der Fast-Forward den falschen Branch um).
     fn works_on(&self, path: &std::path::Path) -> bool {
-        let key = crate::config::AppConfig::repo_state_key(path);
         match self {
+            // Der Aufräum-Worker kann mehrere Worktrees nacheinander entfernen.
+            GitBusy::Cleanup => true,
             GitBusy::Pull { repo: p } | GitBusy::Remove { path: p } => {
-                crate::config::AppConfig::repo_state_key(p) == key
+                AppConfig::path_key(p) == AppConfig::path_key(path)
             }
             _ => false,
         }
@@ -446,6 +450,7 @@ pub struct MyApp {
     detected_ides_rx: Receiver<Vec<crate::ui::settings::DetectedIde>>,
     /// Schreib-Thread der Config (`None` in Tests: die Datei bleibt unberührt)
     config_writer: Option<Sender<crate::config::ConfigSnapshot>>,
+    config_save_state: Arc<ConfigSaveState>,
     config_saved_rx: Receiver<anyhow::Result<()>>,
     /// Hier meldet der Schreib-Thread; in `new` an ihn übergeben
     config_saved_tx: Sender<anyhow::Result<()>>,
@@ -512,6 +517,7 @@ pub struct MyApp {
     last_config_save: Option<std::time::Instant>,
     main_view: MainView,
     work_week: work_week::WeekState,
+    projects: project::Projects,
     claude: claude_sessions::ClaudeViewState,
     /// glab-Aufrufe der Sitzung (immer `GatedRunner`, E16); Tests: `FakeGlab`
     glab: Arc<dyn GlabRunner>,
@@ -587,6 +593,7 @@ pub struct MyApp {
 /// UI-Thread. Liegen mehrere Stände an, wird nur der neueste geschrieben;
 /// jedes Ergebnis geht an `done`.
 fn spawn_config_writer(
+    state: std::sync::Weak<ConfigSaveState>,
     done: Sender<anyhow::Result<()>>,
     ctx: egui::Context,
 ) -> Sender<crate::config::ConfigSnapshot> {
@@ -596,7 +603,12 @@ fn spawn_config_writer(
             while let Ok(newer) = rx.try_recv() {
                 snapshot = newer;
             }
-            if done.send(snapshot.write()).is_err() {
+            // Im Leerlauf darf der Thread ungespeicherte TempPaths nach
+            // dem Beenden der App nicht am Leben halten.
+            let Some(state) = state.upgrade() else {
+                return;
+            };
+            if done.send(snapshot.write(&state)).is_err() {
                 return;
             }
             ctx.request_repaint();
@@ -633,6 +645,7 @@ impl MyApp {
         let mr_view = MrViewState::new(&config.merge_requests);
         let app = Self {
             ctx: egui::Context::default(),
+            config_save_state: Arc::new(ConfigSaveState::new(&config)),
             config,
             repos: Vec::new(),
             git_busy: GitBusy::Idle,
@@ -683,6 +696,7 @@ impl MyApp {
             last_config_save: None,
             main_view: MainView::Repos,
             work_week: Default::default(),
+            projects: Default::default(),
             claude: claude_sessions::ClaudeViewState::new(),
             glab,
             glab_program,
@@ -765,6 +779,7 @@ impl MyApp {
         );
         app.ctx = cc.egui_ctx.clone();
         app.config_writer = Some(spawn_config_writer(
+            Arc::downgrade(&app.config_save_state),
             app.config_saved_tx.clone(),
             app.ctx.clone(),
         ));
@@ -951,10 +966,25 @@ impl MyApp {
     /// Neue Repos aus `Repos` bzw. `FetchDone` übernehmen (sortiert) samt
     /// allem, was auf frische Repo-Daten wartet.
     fn intake_repos(&mut self, mut repos: Vec<RepoInfo>) {
+        // Der Worker kennt nur die Auswahl beim Start des Scans.
+        for repo in repos.iter_mut().filter(|r| r.solutions.len() > 1) {
+            if let Some(selected) = self
+                .config
+                .get_repo_state(&repo.path)
+                .and_then(|state| state.selected_solution.as_ref())
+            {
+                if repo.selected_solution.as_ref() != Some(selected)
+                    && repo.solutions.iter().any(|s| s.path == *selected)
+                {
+                    repo.selected_solution = Some(selected.clone());
+                }
+            }
+        }
         // Task 4: View-Sortierung einmalig am Intake (per Frame nur noch bei
         // dirty, siehe Render-Pfad) — mit der aktuellen Config.
         sort_main_repos(&mut repos, &self.config);
         self.repos = repos;
+        self.projects.refresh();
         self.repo_sort_dirty = false;
         self.mr_after_scan();
         self.claude_after_scan();
@@ -1157,14 +1187,14 @@ impl MyApp {
         // Tray-Switches laufen headless: Main öffnet sich nie von selbst
         // (der Dialog bei Änderungen wartet in `branch_dialog`, Popup bleibt offen).
         // Dedup: pro Repo nur der letzte Klick (keine verschwendeten Zwischen-Switches).
-        // Wechsel auf einem Pfad, an dem Pull/Entfernen gerade arbeitet,
+        // Wechsel auf einem Pfad mit Pull, Entfernen oder Projektauftrag
         // bleiben in der Queue und laufen nach dessen Ende.
         // Einer zur Zeit (Worker); die übrigen bleiben in der Queue.
         if self.branch_switch.is_none() && !self.pending_branch_switches.is_empty() {
             let (deferred, ready): (Vec<_>, Vec<_>) =
                 std::mem::take(&mut self.pending_branch_switches)
                     .into_iter()
-                    .partition(|(path, _)| self.git_busy.works_on(path));
+                    .partition(|(path, _)| self.branch_switch_blocked(path));
             let mut ready = dedup_branch_switches(ready).into_iter();
             let next = ready.next();
             self.pending_branch_switches = ready.chain(deferred).collect();
@@ -1471,6 +1501,9 @@ impl MyApp {
     /// Neue Aktionen der Repo-Karte (Stern, Chips, `⋯`-Menü) und der
     /// Listen-Werkzeugleiste („Aufräumen …“).
     fn apply_card_actions(&mut self, ctx: &egui::Context, actions: &mut RepoListActions) {
+        if let Some((repo, file, action)) = actions.project.take() {
+            self.start_project(repo, file, action, ctx.input(|i| i.modifiers.shift));
+        }
         if let Some(path) = actions.toggle_favorite.take() {
             self.config.toggle_favorite_repo(&path);
             // Favoriten stehen oben in ihrem Abschnitt
@@ -1858,7 +1891,7 @@ impl MyApp {
     /// käme nicht mehr dazu (gebatchte MRU-Zeitstempel gingen verloren).
     fn save_config_now(&mut self) {
         self.config_save_pending = false;
-        if let Err(e) = self.config.save() {
+        if let Err(e) = self.config.save(&self.config_save_state) {
             self.note_config_save_error(&e);
         }
     }
@@ -2032,11 +2065,17 @@ impl MyApp {
 
     /// Merkt die gewählte Solution des Repos.
     fn select_solution(&mut self, repo_path: &Path, sln_path: PathBuf) {
-        self.config.get_repo_state_mut(repo_path).selected_solution = Some(sln_path.clone());
-        self.save_config();
-        if let Some(repo) = self.repos.iter_mut().find(|r| r.path == repo_path) {
-            repo.selected_solution = Some(sln_path);
+        // Die Tray-Auswahl kann noch aus einem früheren Scan stammen.
+        let Some(repo) = self.repos.iter_mut().find(|r| r.path == repo_path) else {
+            return;
+        };
+        if !repo.solutions.iter().any(|s| s.path == sln_path) {
+            return;
         }
+        repo.selected_solution = Some(sln_path.clone());
+        self.config.get_repo_state_mut(repo_path).selected_solution = Some(sln_path);
+        self.save_config();
+        self.projects.refresh();
         self.set_status(tr_fmt(
             self.config.language,
             "solution_selected",
@@ -2071,11 +2110,15 @@ impl MyApp {
         self.record_usage(path, UsageType::Open);
     }
 
+    fn branch_switch_blocked(&self, path: &Path) -> bool {
+        self.git_busy.works_on(path) || self.projects.works_on(path)
+    }
+
     /// Startet den Wechsel im Hintergrund. Das Ergebnis kommt als
     /// `ScanResult::BranchSwitched` (`on_branch_switched`); bis dahin zeigen
     /// Statusleiste, Karte und Tray den laufenden Wechsel.
     fn start_branch_switch(&mut self, repo_path: PathBuf, target_branch: String, mode: SwitchMode) {
-        if self.branch_switch.is_some() {
+        if self.branch_switch.is_some() || self.branch_switch_blocked(&repo_path) {
             // Dialog-Buttons sind währenddessen gesperrt; ein Wechsel aus
             // der Liste oder dem Tray wartet in der Queue
             if mode == SwitchMode::Ask {
@@ -2242,6 +2285,8 @@ impl MyApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    // Platz für vier Ansichten, Auswahllisten und Aktionen bei 920 Punkten.
+                    ui.spacing_mut().button_padding.x = 4.;
                     if no_captions {
                         ui.spacing_mut().item_spacing.x = 4.;
                     }
@@ -2683,7 +2728,7 @@ impl MyApp {
             || self
                 .branch_dialog
                 .as_ref()
-                .is_some_and(|dlg| self.git_busy.works_on(&dlg.repo_path));
+                .is_some_and(|dlg| self.branch_switch_blocked(&dlg.repo_path));
         if let Some(dlg) = &mut self.branch_dialog {
             let repo_path = dlg.repo_path.clone();
             let target_branch = dlg.target_branch.clone();
@@ -2897,6 +2942,7 @@ impl eframe::App for MyApp {
         self.poll_pull(ctx);
         self.poll_remove_worktree(ctx);
         self.poll_cleanup(ctx);
+        self.poll_projects(ctx);
         self.maybe_refresh_mr(ctx);
         self.handle_close_request(ctx);
         // P5: gebatchte Usage-Saves hier flush (deckt auch ui()-Actions vom
@@ -2933,6 +2979,7 @@ impl eframe::App for MyApp {
         self.show_new_session_dialog(&ctx);
         self.show_mr_pull_prompt(&ctx);
         self.show_update_dialog(&ctx);
+        self.show_project_dialog(&ctx);
 
         egui::CentralPanel::default()
             .frame(
@@ -3000,6 +3047,7 @@ impl eframe::App for MyApp {
                 let sessions =
                     repo_badges::session_badges(self.claude.live_sessions(), &self.claude.scan);
                 let card_ctx = RepoListContext {
+                    projects: &self.projects.status,
                     mrs: &self.repo_mrs,
                     sessions: &sessions,
                     pulling: match &self.git_busy {
@@ -3133,6 +3181,7 @@ impl eframe::App for MyApp {
                 self.handle_mr_settings_output(mr_out, &state.draft.merge_requests);
 
                 if let Some(mut new_cfg) = save {
+                    self.config_save_state.accept_icons(state.take_icons());
                     // Der Entwurf ist eine Kopie vom Öffnen der Einstellungen;
                     // was die App seither selbst geführt hat (zuletzt benutzt,
                     // IDE/Solution/Profil je Repo, Favoriten), gilt weiter.
@@ -3336,7 +3385,7 @@ mod tests {
             let queued = app
                 .pending_branch_switches
                 .iter()
-                .any(|(path, _)| !app.git_busy.works_on(path));
+                .any(|(path, _)| !app.branch_switch_blocked(path));
             if !app.git_busy.holds_refs() && app.branch_switch.is_none() && !queued {
                 return;
             }
@@ -3510,6 +3559,54 @@ mod tests {
         app.poll_scan(&ctx);
         assert!(app.tray_dirty, "pending switch must mark tray dirty");
         assert!(app.pending_branch_switches.is_empty());
+    }
+
+    #[test]
+    fn pending_switch_waits_while_cleaning_worktrees() {
+        let mut app = test_app();
+        app.set_git_busy(GitBusy::Cleanup);
+        app.pending_branch_switches
+            .push(("/repo".into(), "main".into()));
+        app.poll_scan(&egui::Context::default());
+        assert!(app.branch_switch.is_none());
+        assert_eq!(app.pending_branch_switches.len(), 1);
+    }
+
+    #[test]
+    fn scan_preserves_solution_selected_while_scanning() {
+        let mut app = test_app();
+        let mut repo = RepoInfo::new("/repo".into(), "main".into(), false, false);
+        for name in ["a.sln", "b.sln"] {
+            repo.solutions.push(crate::git::SolutionFile {
+                path: repo.path.join(name),
+                relative: name.into(),
+            });
+        }
+        repo.selected_solution = Some(repo.path.join("a.sln"));
+        app.repos.push(repo.clone());
+        app.set_git_busy(GitBusy::Scan);
+        let selected = repo.path.join("b.sln");
+        app.select_solution(&repo.path, selected.clone());
+        app.scan_tx.send(ScanResult::Repos(vec![repo])).unwrap();
+        app.poll_scan(&egui::Context::default());
+        assert_eq!(app.repos[0].selected_solution, Some(selected));
+    }
+
+    #[test]
+    fn select_solution_ignores_stale_tray_choice_after_rescan() {
+        let mut app = test_app();
+        let path = PathBuf::from("/repo");
+        let mut repo = RepoInfo::new(path.clone(), "main".into(), false, false);
+        let local = path.join("Main.sln");
+        repo.solutions.push(crate::git::SolutionFile {
+            path: local.clone(),
+            relative: "Main.sln".into(),
+        });
+        repo.selected_solution = Some(local.clone());
+        app.repos.push(repo);
+        app.select_solution(&path, path.join(".worktrees/wt/App.sln"));
+        assert_eq!(app.repos[0].selected_solution, Some(local));
+        assert!(app.config.get_repo_state(&path).is_none());
     }
 
     #[test]

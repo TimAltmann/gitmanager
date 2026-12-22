@@ -109,7 +109,7 @@ impl NewWorktreeDialog {
 
 struct WorktreeDone {
     target: PathBuf,
-    result: Result<String, CheckoutError>,
+    result: Result<(String, crate::config::FolderFilesResult), CheckoutError>,
 }
 
 /// `origin/feature/x` → `feature/x`, wenn ein Remote so heißt (längster
@@ -242,7 +242,7 @@ impl MyApp {
         };
 
         egui::Window::new(tr(lang, "wt_dialog_title"))
-            .id(egui::Id::new("new_worktree_dialog"))
+            .id(egui::Id::unique("new_worktree_dialog"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -466,10 +466,13 @@ impl MyApp {
         dialog.running = true;
         self.set_git_busy(GitBusy::Worktree);
         let base = dialog.base.clone();
+        let templates = self.config.folder_files.clone();
         let tx = self.worktree_ui.tx.clone();
         std::thread::spawn(move || {
             let result = catch_unwind(AssertUnwindSafe(|| {
-                git::create_worktree(&base, &target, &spec)
+                let branch = git::create_worktree(&base, &target, &spec)?;
+                let files = crate::config::write_folder_files(&templates, &target);
+                Ok((branch, files))
             }))
             .unwrap_or_else(|_| {
                 eprintln!("Worktree-Thread abgestürzt");
@@ -490,14 +493,14 @@ impl MyApp {
                 self.set_git_busy(GitBusy::Idle);
             }
             match done.result {
-                Ok(branch) => {
+                Ok((branch, files)) => {
                     self.worktree_ui.dialog = None;
                     let mut message = tr_fmt(
                         lang,
                         "wt_created",
                         &[&branch, &done.target.display().to_string()],
                     );
-                    if let Some(extra) = self.apply_folder_files(&done.target) {
+                    if let Some(extra) = self.folder_files_message(files) {
                         message = format!("{message} · {extra}");
                     }
                     self.set_status(message);
@@ -620,6 +623,38 @@ fn new_branch_fields(
 mod tests {
     use super::*;
     use crate::git::WorktreeHead;
+
+    #[test]
+    fn worktree_worker_writes_templates_before_reporting_success() {
+        use super::super::tests::{git, test_app};
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("app");
+        let target = dir.path().join("feature");
+        std::fs::create_dir(&base).unwrap();
+        git(&base, &["init", "-b", "main"]);
+        git(&base, &["commit", "--allow-empty", "-m", "init"]);
+        let mut dialog = NewWorktreeDialog::new(&git::get_repo_info(base.clone()).unwrap());
+        dialog.mode = BranchMode::New;
+        dialog.new_name = "feature".into();
+        dialog.target = target.display().to_string();
+        let mut app = test_app();
+        app.config.folder_files.push(crate::config::FolderFile {
+            path: "setup.txt".into(),
+            content: "ready".into(),
+        });
+        app.start_new_worktree(&mut dialog);
+        let done = app
+            .worktree_ui
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        done.result.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(target.join("setup.txt")).unwrap(),
+            "ready"
+        );
+        assert!(!base.join("setup.txt").exists());
+    }
 
     fn remote(name: &str) -> RemoteInfo {
         RemoteInfo {

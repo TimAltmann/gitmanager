@@ -170,8 +170,7 @@ pub fn fetch_all(path: &Path) -> anyhow::Result<()> {
     let mut failed: Vec<(String, String)> = Vec::new();
     for remote_res in remotes.iter() {
         let remote_name = match remote_res {
-            Ok(Some(name)) => name.to_string(),
-            Ok(None) => continue,
+            Ok(name) => name.to_string(),
             Err(e) => {
                 eprintln!("Remote name invalid: {e}");
                 failed.push(("<invalid>".to_string(), e.to_string()));

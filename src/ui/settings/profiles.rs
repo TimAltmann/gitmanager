@@ -1,7 +1,7 @@
 //! Tab „Profile“ (Sprachprofile, IDEs, Konfigurations-Selektoren).
 
 use super::SettingsState;
-use crate::config::{IdeConfig, LanguageProfile};
+use crate::config::{AppConfig, IdeConfig, LanguageProfile};
 use crate::i18n::tr;
 use crate::ui::icons::{
     ide_icon_for, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_FOLDER, ICON_PLUS, ICON_TRASH,
@@ -9,7 +9,6 @@ use crate::ui::icons::{
 };
 use crate::ui::theme::COLOR_MUTED;
 use egui::{Color32, RichText, Vec2};
-use std::path::PathBuf;
 
 pub(super) fn show_profiles_tab(ui: &mut egui::Ui, state: &mut SettingsState) {
     state.poll_ide_detect();
@@ -142,35 +141,16 @@ pub(super) fn show_profiles_tab(ui: &mut egui::Ui, state: &mut SettingsState) {
         ui.add_space(4.0);
     }
     if let Some(idx) = to_duplicate {
-        if let Some(p) = state.draft.profiles.get(idx).cloned() {
+        if let Some(p) = state.draft.profiles.get(idx) {
             let mut new_p = p.clone();
             new_p.id = format!("{}_copy", p.id);
             new_p.display_name = format!("{} (Kopie)", p.display_name);
-            // Copy custom icons to new files so deletion of original doesn't affect copy
-            for ide in &mut new_p.ides {
-                if let Some(old_path) = ide.icon.clone() {
-                    let src = PathBuf::from(&old_path);
-                    if src.exists() {
-                        if let Ok(dest) = crate::config::AppConfig::copy_icon_to_storage(&src) {
-                            ide.icon = Some(dest.display().to_string());
-                        }
-                    }
-                }
-            }
             state.draft.profiles.push(new_p);
             state.selected_profile_idx = Some(state.draft.profiles.len() - 1);
         }
     }
     if let Some(idx) = to_delete {
         if state.draft.profiles.len() > 1 {
-            // Cleanup custom icons of removed profile
-            if let Some(removed) = state.draft.profiles.get(idx) {
-                for ide in &removed.ides {
-                    if let Some(icon) = &ide.icon {
-                        crate::config::AppConfig::remove_icon_file(icon);
-                    }
-                }
-            }
             state.draft.profiles.remove(idx);
             if let Some(sel) = state.selected_profile_idx {
                 if sel == idx {
@@ -519,23 +499,15 @@ pub(super) fn show_profiles_tab(ui: &mut egui::Ui, state: &mut SettingsState) {
                                             )
                                             .pick_file()
                                         {
-                                            let old = ide.icon.clone();
-                                            match crate::config::AppConfig::copy_icon_to_storage(
-                                                &src,
-                                            ) {
-                                                Ok(dest) => {
-                                                    if let Some(old_path) = old {
-                                                        crate::config::AppConfig::remove_icon_file(
-                                                            &old_path,
-                                                        );
-                                                    }
-                                                    ide.icon = Some(dest.display().to_string());
-                                                    state.error = None;
-                                                }
-                                                Err(e) => {
-                                                    state.error = Some(e);
-                                                }
-                                            }
+                                            super::start_icon_import(
+                                                ui.ctx(),
+                                                super::IconTarget::Ide {
+                                                    profile: profile.id.clone(),
+                                                    ide: ide.id.clone(),
+                                                },
+                                                &mut state.icon_imports,
+                                                move || AppConfig::copy_icon_to_storage(&src),
+                                            );
                                         }
                                     }
                                     if is_custom
@@ -550,9 +522,7 @@ pub(super) fn show_profiles_tab(ui: &mut egui::Ui, state: &mut SettingsState) {
                                             )
                                             .clicked()
                                     {
-                                        if let Some(old) = ide.icon.take() {
-                                            crate::config::AppConfig::remove_icon_file(&old);
-                                        }
+                                        ide.icon = None;
                                     }
                                 });
                                 ui.end_row();
@@ -605,11 +575,6 @@ pub(super) fn show_profiles_tab(ui: &mut egui::Ui, state: &mut SettingsState) {
             }
             if let Some(ide_idx) = to_remove_ide {
                 if profile.ides.len() > 1 {
-                    if let Some(removed) = profile.ides.get(ide_idx) {
-                        if let Some(icon) = &removed.icon {
-                            crate::config::AppConfig::remove_icon_file(icon);
-                        }
-                    }
                     profile.ides.remove(ide_idx);
                 } else {
                     state.error = Some("Mindestens eine IDE pro Profil erforderlich".to_string());

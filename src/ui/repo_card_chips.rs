@@ -5,7 +5,7 @@
 use egui::containers::menu::MenuButton;
 use egui::{
     vec2, Align, Atoms, Button, Color32, CursorIcon, FontId, Image, ImageSource, Label, Layout,
-    Response, RichText, Sense, Stroke, Ui, WidgetInfo, WidgetType,
+    Response, RichText, Role, Sense, Stroke, Ui, WidgetInfo,
 };
 
 use crate::claude_live::LiveStatus;
@@ -37,6 +37,20 @@ const TOOL_ICON_SIZE: f32 = 18.0;
 /// Neue i18n-Schlüssel der Karte (Test: beide Sprachen vorhanden).
 #[cfg(test)]
 const CARD_KEYS: &[&str] = &[
+    "repo_build",
+    "repo_rebuild",
+    "repo_start",
+    "repo_build_tt",
+    "repo_rebuild_tt",
+    "repo_start_tt",
+    "repo_building",
+    "repo_starting",
+    "repo_running",
+    "repo_build_failed_tt",
+    "project_failed_title",
+    "project_missing_exe",
+    "project_busy",
+    "project_already_running",
     "repo_state_clean",
     "repo_state_dirty",
     "repo_state_conflict",
@@ -234,7 +248,7 @@ fn chip(
             ui.add(button)
         })
         .inner;
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
     let resp = if clickable {
         resp.on_hover_cursor(CursorIcon::PointingHand)
     } else {
@@ -270,9 +284,48 @@ pub(crate) fn favorite_star(
     let resp = ui
         .add(Button::image(icon_image(source, 16.0, tint)).frame(false))
         .on_hover_cursor(CursorIcon::PointingHand);
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &label));
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
     if resp.on_hover_text(&label).clicked() {
         actions.toggle_favorite = Some(repo.path.clone());
+    }
+}
+
+fn project_chips(
+    ui: &mut Ui,
+    lang: Language,
+    p: &MrPalette,
+    status: &crate::project::Status,
+    actions: &mut RepoListActions,
+) {
+    let text = ui.visuals().text_color();
+    if !status.running.is_empty() {
+        let programs: Vec<_> = status.running.iter().map(|p| p.to_string_lossy()).collect();
+        let label = tr(lang, "repo_running");
+        let mut atoms = Atoms::new(chip_text(DIRTY_DOT, p.run_icon).size(14.));
+        atoms.push_right(chip_text(&label, p.reviewer_text));
+        chip(ui, atoms, p.run_icon, &label, &programs.join("\n"), false);
+    }
+    if let Some(action) = status.building {
+        let key = if action == crate::project::Action::Start {
+            "repo_starting"
+        } else {
+            "repo_building"
+        };
+        ui.add(egui::Spinner::new().size(16.).color(p.run_icon));
+        ui.label(chip_text(tr(lang, key), p.run_text));
+    } else if let Some(Err(error)) = &status.last {
+        let label = tr(lang, "project_failed_title");
+        let mut atoms = Atoms::new(icon_image(ICON_WARNING, 12., p.fail_icon));
+        atoms.push_right(chip_text(&label, text));
+        if chip(ui, atoms, p.fail_icon, &label, "", true)
+            .on_hover_ui(|ui| {
+                ui.label(tr(lang, "repo_build_failed_tt"));
+                ui.monospace(crate::text::snippet(error, 450));
+            })
+            .clicked()
+        {
+            actions.copy_text = Some(error.clone());
+        }
     }
 }
 
@@ -310,6 +363,14 @@ pub(crate) fn show_chip_row(
             &state_tooltip(lang, repo.state),
             false,
         );
+
+        if let Some(status) = repo
+            .selected_solution
+            .as_ref()
+            .and_then(|file| cx.projects.get(file))
+        {
+            project_chips(ui, lang, &p, status, actions);
+        }
 
         // ↑ ungepushte Commits
         if repo.ahead > 0 {
@@ -435,7 +496,7 @@ fn mr_chip(
 /// Icon-Button 18 px mit Tooltip als AccessKit-Name.
 fn tool_button(ui: &mut Ui, image: Image<'static>, tooltip: &str) -> bool {
     let resp = ui.add(Button::image(image));
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, tooltip));
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, tooltip));
     hover_outline(ui, &resp);
     resp.on_hover_text(tooltip).clicked()
 }
@@ -460,21 +521,7 @@ pub(crate) fn show_bottom_row(
         .unwrap_or_else(|| repo.path.clone());
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            // AI-Agents (Profil: ausgeblendet/Reihenfolge); ohne aktive
-            // Agents der erste nicht ausgeblendete
-            let agents = {
-                let filtered = profile.filtered_agents(&config.agents, &config.active_agent_ids);
-                if filtered.is_empty() && config.active_agent_ids.is_empty() {
-                    config
-                        .agents
-                        .iter()
-                        .filter(|a| !profile.hidden_agent_ids.contains(&a.id))
-                        .take(1)
-                        .collect::<Vec<_>>()
-                } else {
-                    filtered
-                }
-            };
+            let agents = profile.filtered_agents(&config.agents, &config.active_agent_ids);
             // IDEs nebeneinander, soweit Platz bleibt; der Rest im `⋯`-Menü
             let slot =
                 TOOL_ICON_SIZE + 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x;
@@ -499,7 +546,7 @@ pub(crate) fn show_bottom_row(
             for ide in ides.iter().rev() {
                 let tooltip = format!("{} {}", tr(lang, "open_in"), ide.display_name);
                 let resp = ui.add(Button::image(ide_image(ide, TOOL_ICON_SIZE)));
-                resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &tooltip));
+                resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, &tooltip));
                 hover_outline(ui, &resp);
                 if resp
                     .on_hover_text(format!(
@@ -697,7 +744,7 @@ fn more_menu(
             }
         }
     });
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &label));
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
     hover_outline(ui, &resp);
     resp.on_hover_text(label);
 }
@@ -775,6 +822,63 @@ mod tests {
             4.0 + (r - g) / (max - min)
         };
         (h * 60.0).rem_euclid(360.0)
+    }
+
+    #[test]
+    fn running_chip_uses_blue_accent_in_every_theme() {
+        let status = crate::project::Status {
+            running: vec!["Shop.exe".into()],
+            ..Default::default()
+        };
+        for theme in crate::config::Theme::all() {
+            let ctx = egui::Context::default();
+            crate::ui::theme::apply_theme(&ctx, &theme);
+            let p = mr_palette(&theme, &ctx.global_style().visuals);
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                project_chips(
+                    ui,
+                    Language::En,
+                    &p,
+                    &status,
+                    &mut RepoListActions::default(),
+                );
+            });
+            let shapes = std::mem::take(&mut output.shapes);
+            output.drop_without_applying_deltas();
+            let blue = p.run_icon;
+            assert!((180.0..240.0).contains(&hue(blue)), "{theme:?}");
+            assert!(
+                shapes.iter().any(|s| matches!(&s.shape,
+                    egui::Shape::Rect(rect) if rect.fill == blue.gamma_multiply(0.14)
+                        && rect.stroke.color == blue.gamma_multiply(0.6)
+                )),
+                "{theme:?}"
+            );
+            let color = |text| {
+                shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == text => {
+                            Some(t.galley.job.sections[0].format.color)
+                        }
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            assert_eq!(color(DIRTY_DOT), blue, "{theme:?}");
+            let luminance = |c: Color32| {
+                let c = egui::Rgba::from(c);
+                0.2126 * c.r() + 0.7152 * c.g() + 0.0722 * c.b()
+            };
+            let bg = luminance(p.column.blend(blue.gamma_multiply(0.14)));
+            for (fg, min) in [(blue, 3.0), (color("Running"), 4.5)] {
+                let fg = luminance(fg);
+                assert!(
+                    (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05) >= min,
+                    "{theme:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -873,6 +977,40 @@ mod tests {
         let mut repo = RepoInfo::new(PathBuf::from("/code/app"), "main".into(), false, false);
         repo.remotes = vec![RemoteInfo::new("origin", url)];
         repo
+    }
+
+    #[test]
+    fn card_respects_disabling_all_agents() {
+        let repo = RepoInfo::new(PathBuf::from("/code/app"), "main".into(), false, false);
+        let mut config = AppConfig::default();
+        let button =
+            tr(config.language, "open_in_terminal").replace("{}", &config.agents[0].display_name);
+        for enabled in [true, false] {
+            config.active_agent_id = enabled.then(|| config.agents[0].id.clone());
+            config.active_agent_ids = config.active_agent_id.iter().cloned().collect();
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let output = ctx.run_ui(Default::default(), |ui| {
+                show_bottom_row(
+                    ui,
+                    &repo,
+                    &config,
+                    &RepoListContext::empty(),
+                    &mut RepoListActions::default(),
+                );
+            });
+            let nodes = &output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes;
+            let visible = nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some(button.as_str()));
+            output.drop_without_applying_deltas();
+            assert_eq!(visible, enabled);
+        }
     }
 
     #[test]

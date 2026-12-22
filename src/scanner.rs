@@ -2,7 +2,7 @@ use crate::config::{AppConfig, LanguageProfile};
 use crate::git::{get_repo_info, RepoInfo, SolutionFile};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use walkdir::WalkDir;
 
 const IGNORED_DIRS: &[&str] = &[
@@ -62,31 +62,14 @@ pub fn scan_repos(config: &AppConfig) -> Vec<RepoInfo> {
     // Zweite Stufe: Solution-Dateien pro Repo scannen (parallel)
     all_repos.par_iter_mut().for_each(|repo| {
         let profile = config.get_effective_profile_for_repo(&repo.path);
-        let mut solutions = scan_solutions_for_repo(&repo.path, profile);
-        // Sortierung: Root-level zuerst, dann alphabetisch, Tiefe
-        solutions.sort_by(|a, b| {
-            let da = a.relative.matches(std::path::MAIN_SEPARATOR).count();
-            let db = b.relative.matches(std::path::MAIN_SEPARATOR).count();
-            da.cmp(&db)
-                .then_with(|| a.relative.to_lowercase().cmp(&b.relative.to_lowercase()))
-        });
-        if solutions.len() > 20 {
-            solutions.truncate(20);
-        }
-        // Aus repo_state wiederherstellen
-        let mut selected = None;
-        if let Some(state) = config.get_repo_state(&repo.path) {
-            if let Some(sel) = &state.selected_solution {
-                if solutions.iter().any(|s| &s.path == sel) {
-                    selected = Some(sel.clone());
-                }
-            }
-        }
-        if selected.is_none() && !solutions.is_empty() {
-            selected = Some(solutions[0].path.clone());
-        }
-        repo.solutions = solutions;
-        repo.selected_solution = selected;
+        repo.solutions = scan_solutions_for_repo(&repo.path, profile);
+        repo.solutions.truncate(20);
+        repo.selected_solution = config
+            .get_repo_state(&repo.path)
+            .and_then(|state| state.selected_solution.as_ref())
+            .filter(|path| repo.solutions.iter().any(|s| s.path == **path))
+            .or_else(|| repo.solutions.first().map(|s| &s.path))
+            .cloned();
         let mut cvals = HashMap::new();
         let mut cerrs = HashMap::new();
         for sel in &profile.config_selectors {
@@ -116,21 +99,28 @@ pub fn scan_repos(config: &AppConfig) -> Vec<RepoInfo> {
 /// Einträge unter `root` bis `max_depth` (Wurzel = 0), ohne Abstieg in
 /// `.git` und ignorierte Ordner (`is_ignored_dir`); Links werden nicht
 /// verfolgt, unlesbare Einträge übersprungen. Versteckte Ordner bleiben
-/// drin: Repos liegen auch dort.
-fn walk_dirs(root: &Path, max_depth: usize) -> impl Iterator<Item = walkdir::DirEntry> {
+/// drin: Repos liegen auch dort. `descend` kann weitere Teilbäume ausschließen.
+fn walk_dirs(
+    root: &Path,
+    max_depth: usize,
+    descend: impl Fn(&Path) -> bool,
+) -> impl Iterator<Item = walkdir::DirEntry> {
     WalkDir::new(root)
         .max_depth(max_depth)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| {
+        .filter_entry(move |e| {
             if e.depth() == 0 {
                 return true;
             }
-            match e.file_name().to_str() {
-                Some(".git") => false,
-                Some(name) => !(e.file_type().is_dir() && is_ignored_dir(name)),
-                None => true,
+            if e.file_name() == ".git" {
+                return false;
             }
+            if !e.file_type().is_dir() {
+                return true;
+            }
+            !e.file_name().to_str().is_some_and(is_ignored_dir)
+                && (e.depth() == max_depth || descend(e.path()))
         })
         .filter_map(|e| e.ok())
 }
@@ -139,7 +129,10 @@ fn walk_dirs(root: &Path, max_depth: usize) -> impl Iterator<Item = walkdir::Dir
 pub fn scan_solutions_for_repo(repo_path: &Path, profile: &LanguageProfile) -> Vec<SolutionFile> {
     let depth = profile.max_scan_depth.min(4);
     let mut solutions = Vec::new();
-    for entry in walk_dirs(repo_path, depth) {
+    // Ein eigenes .git (Ordner oder Datei) trennt auch verschachtelte
+    // Worktrees und Submodule von den Solutions des übergeordneten Repos.
+    let same_repo = |dir: &Path| matches!(dir.join(".git").try_exists(), Ok(false));
+    for entry in walk_dirs(repo_path, depth, same_repo) {
         if !entry.file_type().is_file() {
             continue;
         }
@@ -156,37 +149,31 @@ pub fn scan_solutions_for_repo(repo_path: &Path, profile: &LanguageProfile) -> V
             });
         }
     }
+    // Root zuerst, dann je Ebene alphabetisch. Den Schlüssel je Datei nur einmal bilden.
+    // Filter stehen am Ende: Sie zeigen nur einen Teil der Solution und
+    // dürfen weder die Vorauswahl noch die begrenzten Plätze übernehmen.
+    solutions.sort_by_cached_key(|s| {
+        (
+            s.path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("slnf")),
+            s.relative.matches(std::path::MAIN_SEPARATOR).count(),
+            s.relative.to_lowercase(),
+        )
+    });
     solutions
 }
 
 fn scan_single_root(root: &Path, max_depth: usize) -> Vec<RepoInfo> {
-    // max_depth: 1 = direkte Kinder, 2 = Kinder+Enkel, etc.
-    // WalkDir max_depth ist relativ zu root: root=0, Kind=1, Enkel=2
-    let walk_max_depth = max_depth;
+    let candidates: Vec<_> = walk_dirs(root, max_depth, |_| true)
+        .filter(|entry| entry.file_type().is_dir())
+        .map(walkdir::DirEntry::into_path)
+        .collect();
 
-    let mut candidates: Vec<PathBuf> = Vec::new();
-
-    for entry in walk_dirs(root, walk_max_depth) {
-        let path = entry.path().to_path_buf();
-        // Nur Verzeichnisse betrachten
-        if !entry.file_type().is_dir() {
-            continue;
-        }
-        // Depth 0 ist root selbst - auch prüfen ob root ein Repo ist
-        // Sonst nur Pfade mit depth >=1
-        candidates.push(path);
-    }
-
-    // Parallel prüfen welche Kandidaten Git-Repos sind
-    // Prefilter: nur Verzeichnisse mit .git Eintrag können Repos sein (Performance + verhindert Discovery-Bug)
     candidates
-        .par_iter()
-        .filter_map(|p| {
-            if !p.join(".git").exists() {
-                return None;
-            }
-            get_repo_info(p.clone())
-        })
+        .into_par_iter()
+        .filter(|path| path.join(".git").exists())
+        .filter_map(get_repo_info)
         .collect()
 }
 
@@ -471,6 +458,42 @@ mod tests {
     }
 
     #[test]
+    fn scan_solutions_stops_at_nested_repos_and_worktrees() {
+        let tmp = tempdir().unwrap();
+        let main = tmp.path();
+        init_repo(main);
+        let nested = main.join("library");
+        init_repo(&nested);
+        let worktree = main.join(".worktrees/wt");
+        fs::create_dir(main.join(".worktrees")).unwrap();
+        Repository::open(main)
+            .unwrap()
+            .worktree("wt", &worktree, None)
+            .unwrap();
+        fs::write(main.join("Main.sln"), "").unwrap();
+        fs::write(nested.join("Library.sln"), "").unwrap();
+        fs::write(worktree.join("App.sln"), "").unwrap();
+
+        let mut cfg = AppConfig {
+            roots: vec![main.to_path_buf()],
+            max_depth: 2,
+            ..Default::default()
+        };
+        cfg.get_repo_state_mut(main).selected_solution = Some(worktree.join("App.sln"));
+        let repos = scan_repos(&cfg);
+        assert_eq!(repos.len(), 3);
+        for (root, file) in [
+            (main, "Main.sln"),
+            (nested.as_path(), "Library.sln"),
+            (worktree.as_path(), "App.sln"),
+        ] {
+            let repo = repos.iter().find(|r| r.path == root).unwrap();
+            assert_eq!(repo.solutions.len(), 1, "{:?}", repo.solutions);
+            assert_eq!(repo.selected_solution, Some(root.join(file)));
+        }
+    }
+
+    #[test]
     fn scan_nested_repos_and_depth_boundary() {
         let tmp = tempdir().unwrap();
         let root = tmp.path();
@@ -718,19 +741,38 @@ mod tests {
             show_explorer: true,
             config_selectors: Vec::new(),
         };
-        let mut sols = scan_solutions_for_repo(&repo, &profile);
-        sols.sort_by(|a, b| {
-            let da = a.relative.matches(std::path::MAIN_SEPARATOR).count();
-            let db = b.relative.matches(std::path::MAIN_SEPARATOR).count();
-            da.cmp(&db)
-                .then_with(|| a.relative.to_lowercase().cmp(&b.relative.to_lowercase()))
-        });
+        let sols = scan_solutions_for_repo(&repo, &profile);
         assert_eq!(sols[0].relative, "a.sln");
         assert_eq!(sols[1].relative, "b.sln");
         assert_eq!(
             sols[2].relative,
             format!("sub{}c.sln", std::path::MAIN_SEPARATOR)
         );
+    }
+
+    #[test]
+    fn filters_never_replace_a_solution_as_the_default() {
+        let tmp = tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        fs::create_dir(repo.join("src")).unwrap();
+        for name in ["Backend.slnf", "Main.sln", "src/Nested.slnx"] {
+            fs::write(repo.join(name), "").unwrap();
+        }
+        for i in 0..20 {
+            fs::write(repo.join(format!("A{i}.slnf")), "").unwrap();
+        }
+        let config = AppConfig {
+            roots: vec![tmp.path().to_path_buf()],
+            ..Default::default()
+        };
+        let info = scan_repos(&config).remove(0);
+        assert_eq!(info.selected_solution, Some(repo.join("Main.sln")));
+        assert!(info
+            .solutions
+            .iter()
+            .any(|s| s.path.ends_with("Nested.slnx")));
+        assert_eq!(info.solutions.len(), 20);
     }
 
     #[test]

@@ -207,7 +207,7 @@ fn target_row(ui: &mut Ui, t: &NewSessionTarget, selected: bool, lang: Language)
         });
     ui.interact(
         inner.response.rect,
-        ui.id().with(("claude_new_row", &t.path)),
+        ui.scope_id().with(("claude_new_row", &t.path)),
         egui::Sense::click(),
     )
 }

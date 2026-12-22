@@ -60,7 +60,8 @@ fn logo_png(kind: NotifyKind) -> Option<Vec<u8>> {
         None,
     );
     let ring =
-        resvg::usvg::Tree::from_str(&ring_svg(kind), &resvg::usvg::Options::default()).ok()?;
+        resvg::usvg::Tree::from_str(&ring_svg(kind), &Default::default(), &Default::default())
+            .ok()?;
     resvg::render(&ring, Transform::default(), &mut pixmap.as_mut());
     pixmap.encode_png().ok()
 }
@@ -80,7 +81,8 @@ fn person_svg() -> String {
 /// Avatar-Logo als PNG.
 fn person_png() -> Option<Vec<u8>> {
     use resvg::tiny_skia::{Pixmap, Transform};
-    let tree = resvg::usvg::Tree::from_str(&person_svg(), &resvg::usvg::Options::default()).ok()?;
+    let tree = resvg::usvg::Tree::from_str(&person_svg(), &Default::default(), &Default::default())
+        .ok()?;
     let mut pixmap = Pixmap::new(SIZE, SIZE)?;
     resvg::render(&tree, Transform::default(), &mut pixmap.as_mut());
     pixmap.encode_png().ok()
@@ -163,12 +165,12 @@ fn author_png(initials: &str, color: &str) -> Option<Vec<u8>> {
     if db.is_empty() {
         return None;
     }
-    let options = resvg::usvg::Options {
-        fontdb: db,
-        ..resvg::usvg::Options::default()
+    let resolvers = resvg::usvg::Resolvers {
+        font: &resvg::usvg::FontdbResolver::new(move || db),
+        ..Default::default()
     };
     let svg = author_svg(&crate::text::xml_escape(initials), color);
-    let tree = resvg::usvg::Tree::from_str(&svg, &options).ok()?;
+    let tree = resvg::usvg::Tree::from_str(&svg, &Default::default(), &resolvers).ok()?;
     // Ohne gefundene Glyphen bliebe nur die Farbfläche
     if !tree.root().has_children() || tree.root().children().len() < 2 {
         return None;

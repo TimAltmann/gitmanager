@@ -54,6 +54,8 @@ pub enum CheckoutError {
     BranchNameTaken { branch: String, fallback: String },
     /// Zielordner existiert und ist nicht leer
     TargetNotEmpty { path: PathBuf },
+    /// Defekter Worktree-Eintrag: unklar, welcher Branch dort liegt
+    WorktreeUnreadable { path: PathBuf, reason: String },
     /// Sonstiger git-Fehler (libgit2; der CLI-Fehler steht nur im Log)
     Git(String),
 }
@@ -74,6 +76,11 @@ impl std::fmt::Display for CheckoutError {
             Self::TargetNotEmpty { path } => write!(
                 f,
                 "Der Ordner {} existiert bereits und ist nicht leer",
+                path.display()
+            ),
+            Self::WorktreeUnreadable { path, reason } => write!(
+                f,
+                "Worktree-Eintrag {} konnte nicht geprüft werden: {reason}",
                 path.display()
             ),
             Self::Git(msg) => f.write_str(msg),
@@ -98,7 +105,7 @@ pub fn prepare_mr_branch(base_path: &Path, plan: &MrCheckoutPlan) -> Result<MrPr
                 upstream: plan.upstream(),
             })?;
     let local_branch = choose_mr_branch(&repo, plan)?;
-    if let Some(path) = branch_checked_out_elsewhere(&repo, &local_branch) {
+    if let Some(path) = branch_checked_out_elsewhere(&repo, &local_branch)? {
         return Err(CheckoutError::CheckedOutElsewhere {
             branch: local_branch,
             path,
@@ -171,7 +178,7 @@ fn choose_mr_branch(repo: &Repository, plan: &MrCheckoutPlan) -> Result<String, 
         .map(|branches| {
             branches
                 .flatten()
-                .filter_map(|(b, _)| b.name().ok().flatten().map(str::to_string))
+                .filter_map(|(b, _)| b.name().ok().map(str::to_string))
                 .collect()
         })
         .unwrap_or_default();
@@ -223,7 +230,7 @@ pub fn add_worktree(
     let repo = Repository::open(base_path)
         .map_err(|e| CheckoutError::Git(format!("Repo öffnen fehlgeschlagen: {e}")))?;
     let full = format!("refs/heads/{local_branch}");
-    if let Some(path) = branch_checked_out_anywhere(&repo, local_branch) {
+    if let Some(path) = branch_checked_out_anywhere(&repo, local_branch)? {
         return Err(CheckoutError::CheckedOutElsewhere {
             branch: local_branch.to_string(),
             path,
@@ -269,10 +276,13 @@ pub fn add_worktree(
 
 /// Ordner, in dem `branch` ausgecheckt ist – auch der Basis-Klon selbst,
 /// den `branch_checked_out_elsewhere` als eigenen Worktree auslässt.
-fn branch_checked_out_anywhere(repo: &Repository, branch: &str) -> Option<PathBuf> {
-    let full = format!("refs/heads/{branch}");
-    if repo.head().is_ok_and(|h| h.name().is_ok_and(|n| n == full)) {
-        repo.workdir().map(|w| w.components().collect())
+fn branch_checked_out_anywhere(
+    repo: &Repository,
+    branch: &str,
+) -> Result<Option<PathBuf>, CheckoutError> {
+    let head = super::head_branch(repo).map_err(|e| CheckoutError::Git(e.to_string()))?;
+    if head.as_deref() == Some(branch) {
+        Ok(repo.workdir().map(|w| w.components().collect()))
     } else {
         branch_checked_out_elsewhere(repo, branch)
     }
@@ -310,7 +320,7 @@ fn sync_local_with_remote(
             "Lokaler Branch {local} weicht von {remote_name} ab – lokalen Branch wählen oder zuerst abgleichen"
         )));
     }
-    if let Some(path) = branch_checked_out_anywhere(repo, local) {
+    if let Some(path) = branch_checked_out_anywhere(repo, local)? {
         return Err(CheckoutError::CheckedOutElsewhere {
             branch: local.to_string(),
             path,
@@ -387,7 +397,8 @@ pub fn create_worktree(
                 )));
             }
             let commit = match start.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(start) => repo.revparse_single(start).and_then(|o| o.peel_to_commit()),
+                Some(start) => super::checkout::revparse_branch_first(&repo, start)
+                    .and_then(|(object, _)| object.peel_to_commit()),
                 None => repo.head().and_then(|h| h.peel_to_commit()),
             }
             .map_err(|e| CheckoutError::Git(format!("Startpunkt nicht gefunden: {e}")))?;
@@ -429,7 +440,7 @@ pub fn strip_remote_prefix<'a, 'r>(
 
 fn remote_local_name(repo: &Repository, remote_branch: &str) -> Option<String> {
     let remotes = repo.remotes().ok()?;
-    strip_remote_prefix(remote_branch, remotes.iter().flatten().flatten()).map(str::to_string)
+    strip_remote_prefix(remote_branch, remotes.iter().flatten()).map(str::to_string)
 }
 
 /// Verwaiste Worktree-Einträge, die auf genau `target` zeigen (Ordner im
@@ -444,7 +455,7 @@ fn prune_stale_worktrees_at(repo: &Repository, target: &Path) {
         return;
     };
     let target = missing_dir_key(target);
-    for name in names.iter().filter_map(|n| n.ok().flatten()) {
+    for name in names.iter().flatten() {
         let Ok(wt) = repo.find_worktree(name) else {
             continue;
         };
@@ -510,6 +521,7 @@ pub fn clone_repo(url: &str, target_path: &Path, branch: &str) -> Result<(), Che
     fetch_opts.remote_callbacks(callbacks);
     let result = git2::build::RepoBuilder::new()
         .branch(branch)
+        .map_err(|e| CheckoutError::Git(e.to_string()))?
         .fetch_options(fetch_opts)
         .clone(url, target_path);
     let Err(lib_err) = result else {
