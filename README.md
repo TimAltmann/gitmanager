@@ -161,7 +161,7 @@ In **AI Sessions**, search by repository, path, branch, title or last prompt. Fi
 
 **How the total works.** Each session spans its first to last recorded activity that day in local time, including breaks. For `SHOP-128`, the first two sessions overlap from 09:45 to 10:30. Together they cover 09:00–11:00. The third adds 11:30–12:15, giving **2 h 45 min** for the ticket. The half-hour gap is excluded.
 
-**Ticket matching.** Preview your pattern in **Settings → Work week**. The default `\b[A-Z][A-Z0-9]+-\d+\b` checks the session title first, then the branch. GitManager skips look-alikes such as `UTF-8`, `SHA-256`, `ISO-8601` and `GPT-4`. Unmatched sessions keep their own titles. Clear the pattern to disable grouping.
+**Ticket matching.** Preview your pattern in **Settings → Work week**. The default `\b[A-Z][A-Z0-9]+-\d+\b` checks the session title first, then the branches recorded that day, most recent first. For example, `feature-AB-1239-v2` matches `AB-1239` even after switching back to `main`. On the last active day, GitManager also checks the session branch. If neither the title nor a branch matches, it checks that day’s repository or worktree name. This also works when the recorded branch is `HEAD`. GitManager skips look-alikes such as `UTF-8`, `SHA-256`, `ISO-8601` and `GPT-4`. Unmatched sessions keep their own titles. Clear the pattern to disable grouping.
 
 ---
 

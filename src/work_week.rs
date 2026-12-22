@@ -36,18 +36,39 @@ fn looks_like_standard(found: &str) -> bool {
         .is_some_and(|(prefix, _)| NOT_TICKETS.contains(&prefix))
 }
 
+/// Bei einem Branch-Treffer auch den passenden Namen für die Anzeige liefern.
+fn ticket_and_branch<'a>(
+    regex: Option<&Regex>,
+    title: &'a str,
+    branches: impl IntoIterator<Item = &'a str>,
+    repo_name: Option<&'a str>,
+) -> (Option<&'a str>, Option<&'a str>) {
+    let Some(regex) = regex else {
+        return (None, None);
+    };
+    let find = |text: &'a str| {
+        regex
+            .find_iter(text)
+            .find(|m| !m.is_empty() && !looks_like_standard(m.as_str()))
+            .map(|m| m.as_str())
+    };
+    if let Some(key) = find(title) {
+        return (Some(key), None);
+    }
+    for branch in branches {
+        if let Some(key) = find(branch) {
+            return (Some(key), Some(branch));
+        }
+    }
+    (repo_name.and_then(find), None)
+}
+
 pub fn ticket<'a>(
     regex: Option<&Regex>,
     title: &'a str,
     branch: Option<&'a str>,
 ) -> Option<&'a str> {
-    let regex = regex?;
-    [Some(title), branch].into_iter().flatten().find_map(|s| {
-        regex
-            .find_iter(s)
-            .find(|m| !m.is_empty() && !looks_like_standard(m.as_str()))
-            .map(|m| m.as_str())
-    })
+    ticket_and_branch(regex, title, branch, None).0
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -79,6 +100,7 @@ struct Source {
     id: String,
     title: String,
     repo: String,
+    session_branch: Option<String>,
     parts: Vec<LogPart>,
 }
 
@@ -93,6 +115,7 @@ pub fn sources(scan: &SessionScan) -> Sources {
                 id: s.id.clone(),
                 title: s.title.clone(),
                 repo: entry.repo_name.clone(),
+                session_branch: s.git_branch.clone(),
                 parts: scan.logs.get(&s.id)?.clone(),
             })
         })
@@ -139,26 +162,38 @@ struct Span {
     cwd: Option<Arc<str>>,
     first: DateTime<FixedOffset>,
     last: DateTime<FixedOffset>,
-    branch: Option<String>,
+    /// Pro Tag jeden Branch einmal, zuletzt genutzter am Ende.
+    branches: Vec<String>,
 }
 
 type Days = BTreeMap<NaiveDate, Span>;
 
-fn include(days: &mut Days, next: Span) {
-    days.entry(next.first.date_naive())
-        .and_modify(|span| {
-            span.first = span.first.min(next.first);
-            if next.last >= span.last {
-                span.last = next.last;
-                if next.cwd.is_some() {
-                    span.cwd.clone_from(&next.cwd);
-                }
-                if next.branch.is_some() {
-                    span.branch.clone_from(&next.branch);
-                }
+fn include(
+    days: &mut Days,
+    first: DateTime<FixedOffset>,
+    last: DateTime<FixedOffset>,
+    cwd: Option<Arc<str>>,
+    branches: impl IntoIterator<Item = String>,
+) {
+    let span = days.entry(first.date_naive()).or_insert_with(|| Span {
+        first,
+        last,
+        cwd: None,
+        branches: Vec::new(),
+    });
+    span.first = span.first.min(first);
+    if last >= span.last {
+        span.last = last;
+        if cwd.is_some() {
+            span.cwd = cwd;
+        }
+        for branch in branches {
+            if span.branches.last() != Some(&branch) {
+                span.branches.retain(|b| b != &branch);
+                span.branches.push(branch);
             }
-        })
-        .or_insert(next);
+        }
+    }
 }
 
 // serde überspringt Inhalte und große Werkzeugausgaben ohne Value-Baum.
@@ -252,15 +287,8 @@ fn read_activity(
             continue;
         };
         let t = t.fixed_offset();
-        include(
-            days,
-            Span {
-                cwd: cwd.clone(),
-                first: t,
-                last: t,
-                branch: event.git_branch.filter(|s| !s.trim().is_empty()),
-            },
-        );
+        let branch = event.git_branch.filter(|s| !s.trim().is_empty());
+        include(days, t, t, cwd.clone(), branch);
     }
 }
 
@@ -350,30 +378,53 @@ impl Cache {
                     continue;
                 };
                 for span in cached.progress.days.values() {
-                    let mut span = span.clone();
-                    if span.branch.is_none() {
-                        span.branch.clone_from(&part.recorded_branch);
-                    }
-                    include(&mut days, span);
+                    let branches = if span.branches.is_empty() {
+                        part.recorded_branch.as_slice()
+                    } else {
+                        &span.branches
+                    };
+                    include(
+                        &mut days,
+                        span.first,
+                        span.last,
+                        span.cwd.clone(),
+                        branches.iter().cloned(),
+                    );
                 }
                 updated.insert(part, cached);
             }
             let title = source.full_title.as_deref().unwrap_or(&source.title);
+            let last_day = days.keys().next_back().copied();
             for (day, span) in days {
-                let branch = span.branch;
-                let ticket = ticket(regex.as_ref(), title, branch.as_deref()).map(str::to_owned);
+                // Der Session-Scan kann nach einem Worktree-Wechsel einen weiteren
+                // Branch kennen. Dieser gehört nur zum letzten aktiven Tag.
+                let fallback = source
+                    .session_branch
+                    .as_deref()
+                    .filter(|_| Some(day) == last_day);
+                let branches = span
+                    .branches
+                    .iter()
+                    .rev()
+                    .map(String::as_str)
+                    .chain(fallback);
                 // Auch für inzwischen entfernte Worktrees den damaligen
                 // Pfad zeigen, sofern er im Verlauf vorhanden ist.
                 let repo = match span.cwd.as_deref() {
                     Some(dir) => sources.repos.name_for(dir).unwrap_or(dir),
                     None => &source.repo,
                 };
+                // Bei HEAD steckt das Ticket oft nur im Worktree-Namen.
+                // Bei einem vollständigen Pfad keine übergeordneten Ordner durchsuchen.
+                let name = repo.rsplit(['/', '\\']).find(|s| !s.is_empty());
+                let (ticket, matched) = ticket_and_branch(regex.as_ref(), title, branches, name);
+                let branch = matched.or_else(|| span.branches.last().map(String::as_str));
                 journal.days.entry(day).or_default().push(Entry {
                     id: source.id.clone(),
                     title: source.title.clone(),
                     repo: repo.to_owned(),
-                    branch,
-                    ticket,
+                    branch: branch.map(str::to_owned),
+                    ticket: ticket.map(str::to_owned),
                     start: span.first,
                     end: span.last,
                 });
@@ -454,7 +505,7 @@ mod tests {
         let span = &days[&NaiveDate::from_ymd_opt(2026, 3, 2).unwrap()];
         assert_eq!(span.first.format("%H:%M").to_string(), "00:02");
         assert_eq!(span.last.format("%H:%M").to_string(), "00:10");
-        assert_eq!(span.branch.as_deref(), Some("ABC-2"));
+        assert_eq!(span.branches.last().map(String::as_str), Some("ABC-2"));
     }
 
     #[test]
@@ -501,7 +552,7 @@ mod tests {
     }
 
     #[test]
-    fn both_providers_use_the_worktree_of_each_day() {
+    fn both_providers_use_the_worktree_of_each_day_and_match_the_session_branch() {
         let home = tempfile::tempdir().unwrap();
         let projects = home.path().join("projects");
         let sessions = home.path().join("sessions");
@@ -516,18 +567,25 @@ mod tests {
             fs::create_dir_all(path).unwrap();
         }
         let mut repo = RepoInfo::new(main.clone(), "main".into(), false, false);
+        let branch = "feature-AB-1239-v2";
         repo.worktrees.push(crate::git::WorktreeHead {
             path: wt.clone(),
-            branch: Some("review".into()),
+            branch: Some(branch.into()),
         });
         let repos = [repo];
         let first = "2026-03-02T10:00:00Z";
         let second = "2026-03-03T10:00:00Z";
         let user = json!({"type":"user","cwd":main.join("src"),"timestamp":first,"message":{"content":"Login"}});
         let review = json!({"type":"assistant","cwd":wt,"timestamp":second});
-        fs::write(projects.join("a/s.jsonl"), format!("{user}\n{review}\n")).unwrap();
+        let last = json!({"type":"last-prompt","gitBranch":branch,"lastPrompt":"Tests"});
+        fs::write(
+            projects.join("a/s.jsonl"),
+            format!("{user}\n{review}\n{last}\n"),
+        )
+        .unwrap();
         let id = "019b1122-aabb-7ccd-8eff-000011112222";
-        let meta = json!({"type":"session_meta","payload":{"id":id,"cwd":main}});
+        let meta =
+            json!({"type":"session_meta","payload":{"id":id,"cwd":main,"git":{"branch":"main"}}});
         let prompt = json!({"type":"event_msg","timestamp":first,"payload":{"type":"user_message","message":"Tests"}});
         let turn = json!({"type":"turn_context","payload":{"cwd":wt}});
         let answer =
@@ -542,14 +600,24 @@ mod tests {
         assert_eq!(scan.entries.len(), 2);
         assert!(scan.entries.iter().all(|e| e.repo_name == "review"));
         let mut cache = Cache::default();
-        for _ in 0..2 {
-            let journal = cache.build(sources(&scan), "");
+        for pattern in [String::new(), default_ticket_regex()] {
+            let journal = cache.build(sources(&scan), &pattern);
             let days: Vec<_> = journal
                 .days
                 .values()
                 .map(|rows| rows.iter().map(|e| e.repo.as_str()).collect::<Vec<_>>())
                 .collect();
             assert_eq!(days, [["main", "main"], ["review", "review"]]);
+            let first = journal.days.first_key_value().unwrap().1;
+            assert!(first.iter().all(|row| row.ticket.is_none()));
+            for row in journal.days.last_key_value().unwrap().1 {
+                if pattern.is_empty() {
+                    assert_eq!(row.ticket, None);
+                } else {
+                    assert_eq!(row.ticket.as_deref(), Some("AB-1239"), "{}", row.id);
+                    assert_eq!(row.branch.as_deref(), Some(branch));
+                }
+            }
         }
     }
 
@@ -633,6 +701,80 @@ mod tests {
     }
 
     #[test]
+    fn claude_uses_the_days_worktree_name_when_branch_is_head() {
+        let home = tempfile::tempdir().unwrap();
+        let projects = home.path().join("projects");
+        let main = home.path().join("main");
+        let wt = home.path().join("feature-AB-1236-v2");
+        for dir in [projects.join("repo"), main.clone(), wt.join("src")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let mut repo = RepoInfo::new(main.clone(), "main".into(), false, false);
+        repo.worktrees.push(crate::git::WorktreeHead {
+            path: wt.clone(),
+            branch: None,
+        });
+        let user = json!({"type":"user","cwd":wt.join("src"),"gitBranch":"HEAD",
+            "timestamp":"2026-03-21T10:00:00Z","message":{"content":"Unblock tasks"}});
+        let next = json!({"type":"assistant","cwd":wt,"gitBranch":"feature/AB-1234",
+            "timestamp":"2026-03-22T10:00:00Z"});
+        let last = json!({"type":"assistant","cwd":main,"gitBranch":"main",
+            "timestamp":"2026-03-23T10:00:00Z"});
+        fs::write(
+            projects.join("repo/s.jsonl"),
+            format!("{user}\n{next}\n{last}\n"),
+        )
+        .unwrap();
+        let scan = scan_sessions(&projects, &[repo], &mut SessionCache::default());
+        let mut cache = Cache::default();
+        let journal = cache.build(sources(&scan), &default_ticket_regex());
+        let rows: Vec<_> = journal.days.values().map(|day| &day[0]).collect();
+        assert_eq!(rows[0].repo, "feature-AB-1236-v2");
+        assert_eq!(rows[0].branch.as_deref(), Some("HEAD"));
+        assert_eq!(rows[0].ticket.as_deref(), Some("AB-1236"));
+        assert_eq!(rows[1].ticket.as_deref(), Some("AB-1234"));
+        assert_eq!(rows[2].ticket, None);
+        let disabled = cache.build(sources(&scan), "");
+        assert!(disabled
+            .days
+            .values()
+            .flatten()
+            .all(|row| row.ticket.is_none()));
+    }
+
+    #[test]
+    fn returning_to_main_keeps_the_last_ticket_branch_of_that_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        fs::create_dir_all(projects.join("repo")).unwrap();
+        let mut log = String::new();
+        for (hour, branch) in [
+            (10, "fix/AB-5000"),
+            (11, "feature-AB-1239-v2"),
+            (12, "main"),
+        ] {
+            let event = json!({"type":"user","cwd":dir.path(),"gitBranch":branch,
+                "timestamp":format!("2026-03-02T{hour}:00:00Z"),"message":{"content":"Login"}});
+            log.push_str(&format!("{event}\n"));
+        }
+        fs::write(projects.join("repo/s.jsonl"), log).unwrap();
+        let repo = RepoInfo::new(dir.path().into(), "main".into(), false, false);
+        let scan = scan_sessions(&projects, &[repo], &mut SessionCache::default());
+        let mut cache = Cache::default();
+        let journal = cache.build(sources(&scan), &default_ticket_regex());
+        let row = &journal.days.first_key_value().unwrap().1[0];
+        assert_eq!(row.ticket.as_deref(), Some("AB-1239"));
+        assert_eq!(row.branch.as_deref(), Some("feature-AB-1239-v2"));
+        let custom = cache.build(sources(&scan), "AB-5[0-9]+");
+        assert_eq!(
+            custom.days.first_key_value().unwrap().1[0]
+                .ticket
+                .as_deref(),
+            Some("AB-5000")
+        );
+    }
+
+    #[test]
     fn same_session_links_days_in_both_directions_across_ticket_changes() {
         use std::io::Write;
         let mut file = tempfile::NamedTempFile::new().unwrap();
@@ -646,6 +788,7 @@ mod tests {
             id: "same".into(),
             title: "Login".into(),
             repo: "repo".into(),
+            session_branch: Some("feature/ABC-18".into()),
             parts: vec![LogPart::whole(file.path().to_owned(), None)],
         };
         let journal = Cache::default().build(
@@ -682,7 +825,7 @@ mod tests {
         fs::write(&part.path, format!("{event}\n").replace("APP-1", "APP-2")).unwrap();
         let updated = cache.read(&part, Provider::Claude).unwrap();
         let span = updated.progress.days.first_key_value().unwrap().1;
-        assert_eq!(span.branch.as_deref(), Some("APP-2"));
+        assert_eq!(span.branches.last().map(String::as_str), Some("APP-2"));
     }
 
     #[test]
@@ -706,7 +849,7 @@ mod tests {
             let days: Vec<_> = progress
                 .days
                 .values()
-                .map(|s| (s.first, s.last, s.cwd.clone(), s.branch.clone()))
+                .map(|s| (s.first, s.last, s.cwd.clone(), s.branches.clone()))
                 .collect();
             let consumed = progress.consumed;
             cache.0.insert(part.clone(), cached);

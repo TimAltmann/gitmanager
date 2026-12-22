@@ -129,7 +129,7 @@ const TEXTS: &[(&str, &str, &str)] = &[
     ("week_sessions", "{} sessions", "{} Sessions"),
     ("week_status", "{} · {} · First to last activity per day in local time, including breaks", "{} · {} · Erste bis letzte Aktivität pro Tag in Ortszeit, einschließlich Pausen"),
     ("week_ticket_regex", "Ticket number (regex)", "Ticketnummer (Regex)"),
-    ("week_ticket_hint", "Searches the session title first, then the branch. Without a match, the session name is shown. Leave empty to turn off ticket detection.", "Sucht zuerst im Sessionnamen, danach im Branch. Ohne Treffer bleibt der Sessionname sichtbar. Leer lassen, um die Ticketsuche auszuschalten."),
+    ("week_ticket_hint", "Searches the session title, then branches, then the repository or worktree name. Without a match, the session name is shown. Leave empty to turn off ticket detection.", "Sucht zuerst im Sessionnamen, dann in den Branches und zuletzt im Namen des Repos oder Worktrees. Ohne Treffer bleibt der Sessionname sichtbar. Leer lassen, um die Ticketsuche auszuschalten."),
     ("week_regex_invalid", "Invalid ticket regex in Work week settings.", "Ungültige Ticket-Regex in den Einstellungen unter „Arbeitswoche“."),
     ("week_example", "Example · Session and branch", "Beispiel · Session und Branch"),
     ("week_example_title", "Fix token refresh", "Fehler bei der Token-Erneuerung"),
