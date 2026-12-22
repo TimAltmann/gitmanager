@@ -20,7 +20,13 @@ pub enum SessionTarget<'a> {
 }
 
 impl SessionTarget<'_> {
-    fn button(self, ui: &mut Ui, lang: Language, actions: &mut ClaudeSessionActions) {
+    fn button(
+        self,
+        ui: &mut Ui,
+        lang: Language,
+        terminal_focus: bool,
+        actions: &mut ClaudeSessionActions,
+    ) {
         match self {
             Self::Resume(entry) => {
                 let session = &entry.session;
@@ -37,14 +43,18 @@ impl SessionTarget<'_> {
                     actions.resume = Some(entry.clone());
                 }
             }
-            Self::Open(live) if TERMINAL_FOCUS => {
-                if ui
-                    .button(tr(lang, "week_focus"))
-                    .on_hover_text(tr(lang, "claude_focus_tt"))
-                    .clicked()
-                {
-                    actions.focus_session(live);
-                }
+            Self::Open(live) if terminal_focus => {
+                // Wechselt die Aktion während des Klicks, darf das Loslassen
+                // weder „Fortsetzen“ noch ein anderes Terminal auslösen.
+                ui.push_id(("terminal", live.pid), |ui| {
+                    if ui
+                        .button(tr(lang, "week_focus"))
+                        .on_hover_text(tr(lang, "claude_focus_tt"))
+                        .clicked()
+                    {
+                        actions.focus_session(live);
+                    }
+                });
             }
             Self::Open(_) => {
                 ui.weak(tr(lang, "codex_open"));
@@ -391,7 +401,7 @@ impl View {
                 let mut show_row = |ui: &mut Ui, entry: &Entry| {
                     row(ui, entry, is_selected(entry), &p, |ui| {
                         if let Some(target) = resolve(&entry.id) {
-                            target.button(ui, lang, &mut actions);
+                            target.button(ui, lang, TERMINAL_FOCUS, &mut actions);
                         }
                     })
                 };
@@ -852,7 +862,17 @@ mod tests {
         });
         view.expanded.insert("ABC-1".into());
         view.session = Some("one".into());
-        let history = SessionEntry {
+        let history = codex_history();
+        let actions = click_with(&mut view, "Fortsetzen", |id| {
+            (id == history.session.id).then_some(SessionTarget::Resume(&history))
+        });
+        assert_eq!(actions.resume, Some(history));
+        assert_eq!(view.session.as_deref(), Some("one"));
+        assert!(view.expanded.contains("ABC-1"));
+    }
+
+    fn codex_history() -> SessionEntry {
+        SessionEntry {
             session: crate::claude_sessions::AiSession {
                 id: "codex:two".into(),
                 title: "Test".into(),
@@ -866,13 +886,52 @@ mod tests {
             repo_path: "/repo".into(),
             repo_name: "repo".into(),
             is_worktree: true,
+        }
+    }
+
+    #[test]
+    fn terminal_click_cannot_resume_a_session_that_just_closed() {
+        let history = codex_history();
+        let live = LiveSession {
+            pid: 0,
+            session_id: history.session.id.clone(),
+            cwd: "/repo".into(),
+            status: crate::claude_live::LiveStatus::Idle,
+            status_since_ms: 0,
+            name: None,
+            proc_start: None,
         };
-        let actions = click_with(&mut view, "Fortsetzen", |id| {
-            (id == history.session.id).then_some(SessionTarget::Resume(&history))
-        });
-        assert_eq!(actions.resume, Some(history));
-        assert_eq!(view.session.as_deref(), Some("one"));
-        assert!(view.expanded.contains("ABC-1"));
+        for closed in [false, true] {
+            let ctx = egui::Context::default();
+            let mut actions = ClaudeSessionActions::default();
+            for pressed in [None, Some(true), Some(false)] {
+                let mut input = egui::RawInput::default();
+                if let Some(pressed) = pressed {
+                    let pos = pos2(20., 15.);
+                    input.events.push(egui::Event::PointerMoved(pos));
+                    input.events.push(egui::Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                ctx.run_ui(input, |ui| {
+                    let target = if closed && pressed == Some(false) {
+                        SessionTarget::Resume(&history)
+                    } else {
+                        SessionTarget::Open(&live)
+                    };
+                    target.button(ui, Language::De, true, &mut actions);
+                })
+                .drop_without_applying_deltas();
+            }
+            assert_eq!(actions.resume, None);
+            assert_eq!(
+                actions.focus_codex,
+                (!closed).then(|| live.session_id.clone())
+            );
+        }
     }
 
     #[test]

@@ -156,6 +156,8 @@ const CODEX_RETRY_MAX: Duration = Duration::from_secs(60);
 
 struct LivePoll {
     claude: Option<Vec<LiveSession>>,
+    // Vor dem ersten Session-Scan laufen nur die Claude-Benachrichtigungen.
+    includes_codex: bool,
     codex: Option<Snapshot>,
 }
 
@@ -193,6 +195,7 @@ pub(super) struct ClaudeViewState {
     pub(super) last_live_poll: Option<Instant>,
     // Claude-spezifische Benachrichtigungen und Terminal-PIDs getrennt halten.
     pub(super) codex: Arc<Snapshot>,
+    codex_checked: bool,
     targets: Arc<Targets>,
     live_tx: Sender<LivePoll>,
     live_rx: Receiver<LivePoll>,
@@ -243,6 +246,7 @@ impl ClaudeViewState {
             live_inflight: false,
             last_live_poll: None,
             codex: Arc::default(),
+            codex_checked: false,
             targets: Arc::default(),
             live_tx,
             live_rx,
@@ -274,6 +278,13 @@ impl ClaudeViewState {
             return Some(SessionTarget::Open(live));
         }
         let index = *self.entry_by_id.get(id)?;
+        // Scan und Live-Abfrage laufen parallel. Eine bekannte Sperre wird
+        // erst mit dem nächsten Poll nach dem Scan zur Live-Session.
+        if Provider::from_key(id) == Provider::Codex
+            && (!self.codex_checked || self.codex.writer_locked(id))
+        {
+            return None;
+        }
         Some(SessionTarget::Resume(&self.scan.entries[index]))
     }
 
@@ -434,11 +445,13 @@ impl MyApp {
             let live = claude_live_dir()
                 .filter(|dir| dir.is_dir())
                 .map(|dir| read_live_sessions(&dir, process_alive));
+            let includes_codex = state.is_some();
             let codex = state.and_then(|(previous, targets)| {
                 previous.poll(&codex_sessions::codex_home()?, &targets)
             });
             let _ = tx.send(LivePoll {
                 claude: live,
+                includes_codex,
                 codex,
             });
             // Sonst läge der Stand bis zum nächsten Abfrage-Takt im Kanal
@@ -447,6 +460,7 @@ impl MyApp {
     }
 
     fn apply_live_poll(&mut self, poll: LivePoll) {
+        self.claude.codex_checked = poll.includes_codex;
         let has_codex = poll.codex.is_some();
         let snapshot = poll.codex.unwrap_or_default();
         if snapshot.changed(&self.claude.codex) {
@@ -456,7 +470,7 @@ impl MyApp {
         }
         self.claude.codex = Arc::new(snapshot);
         self.apply_live_result(poll.claude);
-        if has_codex {
+        if has_codex || (self.claude.scanned_once && !poll.includes_codex) {
             self.claude.live_backoff_until = None;
         }
     }
@@ -1194,8 +1208,37 @@ mod tests {
     }
 
     #[test]
+    fn week_waits_for_first_live_poll_before_resuming_codex() {
+        let mut app = test_app();
+        app.claude.scanned_once = true;
+        app.apply_claude_result(SessionScan {
+            entries: vec![entry("codex:b")],
+            ..Default::default()
+        });
+        assert!(app.claude.session_target("codex:b").is_none());
+        // Eine vor dem Scan gestartete Claude-Abfrage kann später eintreffen.
+        app.apply_live_poll(LivePoll {
+            claude: None,
+            includes_codex: false,
+            codex: None,
+        });
+        assert!(app.claude.session_target("codex:b").is_none());
+        assert!(app.live_poll_due(Instant::now() + LIVE_POLL_HIDDEN));
+        app.apply_live_poll(LivePoll {
+            claude: None,
+            includes_codex: true,
+            codex: Some(Snapshot::default()),
+        });
+        assert!(matches!(
+            app.claude.session_target("codex:b"),
+            Some(SessionTarget::Resume(_))
+        ));
+    }
+
+    #[test]
     fn week_uses_live_target_or_latest_scan_and_ignores_stale_rows() {
         let mut app = test_app();
+        app.claude.codex_checked = true;
         let mut session = entry("codex:b");
         session.session.work_dirs = vec![r"C:\updated".into()];
         app.apply_claude_result(SessionScan {
@@ -1333,6 +1376,7 @@ mod tests {
             let codex = app.claude.codex.poll(home.path(), &app.claude.targets);
             app.apply_live_poll(LivePoll {
                 claude: None,
+                includes_codex: true,
                 codex,
             });
         };
@@ -1358,7 +1402,8 @@ mod tests {
             "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n",
         )
         .unwrap();
-        let mut found = entry(&format!("codex:{id}"));
+        let key = format!("codex:{id}");
+        let mut found = entry(&key);
         found.session.rollout = Some(path);
         app.claude.last_scan_start = None;
         poll(&mut app);
@@ -1367,13 +1412,27 @@ mod tests {
             entries: vec![found],
             ..Default::default()
         });
+        assert!(
+            app.claude.session_target(&key).is_none(),
+            "Die Arbeitswoche darf einen gesperrten Thread vor dem nächsten Poll nicht fortsetzen"
+        );
         app.claude.last_scan_start = None;
         poll(&mut app);
         assert_eq!(app.claude.codex.live[0].status, LiveStatus::Busy);
+        assert!(matches!(
+            app.claude.session_target(&key),
+            Some(SessionTarget::Open(_))
+        ));
         assert_eq!(
             app.claude.scan_generation, 3,
             "gefunden, kein weiterer Scan"
         );
+        drop(lock);
+        poll(&mut app);
+        assert!(matches!(
+            app.claude.session_target(&key),
+            Some(SessionTarget::Resume(_))
+        ));
     }
 
     #[test]
@@ -1393,6 +1452,7 @@ mod tests {
             let codex = app.claude.codex.poll(home.path(), &app.claude.targets);
             app.apply_live_poll(LivePoll {
                 claude: None,
+                includes_codex: true,
                 codex,
             });
             app.apply_claude_result(SessionScan::default());
@@ -1428,12 +1488,14 @@ mod tests {
         snap.live.push(live("codex:thread", LiveStatus::Busy));
         app.apply_live_poll(LivePoll {
             claude: None,
+            includes_codex: true,
             codex: Some(snap),
         });
         let mut snap = Snapshot::default();
         snap.live.push(live("codex:thread", LiveStatus::Waiting));
         app.apply_live_poll(LivePoll {
             claude: None,
+            includes_codex: true,
             codex: Some(snap),
         });
         assert!(app.live_poll_due(Instant::now() + Duration::from_secs(2)));

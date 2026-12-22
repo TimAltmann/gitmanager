@@ -11,7 +11,7 @@ mod remove_worktree;
 pub(crate) mod repo_badges;
 mod work_week;
 
-use crate::config::{AfterAction, AppConfig, RepoSortMode};
+use crate::config::{AfterAction, AppConfig, ConfigSaveState, RepoSortMode};
 use crate::git::{launch_agent, launch_ide, RepoInfo};
 use crate::gitlab::glab::{GlabErrorKind, GlabRunner};
 use crate::gitlab::model::{MergedList, MrSnapshot};
@@ -446,6 +446,7 @@ pub struct MyApp {
     detected_ides_rx: Receiver<Vec<crate::ui::settings::DetectedIde>>,
     /// Schreib-Thread der Config (`None` in Tests: die Datei bleibt unberührt)
     config_writer: Option<Sender<crate::config::ConfigSnapshot>>,
+    config_save_state: Arc<ConfigSaveState>,
     config_saved_rx: Receiver<anyhow::Result<()>>,
     /// Hier meldet der Schreib-Thread; in `new` an ihn übergeben
     config_saved_tx: Sender<anyhow::Result<()>>,
@@ -587,18 +588,22 @@ pub struct MyApp {
 /// UI-Thread. Liegen mehrere Stände an, wird nur der neueste geschrieben;
 /// jedes Ergebnis geht an `done`.
 fn spawn_config_writer(
-    config: &AppConfig,
+    state: std::sync::Weak<ConfigSaveState>,
     done: Sender<anyhow::Result<()>>,
     ctx: egui::Context,
 ) -> Sender<crate::config::ConfigSnapshot> {
-    let mut saved_icons = config.icon_paths().map(Path::to_owned).collect();
     let (tx, rx) = mpsc::channel::<crate::config::ConfigSnapshot>();
     std::thread::spawn(move || {
         while let Ok(mut snapshot) = rx.recv() {
             while let Ok(newer) = rx.try_recv() {
                 snapshot = newer;
             }
-            if done.send(snapshot.write(&mut saved_icons)).is_err() {
+            // Im Leerlauf darf der Thread ungespeicherte TempPaths nach
+            // dem Beenden der App nicht am Leben halten.
+            let Some(state) = state.upgrade() else {
+                return;
+            };
+            if done.send(snapshot.write(&state)).is_err() {
                 return;
             }
             ctx.request_repaint();
@@ -635,6 +640,7 @@ impl MyApp {
         let mr_view = MrViewState::new(&config.merge_requests);
         let app = Self {
             ctx: egui::Context::default(),
+            config_save_state: Arc::new(ConfigSaveState::new(&config)),
             config,
             repos: Vec::new(),
             git_busy: GitBusy::Idle,
@@ -767,7 +773,7 @@ impl MyApp {
         );
         app.ctx = cc.egui_ctx.clone();
         app.config_writer = Some(spawn_config_writer(
-            &app.config,
+            Arc::downgrade(&app.config_save_state),
             app.config_saved_tx.clone(),
             app.ctx.clone(),
         ));
@@ -1875,7 +1881,7 @@ impl MyApp {
     /// käme nicht mehr dazu (gebatchte MRU-Zeitstempel gingen verloren).
     fn save_config_now(&mut self) {
         self.config_save_pending = false;
-        if let Err(e) = self.config.save() {
+        if let Err(e) = self.config.save(&self.config_save_state) {
             self.note_config_save_error(&e);
         }
     }
@@ -3152,6 +3158,7 @@ impl eframe::App for MyApp {
                 self.handle_mr_settings_output(mr_out, &state.draft.merge_requests);
 
                 if let Some(mut new_cfg) = save {
+                    self.config_save_state.accept_icons(state.take_icons());
                     // Der Entwurf ist eine Kopie vom Öffnen der Einstellungen;
                     // was die App seither selbst geführt hat (zuletzt benutzt,
                     // IDE/Solution/Profil je Repo, Favoriten), gilt weiter.

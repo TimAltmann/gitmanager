@@ -403,17 +403,11 @@ impl SettingsState {
         }
     }
 
-    fn accept_icons(&mut self) {
-        for path in self.imported_icons.drain(..) {
-            if self.draft.uses_icon(&path) {
-                // keep entfernt unter Windows das temporäre Dateiattribut.
-                if let Err(mut err) = path.keep() {
-                    // Auch bei einem Attributfehler bleibt die verlinkte Datei erhalten.
-                    err.path.disable_cleanup(true);
-                    eprintln!("Icon konnte nicht dauerhaft markiert werden: {err}");
-                }
-            }
-        }
+    pub fn take_icons(&mut self) -> Vec<tempfile::TempPath> {
+        self.imported_icons
+            .drain(..)
+            .filter(|path| self.draft.uses_icon(path))
+            .collect()
     }
 
     pub fn select_work_week_tab(&mut self) {
@@ -701,7 +695,6 @@ pub fn show_settings_window(
                                         // Hintergrund, mit den Laufzeitfeldern
                                         // der aktuellen Config)
                                         state.error = None;
-                                        state.accept_icons();
                                         *on_save = Some(state.draft.clone());
                                     } else {
                                         state.success = None;
@@ -1198,12 +1191,12 @@ mod tests {
             let unused = replaced.to_path_buf();
             state.imported_icons.extend([replaced, import]);
             state.draft.agents[0].icon = Some(path.display().to_string());
-            if save {
-                state.accept_icons();
-            }
+            let imports = save.then(|| state.take_icons());
             drop(state);
             assert_eq!(path.exists(), save);
             assert!(!unused.exists());
+            drop(imports);
+            assert!(!path.exists());
             assert_eq!(std::fs::read_to_string(&saved).unwrap(), "original");
         }
     }

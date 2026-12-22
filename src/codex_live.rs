@@ -267,6 +267,11 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// Eine Schreibsperre kann bereits vor dem ersten Scan des Rollouts vorliegen.
+    pub fn writer_locked(&self, key: &str) -> bool {
+        self.held.contains(key)
+    }
+
     pub fn changed(&self, previous: &Self) -> bool {
         // Ein neuer turn_context kann erst nach dem Scan zur Sperre
         // erscheinen. Dann die Repo-Zuordnung ebenfalls erneuern.

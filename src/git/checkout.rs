@@ -1,6 +1,6 @@
 //! Branch-Wechsel im Arbeitsverzeichnis (auch mit Stash).
 
-use super::{has_merge_conflicts, is_merge_in_progress, other_worktrees};
+use super::{has_merge_conflicts, is_merge_in_progress, other_worktrees, CheckoutError};
 use git2::{BranchType, Repository};
 use std::path::{Component, Path, PathBuf};
 
@@ -109,39 +109,36 @@ impl std::error::Error for BranchSwitchBlocked {}
 /// E15: Ist `branch` (Kurzname) in einem anderen Worktree desselben Repos
 /// als HEAD ausgecheckt? Liefert dessen Pfad; der eigene Worktree zählt
 /// nicht (siehe [`other_worktrees`]).
-pub(crate) fn branch_checked_out_elsewhere(repo: &Repository, branch: &str) -> Option<PathBuf> {
-    other_worktrees(repo)
+pub(crate) fn branch_checked_out_elsewhere(
+    repo: &Repository,
+    branch: &str,
+) -> Result<Option<PathBuf>, CheckoutError> {
+    let worktrees = other_worktrees(repo)
+        .map_err(|e| CheckoutError::Git(format!("Worktrees konnten nicht geprüft werden: {e}")))?;
+    Ok(worktrees
         .into_iter()
         .find(|w| w.branch.as_deref() == Some(branch))
-        .map(|w| w.path)
-}
-
-/// Symbolischer HEAD eines Git-Verzeichnisses (`ref: refs/heads/x` →
-/// `refs/heads/x`); `None` bei Detached HEAD oder unlesbarer Datei. Anders
-/// als `parse_head_file` ohne SHA-Kurzform (kein Zufallstreffer).
-pub(super) fn head_symref(git_dir: &Path) -> Option<String> {
-    let content = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
-    content
-        .trim()
-        .strip_prefix("ref: ")
-        .map(|r| r.trim().to_string())
+        .map(|w| w.path))
 }
 
 /// Ordner eines verknüpften Worktrees aus `<admin>/gitdir` (zeigt auf
 /// `<wt>/.git`, relativ zum Admin-Ordner bei `worktree.useRelativePaths`).
 /// `None` bei verwaistem Eintrag: Ziel fehlt und kein `locked`.
-pub(super) fn linked_worktree_path(admin: &Path) -> Option<PathBuf> {
-    let raw = std::fs::read_to_string(admin.join("gitdir")).ok()?;
+pub(super) fn linked_worktree_path(admin: &Path) -> std::io::Result<Option<PathBuf>> {
+    let raw = std::fs::read_to_string(admin.join("gitdir"))?;
     let gitfile = admin.join(raw.trim());
-    if !gitfile.exists() && !admin.join("locked").exists() {
-        return None;
+    if !gitfile.try_exists()? && !admin.join("locked").try_exists()? {
+        return Ok(None);
     }
     // Lexikalisch normalisieren (kein canonicalize → kein `\\?\` unter
     // Windows): `..` relativer Einträge auflösen, Git-`/` unter Windows
     // wird `\` wie beim Haupt-Worktree. `commondir` ist von libgit2 schon
     // per realpath aufgelöst, `..` läuft also nicht über Symlinks.
     let mut out = PathBuf::new();
-    for c in gitfile.parent()?.components() {
+    let parent = gitfile
+        .parent()
+        .ok_or_else(|| std::io::Error::other("Ungültiger Worktree-Pfad"))?;
+    for c in parent.components() {
         match c {
             Component::ParentDir => {
                 out.pop();
@@ -150,7 +147,7 @@ pub(super) fn linked_worktree_path(admin: &Path) -> Option<PathBuf> {
             c => out.push(c),
         }
     }
-    Some(out)
+    Ok(Some(out))
 }
 
 /// E15: Ref-Änderung, die zu einem Wechsel auf einen Remote-Ref gehört.
@@ -312,7 +309,7 @@ pub(super) fn revparse_branch_first<'r>(
 }
 
 fn ensure_not_checked_out_elsewhere(repo: &Repository, branch: &str) -> anyhow::Result<()> {
-    match branch_checked_out_elsewhere(repo, branch) {
+    match branch_checked_out_elsewhere(repo, branch)? {
         Some(path) => Err(anyhow::Error::new(
             BranchSwitchBlocked::CheckedOutElsewhere {
                 branch: branch.to_string(),

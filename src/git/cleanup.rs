@@ -102,15 +102,8 @@ pub fn gone_local_branches(repo_path: &Path) -> Vec<String> {
     };
     let mut checked_out: Vec<String> = Vec::new();
     let mut note_head = |r: &Repository| {
-        if let Ok(head) = r.find_reference("HEAD") {
-            if let Some(name) = head
-                .symbolic_target()
-                .ok()
-                .flatten()
-                .and_then(|t| t.strip_prefix("refs/heads/"))
-            {
-                checked_out.push(name.to_string());
-            }
+        if let Ok(Some(name)) = super::head_branch(r) {
+            checked_out.push(name);
         }
     };
     note_head(&repo);

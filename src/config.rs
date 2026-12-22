@@ -5,6 +5,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 // --- Default helpers ---
 fn default_config_version() -> u32 {
@@ -939,6 +940,71 @@ pub struct ConfigSnapshot {
     icons: Vec<PathBuf>,
 }
 
+fn next_config_seq() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+#[derive(Default)]
+struct SavedConfig {
+    seq: u64,
+    icons: Vec<PathBuf>,
+}
+
+/// Schreib-Thread und abschließendes Speichern teilen sich den letzten Stand.
+/// Bis zur ersten erfolgreichen Speicherung bleiben Importe temporär.
+#[derive(Default)]
+pub struct ConfigSaveState {
+    last: Mutex<SavedConfig>,
+    pending_icons: Mutex<Vec<(u64, tempfile::TempPath)>>,
+}
+
+impl ConfigSaveState {
+    pub fn new(config: &AppConfig) -> Self {
+        Self {
+            last: Mutex::new(SavedConfig {
+                seq: 0,
+                icons: config.icon_paths().map(Path::to_owned).collect(),
+            }),
+            ..Self::default()
+        }
+    }
+
+    pub fn accept_icons(&self, imports: Vec<tempfile::TempPath>) {
+        let mut pending = self.pending_icons.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = next_config_seq();
+        pending.extend(imports.into_iter().map(|path| (seq, path)));
+    }
+
+    fn save_icons(&self, parent: &Path, last: &SavedConfig, snapshot: &ConfigSnapshot) {
+        // Ein noch laufender älterer Stand darf neue Importe nicht verwerfen.
+        // Die UI wartet beim Übernehmen eines Entwurfs auf keine Dateioperation.
+        let imports = {
+            let mut pending = self.pending_icons.lock().unwrap_or_else(|e| e.into_inner());
+            let count = pending.partition_point(|(seq, _)| *seq < snapshot.seq);
+            pending.drain(..count).collect::<Vec<_>>()
+        };
+        let used = |path: &Path| snapshot.icons.iter().any(|icon| same_icon(icon, path));
+        for (_, path) in imports {
+            if used(&path) {
+                // keep entfernt unter Windows das temporäre Dateiattribut.
+                if let Err(mut err) = path.keep() {
+                    err.path.disable_cleanup(true);
+                    eprintln!("Icon konnte nicht dauerhaft markiert werden: {err}");
+                }
+            }
+        }
+        if snapshot.icons != last.icons {
+            let dir = parent.join("icons");
+            for old in &last.icons {
+                if old.parent() == Some(&dir) && !used(old) {
+                    let _ = std::fs::remove_file(old);
+                }
+            }
+        }
+    }
+}
+
 fn same_icon(a: &Path, b: &Path) -> bool {
     a == b || (cfg!(windows) && AppConfig::repo_state_key(a) == AppConfig::repo_state_key(b))
 }
@@ -947,20 +1013,16 @@ impl ConfigSnapshot {
     /// Schreibt atomar (`*.tmp` → `rename`). Schreiber aus mehreren Threads
     /// laufen nacheinander, und ein älterer Stand überschreibt nie einen
     /// schon geschriebenen neueren.
-    pub fn write(self, saved_icons: &mut Vec<PathBuf>) -> Result<()> {
-        static LAST_WRITTEN: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
-        let mut last = LAST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-        if self.seq <= *last {
-            return Ok(());
-        }
+    pub fn write(self, state: &ConfigSaveState) -> Result<()> {
         let path = AppConfig::config_path().context("Kein Config-Pfad ermittelbar")?;
-        let seq = self.seq;
-        self.write_to(&path, saved_icons)?;
-        *last = seq;
-        Ok(())
+        self.write_to(&path, state)
     }
 
-    fn write_to(self, path: &Path, saved_icons: &mut Vec<PathBuf>) -> Result<()> {
+    fn write_to(self, path: &Path, state: &ConfigSaveState) -> Result<()> {
+        let mut last = state.last.lock().unwrap_or_else(|e| e.into_inner());
+        if self.seq <= last.seq {
+            return Ok(());
+        }
         let parent = path.parent().context("Config ohne übergeordneten Ordner")?;
         std::fs::create_dir_all(parent).with_context(|| {
             format!(
@@ -969,18 +1031,9 @@ impl ConfigSnapshot {
             )
         })?;
         write_atomic(path, self.json.as_bytes())?;
-        // Nur nicht mehr referenzierte Importe löschen, wenn der neue
-        // Stand wirklich auf Disk liegt. Der Writer kann Entwürfe überspringen.
-        if self.icons != *saved_icons {
-            let dir = parent.join("icons");
-            for old in saved_icons.iter() {
-                if old.parent() == Some(&dir) && !self.icons.iter().any(|icon| same_icon(icon, old))
-                {
-                    let _ = std::fs::remove_file(old);
-                }
-            }
-            *saved_icons = self.icons;
-        }
+        state.save_icons(parent, &last, &self);
+        last.seq = self.seq;
+        last.icons = self.icons;
         Ok(())
     }
 }
@@ -1046,6 +1099,11 @@ impl FolderFile {
         for c in rel.components() {
             match c {
                 std::path::Component::Normal(part) => {
+                    // Auch mitten im Pfad kann `push` unter Windows ein
+                    // Laufwerkspräfix wie D: als neuen Pfadanfang deuten.
+                    if cfg!(windows) && part.as_encoded_bytes().contains(&b':') {
+                        return None;
+                    }
                     out.push(part);
                     any = true;
                 }
@@ -1054,6 +1112,31 @@ impl FolderFile {
             }
         }
         any.then_some(out)
+    }
+
+    fn create_if_missing(&self, dir: &Path) -> std::io::Result<bool> {
+        use std::io::{Error, ErrorKind, Write};
+
+        let invalid = || Error::new(ErrorKind::InvalidInput, "ungültiger Pfad");
+        let target = self.target(dir).ok_or_else(invalid)?;
+        let parent = create_template_parent(dir, target.parent().ok_or_else(invalid)?)?;
+        let target = parent.join(target.file_name().ok_or_else(invalid)?);
+        if target.symlink_metadata().is_ok() {
+            return Ok(false);
+        }
+
+        // Parallele Starts sollen nur die vollständige Vorlage sehen.
+        // Die letzte Prüfung auf einen vorhandenen Namen übernimmt das Dateisystem.
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+        let mut tmp = builder.prefix(".template-").tempfile_in(parent)?;
+        tmp.write_all(self.content.as_bytes())?;
+        match tmp.into_temp_path().persist_noclobber(target) {
+            Ok(()) => Ok(true),
+            Err(e) if e.error.kind() == ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e.error),
+        }
     }
 }
 
@@ -1068,56 +1151,36 @@ pub struct FolderFilesResult {
 
 /// Verzeichnislinks dürfen keine Vorlagen aus dem Arbeitsordner herausleiten.
 /// Die Prüfung muss vor dem Anlegen des ersten fehlenden Unterordners erfolgen.
-fn create_template_parent(dir: &Path, parent: &Path) -> std::io::Result<()> {
+fn create_template_parent(dir: &Path, parent: &Path) -> std::io::Result<PathBuf> {
+    let outside = || std::io::Error::other("Pfad außerhalb des Arbeitsordners");
+    let relative = parent.strip_prefix(dir).map_err(|_| outside())?;
     let root = dir.canonicalize()?;
     let mut path = root.clone();
-    for part in parent
-        .strip_prefix(dir)
-        .expect("validated folder file path")
-    {
+    for part in relative {
         path.push(part);
-        match path.canonicalize() {
-            Ok(actual) if actual.starts_with(&root) => path = actual,
-            Ok(_) => return Err(std::io::Error::other("Pfad außerhalb des Arbeitsordners")),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir(&path)?,
-            Err(e) => return Err(e),
+        if let Err(e) = std::fs::create_dir(&path) {
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(e);
+            }
+        }
+        // Auch den von einer anderen Session erzeugten Ordner prüfen.
+        path = path.canonicalize()?;
+        if !path.starts_with(&root) {
+            return Err(outside());
         }
     }
-    Ok(())
+    Ok(path)
 }
 
 /// Legt jede Datei aus `files` unter `dir` an, die dort noch fehlt
 /// (Unterordner werden erzeugt); bestehende Dateien bleiben unverändert.
 pub fn write_folder_files(files: &[FolderFile], dir: &Path) -> FolderFilesResult {
-    use std::io::{ErrorKind, Write};
-
     let mut result = FolderFilesResult::default();
     for file in files.iter().filter(|f| !f.path.trim().is_empty()) {
         let name = file.path.trim().to_string();
-        let Some(target) = file.target(dir) else {
-            result.failed.push((name, "ungültiger Pfad".to_string()));
-            continue;
-        };
-        if !dir.is_dir() {
-            result
-                .failed
-                .push((name, format!("Ordner fehlt: {}", dir.display())));
-            continue;
-        }
-        if let Some(parent) = target.parent().filter(|p| *p != dir) {
-            if let Err(e) = create_template_parent(dir, parent) {
-                result.failed.push((name, e.to_string()));
-                continue;
-            }
-        }
-        // Auch bei gleichzeitigem Start darf nur der Ersteller schreiben.
-        let written = match std::fs::File::create_new(&target) {
-            Ok(mut output) => output.write_all(file.content.as_bytes()),
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            Err(e) => Err(e),
-        };
-        match written {
-            Ok(()) => result.written.push(name),
+        match file.create_if_missing(dir) {
+            Ok(true) => result.written.push(name),
+            Ok(false) => {}
             Err(e) => result.failed.push((name, e.to_string())),
         }
     }
@@ -1523,7 +1586,7 @@ impl AppConfig {
         cfg.tray_branch_limit = clamped_tray;
         cfg.tray_icons.max_display = clamped_max;
         if legacy.is_some() || cfg.config_version != loaded_version || clamp_changed {
-            let _ = cfg.save();
+            let _ = cfg.save(&ConfigSaveState::default());
         }
         cfg.tray_icons.hidden_icon_ids.sort();
         cfg.tray_icons.hidden_icon_ids.dedup();
@@ -1662,18 +1725,17 @@ impl AppConfig {
 
     /// Aktueller Stand zum Schreiben, auch aus einem anderen Thread.
     pub fn snapshot(&self) -> Result<ConfigSnapshot> {
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let json =
             serde_json::to_string_pretty(self).context("Config serialisieren fehlgeschlagen")?;
-        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let seq = next_config_seq();
         let icons = self.icon_paths().map(Path::to_owned).collect();
         Ok(ConfigSnapshot { seq, json, icons })
     }
 
     /// Schreibt die Config sofort (blockiert für Schreiben und fsync). Im
     /// UI-Thread nur beim Beenden; sonst über `snapshot` in einem Thread.
-    pub fn save(&self) -> Result<()> {
-        self.snapshot()?.write(&mut Vec::new())
+    pub fn save(&self, state: &ConfigSaveState) -> Result<()> {
+        self.snapshot()?.write(state)
     }
 
     pub fn add_root(&mut self, path: PathBuf) {
@@ -3255,22 +3317,89 @@ mod tests {
         let dir = tempdir().unwrap();
         let cfg_path = dir.path().join("nested").join("config.json");
         let cfg = AppConfig::default();
-        let mut saved = Vec::new();
-        cfg.snapshot()
-            .unwrap()
-            .write_to(&cfg_path, &mut saved)
-            .unwrap();
+        let saved = ConfigSaveState::default();
+        cfg.snapshot().unwrap().write_to(&cfg_path, &saved).unwrap();
         let tmp = cfg_path.with_extension("json.tmp");
         std::fs::write(&tmp, "unrelated").unwrap();
-        cfg.snapshot()
-            .unwrap()
-            .write_to(&cfg_path, &mut saved)
-            .unwrap();
+        cfg.snapshot().unwrap().write_to(&cfg_path, &saved).unwrap();
         assert_eq!(
             std::fs::read_to_string(cfg_path).unwrap(),
             cfg.snapshot().unwrap().json
         );
         assert_eq!(std::fs::read_to_string(tmp).unwrap(), "unrelated");
+    }
+
+    #[test]
+    fn replaced_icons_are_removed_after_skipped_or_failed_saves() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let source = dir.path().join("source.png");
+        std::fs::write(&source, "image").unwrap();
+        let icons = dir.path().join("icons");
+        let mut cfg = AppConfig::default();
+        let saved = ConfigSaveState::default();
+        let import = |cfg: &mut AppConfig| {
+            let import = AppConfig::copy_icon_into(&source, &icons).unwrap();
+            let path = import.to_path_buf();
+            cfg.agents[0].icon = Some(import.display().to_string());
+            saved.accept_icons(vec![import]);
+            path
+        };
+        let skipped = import(&mut cfg);
+        drop(cfg.snapshot().unwrap());
+        let failed = import(&mut cfg);
+        assert!(cfg.snapshot().unwrap().write_to(&icons, &saved).is_err());
+        assert!(failed.exists());
+        let current = import(&mut cfg);
+        cfg.snapshot().unwrap().write_to(&path, &saved).unwrap();
+        assert!(!skipped.exists() && !failed.exists());
+        drop(saved);
+        assert!(current.exists() && source.exists());
+    }
+
+    #[test]
+    fn failed_shutdown_save_discards_only_pending_icon() {
+        let dir = tempdir().unwrap();
+        let icons = dir.path().join("icons");
+        std::fs::create_dir(&icons).unwrap();
+        let old = icons.join("original.png");
+        std::fs::write(&old, "original").unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.agents[0].icon = Some(old.display().to_string());
+        let state = ConfigSaveState::new(&cfg);
+        let import = AppConfig::copy_icon_into(&old, &icons).unwrap();
+        let pending = import.to_path_buf();
+        cfg.agents[0].icon = Some(pending.display().to_string());
+        state.accept_icons(vec![import]);
+        assert!(cfg.snapshot().unwrap().write_to(&icons, &state).is_err());
+        assert!(pending.exists());
+        drop(state);
+        assert!(!pending.exists());
+        assert_eq!(std::fs::read_to_string(old).unwrap(), "original");
+    }
+
+    #[test]
+    fn late_background_save_cannot_remove_newer_icon_or_revert_shutdown_save() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut cfg = AppConfig::default();
+        let saved = ConfigSaveState::new(&cfg);
+        let running = cfg.snapshot().unwrap();
+        let queued = cfg.snapshot().unwrap();
+        let import = tempfile::NamedTempFile::new_in(dir.path())
+            .unwrap()
+            .into_temp_path();
+        let icon = import.to_path_buf();
+        cfg.agents[0].icon = Some(icon.display().to_string());
+        saved.accept_icons(vec![import]);
+        running.write_to(&path, &saved).unwrap();
+        assert!(icon.exists());
+        cfg.snapshot().unwrap().write_to(&path, &saved).unwrap();
+        queued.write_to(&path, &saved).unwrap();
+        drop(saved);
+        let disk: AppConfig = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(disk.agents[0].icon, cfg.agents[0].icon);
+        assert!(icon.exists());
     }
 
     #[test]
@@ -3289,25 +3418,21 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&first).unwrap(), "first");
         let path = dir.path().join("config.json");
         let mut cfg = AppConfig::default();
-        let mut saved = Vec::new();
+        let saved = ConfigSaveState::default();
         cfg.agents[0].icon = Some(first.display().to_string());
         cfg.agents[1].icon = Some(source.display().to_string());
         cfg.profiles[0].ides[0].icon = cfg.agents[0].icon.clone();
-        cfg.snapshot().unwrap().write_to(&path, &mut saved).unwrap();
+        cfg.snapshot().unwrap().write_to(&path, &saved).unwrap();
         cfg.agents[0].icon = None;
         cfg.agents[1].icon = None;
-        cfg.snapshot().unwrap().write_to(&path, &mut saved).unwrap();
+        cfg.snapshot().unwrap().write_to(&path, &saved).unwrap();
         assert!(first.exists() && source.exists());
         cfg.profiles[0].ides[0].icon = None;
-        assert!(cfg
-            .snapshot()
-            .unwrap()
-            .write_to(&icons, &mut saved)
-            .is_err());
+        assert!(cfg.snapshot().unwrap().write_to(&icons, &saved).is_err());
         assert!(first.exists());
-        cfg.snapshot().unwrap().write_to(&path, &mut saved).unwrap();
+        cfg.snapshot().unwrap().write_to(&path, &saved).unwrap();
         assert!(!first.exists());
-        assert!(source.exists());
+        assert!(source.exists() && second.exists());
     }
 
     #[test]
@@ -4026,6 +4151,32 @@ mod tests {
     }
 
     #[test]
+    fn folder_files_concurrent_sessions_see_complete_templates() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = [folder_file(
+            "config/local/dev.xml",
+            &"x".repeat(1024 * 1024),
+        )];
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        let result = write_folder_files(&files, dir.path());
+                        assert!(result.failed.is_empty(), "{:?}", result.failed);
+                        let path = dir.path().join(&files[0].path);
+                        assert!(std::fs::read_to_string(path).unwrap() == files[0].content);
+                        result.written.len()
+                    })
+                })
+                .collect();
+            let writes: usize = workers.into_iter().map(|w| w.join().unwrap()).sum();
+            assert_eq!(writes, 1);
+        });
+    }
+
+    #[test]
     fn folder_files_written_only_when_missing() {
         let dir = tempfile::tempdir().unwrap();
         let files = [
@@ -4082,6 +4233,10 @@ mod tests {
         assert_eq!(folder_file("../x", "").target(dir), None);
         assert_eq!(folder_file("/etc/x", "").target(dir), None);
         assert_eq!(folder_file("", "").target(dir), None);
+        #[cfg(windows)]
+        for path in ["./D:/config/a", "config/D:dev.xml"] {
+            assert_eq!(folder_file(path, "").target(dir), None);
+        }
         assert_eq!(
             folder_file("./a/b.txt", "").target(dir),
             Some(dir.join("a").join("b.txt"))

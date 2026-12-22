@@ -190,9 +190,13 @@ mod tests {
 
     /// Repo mit zwei Commits; liefert (Ordner, erster, zweiter Commit).
     fn repo_two_commits() -> (tempfile::TempDir, String, String) {
+        repo_two_commits_with_format("sha1")
+    }
+
+    fn repo_two_commits_with_format(format: &str) -> (tempfile::TempDir, String, String) {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path();
-        git(p, &["init", "-q"]);
+        git(p, &["init", "-q", &format!("--object-format={format}")]);
         git(p, &["config", "user.email", "t@example.com"]);
         git(p, &["config", "user.name", "T"]);
         git(p, &["commit", "-q", "--allow-empty", "-m", "a"]);
@@ -219,6 +223,16 @@ mod tests {
         assert!(needs_pull(p, 0, Some(&second)));
         // Unlesbar: lieber nicht fragen
         assert!(!needs_pull(p, 0, Some("kein-sha")));
+    }
+
+    #[test]
+    fn needs_pull_recognizes_sha256_mr_head() {
+        let (dir, first, next) = repo_two_commits_with_format("sha256");
+        let p = dir.path();
+        git(p, &["checkout", "-q", "--detach", &first]);
+        assert_eq!(next.len(), 64);
+        assert!(!needs_pull(p, 0, Some(&first)));
+        assert!(needs_pull(p, 0, Some(&next)));
     }
 
     #[test]
