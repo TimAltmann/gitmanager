@@ -97,6 +97,10 @@ pub fn start_minimized_flag() -> bool {
 }
 
 fn main() -> eframe::Result<()> {
+    #[cfg(windows)]
+    if updater::install::run_helper() {
+        return Ok(());
+    }
     // P2a: Connect- und Stille-Timeout für libgit2 (Default: OS-TCP bzw.
     // ohne Grenze), prozessweit für Fetches und Klone. Vor allen Threads.
     git::init_libgit2_timeouts();

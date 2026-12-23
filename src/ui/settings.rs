@@ -575,12 +575,20 @@ fn show_work_week_tab(ui: &mut egui::Ui, state: &mut SettingsState) {
     }
 }
 
+#[derive(Default)]
+pub struct UpdateCheck<'a> {
+    pub checking: bool,
+    pub current: bool,
+    pub error: Option<&'a str>,
+    pub requested: bool,
+}
+
 pub fn show_settings_window(
     ctx: &egui::Context,
     state: &mut SettingsState,
     open: &mut bool,
     on_save: &mut Option<AppConfig>,
-    update_error: Option<&str>,
+    check: &mut UpdateCheck<'_>,
     mr_input: &MrSettingsInput,
     mr_out: &mut MrSettingsOutput,
 ) {
@@ -802,7 +810,7 @@ pub fn show_settings_window(
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     match state.selected_tab {
-                        SettingsTab::General => show_general_tab(ui, state, update_error),
+                        SettingsTab::General => show_general_tab(ui, state, check),
                         SettingsTab::Profiles => show_profiles_tab(ui, state),
                         SettingsTab::Agents => show_agents_tab(ui, state),
                         SettingsTab::Terminal => show_terminal_tab(ui, state),
@@ -1404,7 +1412,13 @@ mod tests {
             let output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let ctx = ui.ctx().clone();
                 show_settings_window(
-                    &ctx, &mut state, &mut open, &mut save, None, &input, &mut out,
+                    &ctx,
+                    &mut state,
+                    &mut open,
+                    &mut save,
+                    &mut UpdateCheck::default(),
+                    &input,
+                    &mut out,
                 );
             });
             output.drop_without_applying_deltas();

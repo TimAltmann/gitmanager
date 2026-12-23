@@ -1665,6 +1665,7 @@ dependencies = [
  "regex",
  "resvg 0.51.0",
  "rfd",
+ "ring",
  "roxmltree",
  "semver",
  "serde",

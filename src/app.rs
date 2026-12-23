@@ -10,6 +10,7 @@ mod project;
 mod pull;
 mod remove_worktree;
 pub(crate) mod repo_badges;
+mod updates;
 mod work_week;
 
 use crate::config::{AfterAction, AppConfig, ConfigSaveState, RepoSortMode};
@@ -454,10 +455,7 @@ pub struct MyApp {
     config_saved_rx: Receiver<anyhow::Result<()>>,
     /// Hier meldet der Schreib-Thread; in `new` an ihn übergeben
     config_saved_tx: Sender<anyhow::Result<()>>,
-    update_rx: Receiver<Result<Option<crate::updater::UpdateInfo>, String>>,
-    update_info: Option<crate::updater::UpdateInfo>,
-    update_error: Option<String>,
-    show_update_dialog: bool,
+    updates: updates::Updates,
     status_message: Option<String>,
     status_message_time: Option<std::time::Instant>,
     branch_dialog: Option<BranchDialog>,
@@ -617,12 +615,6 @@ fn spawn_config_writer(
     tx
 }
 
-/// Sender der beiden Start-Threads (Auto-Erkennung der IDEs, Update-Prüfung).
-struct StartupSenders {
-    detected_ides: Sender<Vec<crate::ui::settings::DetectedIde>>,
-    update: Sender<Result<Option<crate::updater::UpdateInfo>, String>>,
-}
-
 impl MyApp {
     /// Gemeinsamer Aufbau für `new` und die Test-App; übergeben wird nur,
     /// was sich dort unterscheidet. glab kommt aus `glab_factory`.
@@ -632,12 +624,11 @@ impl MyApp {
         last_auto_fetch: Option<std::time::Instant>,
         mr_activity: mr_activity::MrActivityState,
         glab_factory: GlabFactory,
-    ) -> (Self, StartupSenders) {
+    ) -> (Self, Sender<Vec<crate::ui::settings::DetectedIde>>) {
         let (scan_tx, scan_rx) = mpsc::channel();
         let (launch_err_tx, launch_err_rx) = mpsc::channel();
         let (detected_ides_tx, detected_ides_rx) = mpsc::channel();
         let (config_saved_tx, config_saved_rx) = mpsc::channel();
-        let (update_tx, update_rx) = mpsc::channel();
         let (mr_tx, mr_rx) = mpsc::channel();
         let (mr_settings_tx, mr_settings_rx) = mpsc::channel();
         let glab_program = config.merge_requests.glab_program.clone();
@@ -662,10 +653,7 @@ impl MyApp {
             config_writer: None,
             config_saved_rx,
             config_saved_tx,
-            update_rx,
-            update_info: None,
-            update_error: None,
-            show_update_dialog: false,
+            updates: Default::default(),
             status_message: None,
             status_message_time: None,
             branch_dialog: None,
@@ -738,11 +726,7 @@ impl MyApp {
             remove_ui: Default::default(),
             cleanup_ui: Default::default(),
         };
-        let senders = StartupSenders {
-            detected_ides: detected_ides_tx,
-            update: update_tx,
-        };
-        (app, senders)
+        (app, detected_ides_tx)
     }
 
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -768,7 +752,7 @@ impl MyApp {
         // SVG Icons loader für egui_extras
         egui_extras::install_image_loaders(&cc.egui_ctx);
 
-        let (mut app, senders) = Self::build(
+        let (mut app, detected_ides_tx) = Self::build(
             config,
             !start_minimized,
             // Task 5: erster Auto-Fetch erst nach dem Intervall, nicht sofort
@@ -835,7 +819,7 @@ impl MyApp {
         // gespeichert wird im UI-Thread in den dann aktuellen Stand.
         {
             let candidates = crate::ui::settings::DetectedIde::candidates(&app.config);
-            let tx = senders.detected_ides;
+            let tx = detected_ides_tx;
             let ctx = app.ctx.clone();
             std::thread::spawn(move || {
                 let detected: Vec<_> = candidates
@@ -855,27 +839,16 @@ impl MyApp {
                 }
             });
         }
-        // Update checker (async, 2s delay to not affect startup)
-        // Nur wenn in den Settings aktiviert (F-06 Opt-out, Default AN)
-        // M2: kein Thread + kein Sleep wenn deaktiviert.
-        {
-            let current_version = env!("CARGO_PKG_VERSION").to_string();
-            let update_tx = senders.update;
-            let ctx = app.ctx.clone();
-            if !app.config.check_for_updates {
-                let _ = update_tx.send(Ok(None));
-            } else {
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_secs(2));
-                    // Diagnosefähig (M2): Fehler mit Kontext weiterreichen statt still zu schlucken.
-                    let outcome = crate::updater::check_for_update_result(&current_version);
-                    if let Err(ref e) = outcome {
-                        eprintln!("Update-Check fehlgeschlagen: {e} (offline/Proxy/TLS?)");
-                    }
-                    let _ = update_tx.send(outcome);
-                    ctx.request_repaint();
-                });
-            }
+        #[cfg(windows)]
+        let rollback = std::env::args_os()
+            .nth(1)
+            .is_some_and(|s| s == "--update-rollback");
+        #[cfg(not(windows))]
+        let rollback = false;
+        if rollback {
+            startup_errors.push(tr(app.config.language, "update_rolled_back"));
+        } else if app.config.check_for_updates {
+            app.check_updates(true);
         }
         app.start_scan();
         if !startup_errors.is_empty() {
@@ -1152,28 +1125,7 @@ impl MyApp {
                 ctx.request_repaint();
             }
         }
-        while let Ok(outcome) = self.update_rx.try_recv() {
-            match outcome {
-                Ok(Some(info)) => {
-                    self.update_info = Some(info);
-                    self.update_error = None;
-                    self.show_update_dialog = true;
-                    ctx.request_repaint();
-                }
-                Ok(None) => {
-                    self.update_error = None;
-                }
-                Err(e) => {
-                    // In Release ohne Konsole unsichtbar -> für Support persistieren,
-                    // Anzeige in Settings (M2). Zusätzlich kurzer Status-Hinweis im
-                    // Hauptfenster (F2-H4), damit Fehlschläge nicht unsichtbar bleiben.
-                    // Kein roter Error-Block: bei Offline-Start wäre das Popup-Spam.
-                    self.set_status(tr_fmt(self.config.language, "tray_update_error", &[&e]));
-                    self.update_error = Some(e);
-                    ctx.request_repaint();
-                }
-            }
-        }
+        self.poll_updates(ctx);
         if self.git_busy.holds_refs() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
@@ -1573,6 +1525,10 @@ impl MyApp {
 
     fn handle_close_request(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().close_requested()) {
+            if self.updates.installing() && !self.should_quit {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                return;
+            }
             // Only minimize to tray when a tray icon actually exists (H1).
             // Without tray, hiding would lose the window with no way back.
             #[cfg(target_os = "windows")]
@@ -2823,73 +2779,6 @@ impl MyApp {
         }
     }
 
-    fn show_update_dialog(&mut self, ctx: &egui::Context) {
-        if !self.show_update_dialog {
-            return;
-        }
-        // F2#8: kein Clone pro Frame — disjunkte Field-Borrows
-        // (`update_info` vs. `show_update_dialog`) statt owned Kopie.
-        let info = match &self.update_info {
-            Some(i) => i,
-            None => {
-                self.show_update_dialog = false;
-                return;
-            }
-        };
-        let lang = self.config.language;
-        let mut close = false;
-        let mut open_link = false;
-        egui::Window::new(tr(lang, "update_available_title"))
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut self.show_update_dialog)
-            .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "{}: {} → {}",
-                        tr(lang, "update_available_msg"),
-                        crate::updater::normalize_version(&info.current_version),
-                        crate::updater::normalize_version(&info.latest_version)
-                    ))
-                    .size(12.0),
-                );
-                if let Some(body) = &info.body {
-                    if !body.trim().is_empty() {
-                        ui.add_space(4.0);
-                        egui::ScrollArea::vertical()
-                            .max_height(80.0)
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(body)
-                                        .size(11.0)
-                                        // F3#14: Theme-Text statt hardcoded Grau
-                                        // (in Dark-Themes sonst unlesbar).
-                                        .color(ui.visuals().weak_text_color()),
-                                );
-                            });
-                    }
-                }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button(tr(lang, "cancel")).clicked() {
-                        close = true;
-                    }
-                    if ui.button(tr(lang, "open_link")).clicked() {
-                        open_link = true;
-                        close = true;
-                    }
-                });
-            });
-        if open_link {
-            ctx.open_url(egui::OpenUrl::new_tab(&info.url));
-        }
-        // Hinweis: Hauptfenster-Close wird allein in handle_close_request behandelt.
-        // Das Dialog-X wird via .open() von egui gesetzt.
-        if close {
-            self.show_update_dialog = false;
-        }
-    }
-
     /// Gemeinsames Fehlerbanner (`self.error`) über der Repo-Liste bzw. der
     /// MR-Ansicht; das Kreuz löscht den Fehler.
     fn show_error_banner(&mut self, ui: &mut egui::Ui) {
@@ -2926,7 +2815,9 @@ impl eframe::App for MyApp {
             if self.tray_shared.is_some() {
                 // Dedicated tray service handles tray events efficiently in its own viewport
                 self.maybe_sync_tray_service();
-                self.poll_tray_service_actions(ctx);
+                if !self.updates.installing() {
+                    self.poll_tray_service_actions(ctx);
+                }
                 self.show_tray_service_viewport(ctx);
             } else {
                 // Kein Tray-Service (Erstellung fehlgeschlagen): kein Popup.
@@ -2934,7 +2825,9 @@ impl eframe::App for MyApp {
             }
         }
         // Task 5: periodischer Fetch (throttled, 0=aus) — auch bei hidden Window.
-        self.maybe_auto_fetch(ctx);
+        if !self.updates.installing() {
+            self.maybe_auto_fetch(ctx);
+        }
         // Merge Requests: Ergebnisse übernehmen, Intervall nur bei sichtbarem Fenster.
         self.poll_mr(ctx);
         self.poll_mr_settings(ctx);
@@ -2978,7 +2871,6 @@ impl eframe::App for MyApp {
         self.show_cleanup_dialog(&ctx);
         self.show_new_session_dialog(&ctx);
         self.show_mr_pull_prompt(&ctx);
-        self.show_update_dialog(&ctx);
         self.show_project_dialog(&ctx);
 
         egui::CentralPanel::default()
@@ -3167,15 +3059,19 @@ impl eframe::App for MyApp {
                 let mut save: Option<AppConfig> = None;
                 let mut open = self.show_settings;
                 let mut mr_out = crate::ui::settings::MrSettingsOutput::default();
+                let mut check = self.updates.settings();
                 crate::ui::settings::show_settings_window(
                     &ctx,
                     &mut state,
                     &mut open,
                     &mut save,
-                    self.update_error.as_deref(),
+                    &mut check,
                     &self.mr_settings_input(),
                     &mut mr_out,
                 );
+                if check.requested {
+                    self.check_updates(false);
+                }
                 self.show_settings = open;
                 // Tab „Merge Requests“: Prüfung und Token wirken sofort
                 self.handle_mr_settings_output(mr_out, &state.draft.merge_requests);
@@ -3262,6 +3158,12 @@ impl eframe::App for MyApp {
                 self.show_settings = false;
                 self.settings_state = None;
             }
+        }
+        self.show_update_dialog(&ctx);
+        #[cfg(windows)]
+        {
+            static FIRST_FRAME: std::sync::Once = std::sync::Once::new();
+            FIRST_FRAME.call_once(crate::updater::install::acknowledge_start);
         }
     }
 }

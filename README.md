@@ -56,6 +56,10 @@ Preview a conversation, expand a ticket and find the **Resume** button for the s
 2. Download `gitmanager-v<version>-windows-gnu.exe` from the release assets.
 3. Double-click to run — portable, no installer, no admin rights.
 
+On Windows x64, choose **Update now** when prompted, or use **Settings → General → Check for updates now**. Turning off startup checks still allows manual checks. GitManager downloads the stable release from GitHub, checks its size and SHA-256 digest, waits for Git and build jobs, and restarts at the same path. You can cancel before installation begins. Save any pending settings changes first.
+
+Keep the EXE in a folder you can write to. The temporary helper keeps a backup until the new window initializes. If startup fails, it tries to restore and restart the previous version. The GitHub link remains available when the download cannot be verified or installed. Releases through v0.1.5 need a one-time manual upgrade to a version with the updater.
+
 > CI builds also publish the `.exe` as a workflow artifact on every push to `main` (see `Actions → CI → Artifacts`).
 
 ### Option 2 — Build from source (no local Rust needed, via Docker)
@@ -117,7 +121,7 @@ After building: double-click `gitmanager.exe`. On first launch go to `⚙ Settin
 | **⚙ Profiles** | Language profiles (e.g. `.NET` → `*.sln,*.slnf,*.slnx`, `Rust` → `Cargo.toml`) + agents + terminal preference; per-repo override in the card's `⋯` menu (*Profile*). Stored as `config.json` v16. |
 | **↕ Sorting** | Repo list sorted by last used (default) or by name — menu next to `Refresh` or `Settings → General → Sorting`. |
 | **🎨 Theming** | 5 themes: Light, Dark, Nord, Dracula, Solarized Light. Instant preview. |
-| **⏻ Autostart & updates** | Optional start with Windows (`Settings → General`, Registry Run key) and optional update check against GitHub Releases on startup (can be turned off for offline / corporate networks). |
+| **⏻ Autostart & updates** | Optional start with Windows (`Settings → General`, Registry Run key) and one-click updates from GitHub Releases. Automatic startup checks can be disabled for offline / corporate networks. |
 | **🌐 Languages** | App UI in **English** and **German** — switch in the top bar (`Language`) or `Settings → Language`. |
 | **🪶 Portable** | Single `.exe` ~15 MB (with icon + SVGs), no installer, config in `%APPDATA%\gitmanager\config\config.json` (atomic write, auto-migration from legacy `repomanager`). |
 
@@ -343,7 +347,8 @@ src/
                 #   remove_worktree.rs, cleanup.rs (dialog + workers), repo_badges.rs (MR chip per folder)
   tray.rs / tray_service.rs  # Windows tray icon, menu and popup service
   autostart.rs  # Windows autostart (Registry Run key)
-  updater.rs    # Update check against GitHub Releases
+  updater.rs    # GitHub release checks, asset selection and integrity checks
+  updater/install.rs # Windows update helper, replacement and rollback
   ui/
     claude_sessions.rs / work_week.rs  # Session list, previews and weekly journal
     merge_requests.rs  # Merge Requests view (two columns, chips, checkout menu)

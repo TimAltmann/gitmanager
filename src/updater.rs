@@ -1,4 +1,85 @@
 use serde::Deserialize;
+#[cfg(windows)]
+pub mod install;
+
+const RELEASES: &str = "https://github.com/TimAltmann/gitmanager/releases";
+
+#[derive(Debug, Clone)]
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub struct Asset {
+    pub url: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(Deserialize)]
+struct GithubAsset {
+    name: String,
+    browser_download_url: Option<String>,
+    size: Option<u64>,
+    digest: Option<String>,
+}
+
+fn release_asset(tag: &str, assets: Vec<GithubAsset>) -> Option<Asset> {
+    let name = format!("gitmanager-{tag}-windows-gnu.exe");
+    let asset = assets.into_iter().find(|a| a.name == name)?;
+    let url = asset.browser_download_url?;
+    if url != format!("{RELEASES}/download/{tag}/{name}") {
+        return None;
+    }
+    let size = asset.size.filter(|n| (1..=256 * 1024 * 1024).contains(n))?;
+    let sha256 = asset.digest.as_deref()?.strip_prefix("sha256:")?;
+    if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(Asset {
+        url,
+        size,
+        sha256: sha256.to_ascii_lowercase(),
+    })
+}
+
+#[cfg(any(windows, test))]
+impl Asset {
+    /// Stream directly to disk. Never write more than the advertised size.
+    fn copy_verified(
+        &self,
+        mut source: impl std::io::Read,
+        mut dest: impl std::io::Write,
+        mut progress: impl FnMut(u64) -> bool,
+    ) -> std::io::Result<()> {
+        use ring::digest::{Context, SHA256};
+        use std::io::{Error, ErrorKind};
+        let mut hash = Context::new(&SHA256);
+        let mut written = 0;
+        let mut buffer = [0; 65536];
+        loop {
+            let n = source.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            written += n as u64;
+            if written > self.size {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            hash.update(&buffer[..n]);
+            dest.write_all(&buffer[..n])?;
+            if !progress(written) {
+                return Err(ErrorKind::Interrupted.into());
+            }
+        }
+        let actual: String = hash
+            .finish()
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if written != self.size || actual != self.sha256 {
+            return Err(Error::new(ErrorKind::InvalidData, "SHA-256"));
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct UpdateInfo {
@@ -6,6 +87,7 @@ pub struct UpdateInfo {
     pub current_version: String,
     pub url: String,
     pub body: Option<String>,
+    pub asset: Option<Asset>,
 }
 
 #[derive(Deserialize)]
@@ -15,6 +97,8 @@ struct GithubRelease {
     body: Option<String>,
     draft: Option<bool>,
     prerelease: Option<bool>,
+    #[serde(default)]
+    assets: Vec<GithubAsset>,
 }
 
 pub(crate) fn normalize_version(v: &str) -> String {
@@ -58,6 +142,7 @@ pub fn check_for_update_result(current_version: &str) -> Result<Option<UpdateInf
         .header("User-Agent", "gitmanager")
         .header("Accept", "application/vnd.github.v3+json")
         .config()
+        .https_only(true)
         .timeout_global(Some(std::time::Duration::from_secs(5)))
         .build()
         .call()
@@ -73,27 +158,52 @@ pub fn check_for_update_result(current_version: &str) -> Result<Option<UpdateInf
         .body_mut()
         .read_json()
         .map_err(|e| format!("Release-JSON ungültig: {e}"))?;
-    // Ignore drafts and prereleases
-    if release.draft.unwrap_or(false) || release.prerelease.unwrap_or(false) {
-        return Ok(None);
-    }
+    release.update(current_version, &current_ver)
+}
 
-    let latest_raw = release.tag_name;
-    let latest_norm = normalize_version(&latest_raw);
+impl GithubRelease {
+    fn update(
+        self,
+        current_version: &str,
+        current_ver: &semver::Version,
+    ) -> Result<Option<UpdateInfo>, String> {
+        // Ignore drafts and prereleases
+        if self.draft.unwrap_or(false) || self.prerelease.unwrap_or(false) {
+            return Ok(None);
+        }
 
-    // Parse semver; bei Parse-Fehler kein Update (nicht lexikalisch raten)
-    let latest_ver =
-        semver::Version::parse(&latest_norm).map_err(|e| format!("Tag semver ungültig: {e}"))?;
+        let latest_raw = self.tag_name;
+        let latest_norm = normalize_version(&latest_raw);
 
-    if latest_ver > current_ver {
-        Ok(Some(UpdateInfo {
-            latest_version: latest_raw,
-            current_version: current_version.to_string(),
-            url: release.html_url,
-            body: release.body,
-        }))
-    } else {
-        Ok(None)
+        // Parse semver; bei Parse-Fehler kein Update (nicht lexikalisch raten)
+        let latest_ver = semver::Version::parse(&latest_norm)
+            .map_err(|e| format!("Tag semver ungültig: {e}"))?;
+
+        if latest_ver.pre.is_empty() && latest_ver.cmp_precedence(current_ver).is_gt() {
+            // Older releases cannot signal successful startup to the helper.
+            let asset = if latest_ver
+                .cmp_precedence(&semver::Version::new(0, 1, 5))
+                .is_gt()
+            {
+                release_asset(&latest_raw, self.assets)
+            } else {
+                None
+            };
+            let url = if self.html_url.starts_with(&format!("{RELEASES}/tag/")) {
+                self.html_url
+            } else {
+                format!("{RELEASES}/latest")
+            };
+            Ok(Some(UpdateInfo {
+                latest_version: latest_raw,
+                current_version: current_version.to_string(),
+                url,
+                asset,
+                body: self.body,
+            }))
+        } else {
+            Ok(None)
+        }
     }
 }
 
@@ -152,3 +262,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod update_tests;
