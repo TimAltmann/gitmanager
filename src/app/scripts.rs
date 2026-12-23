@@ -135,19 +135,18 @@ impl MyApp {
         if let Some(message) = &failure {
             append_tail(&mut run.output, message);
         }
-        self.scripts
-            .deck
-            .finish(id, failure.is_none(), job.target.is_some());
-        self.scripts.job = None;
-        let exit = std::mem::take(&mut self.scripts.exit);
+        let linked = job.target.is_some();
         #[cfg(windows)]
         if failure.is_some() && self.updates.cancel_for_script_error() {
+            // Während des Updates aufgelaufene Quit-Aktionen abfangen,
+            // solange das Skript noch als aktiv gilt.
+            self.poll_tray_service_actions(ctx);
             self.set_status(tr(lang, "script_update_cancelled"));
-            self.reveal_script(id);
-            self.show_main_window(ctx);
-            ctx.request_repaint();
-            return;
+            self.scripts.exit = Exit::Ask;
         }
+        self.scripts.deck.finish(id, failure.is_none(), linked);
+        self.scripts.job = None;
+        let exit = std::mem::take(&mut self.scripts.exit);
         if exit == Exit::AfterRun && failure.is_none() {
             self.should_quit = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -483,6 +482,38 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(5));
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_script_cancels_waiting_update_and_queued_tray_quit() {
+        let mut app = test_app();
+        let ctx = egui::Context::default();
+        app.script_action(Action::Save(card())).unwrap();
+        let id = app.config.scripts[0].id;
+        app.script_action(Action::Start(id)).unwrap();
+        let selected = app.scripts.pending.take().unwrap();
+        app.scripts.spawn(selected, &ctx, |_, _| Ok(3)).unwrap();
+        let (go, wait) = mpsc::channel();
+        app.updates.wait_for_restart_in_test(go);
+        let (tx, rx) = mpsc::channel();
+        app.tray_action_rx = Some(rx);
+        tx.send(crate::tray_service::TrayAction::Quit).unwrap();
+        app.window_visible = false;
+
+        settle(&mut app, &ctx);
+        assert_eq!(wait.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        assert!(!app.updates.installing());
+        app.poll_tray_service_actions(&ctx);
+        assert!(!app.should_quit);
+        assert!(app.window_visible);
+        assert_eq!(app.main_view, MainView::Scripts);
+        assert_eq!(app.scripts.deck.focus, Some(id));
+        assert_eq!(app.scripts.deck.last[&id].state, Status::Failed);
+        assert_eq!(
+            app.status_message,
+            Some(tr(app.config.language, "script_update_cancelled"))
+        );
     }
 
     #[test]

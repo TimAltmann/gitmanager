@@ -36,6 +36,11 @@ enum Download {
 }
 
 impl Updates {
+    #[cfg(all(test, windows))]
+    pub(super) fn wait_for_restart_in_test(&mut self, go: mpsc::Sender<()>) {
+        self.stage = Stage::Waiting(go);
+    }
+
     // Ein fehlgeschlagenes Skript darf seine einzige Diagnose nicht durch
     // einen bereits angeforderten Neustart verlieren.
     #[cfg(windows)]

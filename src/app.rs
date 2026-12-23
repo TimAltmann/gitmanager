@@ -2661,7 +2661,7 @@ impl MyApp {
                                     .truncate(),
                             );
                         }
-                    } else if self.main_view == MainView::Scripts {
+                    } else if self.main_view == MainView::Scripts && self.status_message.is_none() {
                         let text = tr_fmt(
                             lang,
                             "script_count",
@@ -2871,10 +2871,10 @@ impl eframe::App for MyApp {
             if self.tray_shared.is_some() {
                 // Dedicated tray service handles tray events efficiently in its own viewport
                 self.maybe_sync_tray_service();
+                self.show_tray_service_viewport(ctx);
                 if !self.updates.installing() {
                     self.poll_tray_service_actions(ctx);
                 }
-                self.show_tray_service_viewport(ctx);
             } else {
                 // Kein Tray-Service (Erstellung fehlgeschlagen): kein Popup.
                 // Früherer Fallback (tray_event_rx + show_tray_popup_viewport) gestrichen.
