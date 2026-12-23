@@ -1,0 +1,858 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GitManager · Drei Entwürfe für Skripte</title>
+<style>
+html {
+  color-scheme:light dark;
+  --page:light-dark(#eff3f6,#11151b);
+  --surface:light-dark(#fff,#212831);
+  --fg:light-dark(#172738,#f4f7fb);
+  --secondary:light-dark(#526579,#b3c2d2);
+  --rule:light-dark(#cbd4df,#414c59);
+  --accent-ink:light-dark(#125fac,#93c8ff);
+  --accent-bg:light-dark(#f6fbff,#1f354c);
+  --mark:light-dark(#b96b04,#ffcd69);
+  font:14px/1.45 "Segoe UI",Ubuntu,system-ui,sans-serif;
+  color:var(--fg);
+  background:var(--page);
+}
+body {margin:0}
+button,select,input {font:inherit;color:inherit}
+button,select {cursor:pointer}
+button:focus-visible,select:focus-visible,input:focus-visible {outline:3px solid var(--accent-ink);outline-offset:2px}
+main {max-width:1120px;padding:24px clamp(10px,3vw,34px);margin:auto}
+.mast,.tools,.demo,.variants button,#theme,.choose,#vote,.design-name {display:flex;align-items:center;gap:10px}
+.mast,.tools {justify-content:space-between;flex-wrap:wrap}
+h1 {margin:0;font-size:clamp(21px,2.4vw,27px);font-weight:620;letter-spacing:-.7px}
+h1 span {color:var(--secondary);font-weight:400}
+#theme,.choose {background:var(--surface);border:1px solid var(--rule);border-radius:8px;font-size:13px;font-weight:500;min-height:35px;padding:6px 12px}
+#theme:hover,.choose:hover {border-color:var(--accent-ink)}
+#theme svg,.choose svg,.star {width:17px;height:17px}
+.variants {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:17px 0 14px}
+.variants button {
+  font-size:15px;position:relative;text-align:left;background:var(--surface);border-radius:12px;
+  padding:15px 14px;gap:14px;border:1px solid var(--rule);line-height:1.35;
+}
+.variants button:hover {border-color:var(--accent-ink)}
+.variants button[aria-pressed=true] {
+  border-color:var(--accent-ink);box-shadow:inset 0 0 0 1px var(--accent-ink);background:var(--accent-bg)
+}
+.variants button[aria-pressed=true] .design-name {color:var(--accent-ink)}
+.design-name {font-weight:650;gap:7px}
+.variants .desc {display:block;font-size:12.5px;color:var(--secondary);margin-top:5px}
+.variants .wire {width:72px;flex-shrink:0;color:var(--secondary);fill:var(--surface);stroke:currentColor;stroke-width:1.4}
+.wire .blue {stroke:var(--accent-ink);fill:light-dark(#dceeff,#284d76)}
+.variants button[aria-pressed=true] .wire {color:var(--accent-ink)}
+.variants .star {display:none;color:var(--mark);fill:currentColor;flex-shrink:0}
+.variants .favorite .star {display:block}
+.tools {margin:0 0 14px;gap:10px;font-size:13px}
+.demo {gap:8px;color:var(--secondary);flex-wrap:wrap}
+.demo select {border:1px solid var(--rule);border-radius:7px;padding:6px 8px;background:var(--surface);color:var(--fg)}
+.choose[aria-pressed=true] {border-color:var(--mark)}
+.choose[aria-pressed=true] svg {color:var(--mark);fill:currentColor}
+#vote {flex-wrap:wrap;gap:9px;font-size:12.5px;color:var(--secondary)}
+#vote .choose {color:var(--fg)}
+.hint-row {color:var(--secondary);font-size:13px;margin:16px 2px}
+.hint-row b {color:var(--fg)}
+.gm {box-shadow:0 9px 28px light-dark(#273a5310,#0002)}
+@media(max-width:930px) {
+  .variants button {flex-direction:column;align-items:flex-start;padding:12px;gap:9px}
+  .variants .wire {width:59px}
+  .variants .star {position:absolute;top:10px;right:10px}
+  .variants {gap:8px}
+}
+@media(max-width:625px) {
+  main {padding:14px 9px}
+  .variants {gap:5px;margin:13px 0}
+  .variants button {align-items:center;padding:10px 4px;gap:6px;text-align:center;font-size:12px}
+  .variants .star {width:13px;height:13px;top:3px;right:3px}
+  .variants .desc {display:none}
+  .variants .wire {width:52px}
+  .design-name {display:block}
+  h1 span {display:none}
+  .tools {display:grid;grid-template-columns:1fr auto;font-size:12px}
+  #vote {display:contents}
+  #vote span:not(:empty) {grid-column:1/-1;grid-row:2}
+  .choose,#theme {font-size:12px;padding:6px 8px;gap:5px}
+  .demo select {padding:5px;width:104px}
+  .demo {gap:4px}
+  .demo .label {display:none}
+}
+@media(max-width:390px) {
+  .design-name b {display:block}
+  .variants button {font-size:11.5px}
+}
+@media (pointer:coarse) {#theme,.demo select,.choose {min-height:44px}}
+#gm-skripte .gm {
+  container-type:inline-size;
+  --paper:light-dark(#fff,#2c2d30);
+  --base:light-dark(#f2f3f5,#202124);
+  --control:light-dark(#e8eaed,#383a3f);
+  --line:light-dark(#d5d9de,#484c53);
+  --edge:light-dark(#bdc4cd,#646974);
+  --ink:light-dark(#20252d,#f2f3f5);
+  --sub:light-dark(#5c6470,#b8bec8);
+  --blue:light-dark(#145caa,#92c6ff);
+  --active:light-dark(#e7f2ff,#203d60);
+  --accent:light-dark(#2071ce,#77b7ff);
+  --primary:light-dark(#1464ba,#9bccff);
+  --inverse:light-dark(#fff,#0e2945);
+  --green:light-dark(#136e4d,#76d9b1);
+  --mint:light-dark(#e3f5ec,#1d4439);
+  --red:light-dark(#ae3534,#ffa8a4);
+  --blush:light-dark(#ffefee,#4f282a);
+  --amber:light-dark(#8a4a05,#ffd297);
+  --sand:light-dark(#fff4de,#453620);
+  --mono:ui-monospace,Consolas,"DejaVu Sans Mono",monospace;
+  background:var(--base);
+  color:var(--ink);
+  font:13px/1.45 "Segoe UI",Ubuntu,system-ui,sans-serif;
+  text-align:left;
+  border:1px solid var(--edge);
+  border-radius:11px;
+  overflow-wrap:anywhere;
+  isolation:isolate;
+}
+#gm-skripte .gm {
+  & * {box-sizing:border-box;min-width:0}
+  & [hidden] {display:none!important}
+  & h2,& h3,& p {margin:0;color:inherit;line-height:1.35;letter-spacing:normal}
+  & h2 {font-size:18px;font-weight:600}
+  & h3 {font-size:14px;font-weight:600}
+  & b {font-weight:600}
+  & small,.sub {color:var(--sub);font-size:12px}
+  & .row,& .cluster,& button {display:flex;align-items:center;gap:8px}
+  & .cluster {flex-wrap:wrap}
+  & .grow {flex:1}
+  & .end {margin-inline-start:auto}
+  & svg {display:block;width:16px;height:16px;flex-shrink:0}
+  & button,& select,& input {
+    font:inherit;line-height:1.35;color:inherit;background:var(--paper);
+    border:1px solid var(--edge);border-radius:6px;max-width:100%;
+  }
+  & input,& select {padding:8px 10px;width:100%;margin-top:5px;height:36px}
+  & button {justify-content:center;gap:6px;font-weight:500;min-height:30px;padding:5px 10px;cursor:pointer}
+  & button:disabled,& select:disabled,& input:disabled {opacity:.55;cursor:default}
+  & button:enabled:hover {background:var(--control);border-color:var(--edge)}
+  & .flat {border-color:transparent;background:transparent;color:var(--sub);font-size:12px;padding:4px 7px}
+  & .link {color:var(--blue)}
+  & .primary,& .danger {background:var(--primary);border-color:transparent;color:var(--inverse);padding:8px 15px}
+  & .danger {background:var(--red);color:light-dark(#fff,#350c0c)}
+  & .primary:enabled:hover {background:var(--blue);border-color:transparent}
+  & .danger:enabled:hover {background:color-mix(in srgb,var(--red),var(--ink) 15%)}
+  & .top {padding:11px 14px;gap:13px;border-bottom:1px solid var(--edge);flex-wrap:wrap}
+  & .brand {font-size:16px;letter-spacing:-.4px;font-weight:550;gap:7px}
+  & .brand svg {width:20px;height:20px;color:var(--blue)}
+  & .tabs {background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:3px;gap:2px;color:var(--sub);font-size:12px}
+  & .tabs>* {padding:4px 8px;line-height:18px;white-space:nowrap;min-height:26px;font-weight:400;border:0;background:transparent}
+  & .tabs button[aria-current="page"] {background:var(--active);color:var(--blue);font-weight:600}
+  & .counter {display:inline-block;background:var(--primary);color:var(--inverse);font-size:11px;line-height:16px;padding:0 6px;border-radius:9px}
+  & .sim {color:var(--sub);font-size:12px;gap:5px}
+  & .stage {display:flex;flex-direction:column;min-height:488px}
+  & .workspace {display:grid;grid-template-columns: minmax(238px,30%) minmax(0,1fr);gap:14px;padding:15px;flex:1}
+  & .sheet {border:1px solid var(--line);border-radius:9px;background:var(--paper)}
+  & .library {display:flex;flex-direction:column;padding:7px;gap:3px}
+  & .library h3 {padding:7px 7px 11px;border-bottom:1px solid var(--line);margin:0 2px}
+  & .category {display:block;font-weight:500;margin:10px 9px 3px}
+  & .entry {width:100%;justify-content:start;padding:10px 8px;gap:10px;border-color:transparent;background:transparent;text-align:left}
+  & .entry[aria-pressed=true] {border-color:var(--accent);background:var(--active)}
+  & .entry[aria-pressed=true] b {color:var(--blue)}
+  & .entry small {display:flex;align-items:center;gap:5px;margin-top:4px;font-size:11.5px;font-weight:400}
+  & .entry small svg,& .sim svg,& .notice svg,& .flat svg {width:14px;height:14px}
+  & .icon {display:grid;place-items:center;background:var(--control);color:var(--sub);border-radius:7px;width:32px;height:32px;flex-shrink:0}
+  & .icon svg {width:18px;height:18px}
+  & .restore {color:var(--blue);background:var(--active)}
+  & .entry[aria-pressed=true] .icon {background:var(--paper)}
+  & .grant {color:var(--green);background:var(--mint)}
+  & .add {margin-top:auto;border-top:1px solid var(--line);padding:7px 2px 0}
+  & .add button {width:100%;justify-content:flex-start;font-size:13px}
+  & .main {display:flex;flex-direction:column;gap:12px}
+  & .panel {padding:18px 20px;display:flex;flex-direction:column;gap:18px}
+  & .title {align-items:start;gap:6px}
+  & .meta {font-size:12px;color:var(--sub);gap:6px;margin-top:5px}
+  & .fields {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px}
+  & label {display:block;font-weight:500;font-size:13px}
+  & label input,& label select {font-weight:400}
+  & .source {display:flex;align-items:center;gap:9px;background:var(--base);border-radius:6px;padding:8px 10px;margin-top:5px;min-height:36px;font-weight:400}
+  & .source svg {color:var(--sub)}
+  & .path {font:12px/1.5 var(--mono);color:var(--sub);margin-top:5px}
+  & .notice {background:var(--sand);color:var(--amber);border-radius:7px;padding:11px 12px;gap:9px;font-size:12.5px;align-items:flex-start}
+  & .notice svg {height:18px;width:17px}
+  & .info {background:var(--active);color:var(--blue)}
+  & .muted {color:var(--sub)}
+  & .error,& .err {color:var(--red)}
+  & .ok {color:var(--green)}
+  & .run {color:var(--blue)}
+  & .status {font-size:12.5px;gap:5px;font-weight:500}
+  & .result {padding:14px 19px;display:flex;flex-direction:column;gap:10px}
+  & .divider {height:1px;background:var(--line)}
+  & .log {background:var(--base);font:12px/1.65 var(--mono);border-radius:6px;padding:9px 12px;color:var(--ink)}
+  & .log span {color:var(--sub);margin-inline-end:12px}
+  & .log .err {font-weight:600}
+  & .follow {background:var(--active);color:var(--blue);border-color:transparent;font-size:12px}
+  & .track {height:6px;border-radius:5px;background:var(--control);overflow:hidden}
+  & .track i {display:block;border-radius:inherit;background:var(--accent);height:100%;transition:width .25s ease}
+  & .spin {animation:gm-spin 1.15s linear infinite}
+  & .time {font-variant-numeric:tabular-nums}
+  & .foot {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;padding:6px 13px;border-top:1px solid var(--edge);color:var(--sub);gap:4px;font-size:12px;min-height:39px}
+  & .foot button {min-height:26px;padding:2px 4px;justify-content:start;text-align:left}
+  & .repo-tools {padding:11px 14px;flex-wrap:wrap}
+  & .search {padding:6px 10px;border-radius:6px;background:var(--paper);color:var(--sub);width:32%;min-width:140px;font-size:12px}
+  & .repo-list {padding:0 14px}
+  & .repo {margin:0 0 10px;padding:13px;display:grid;gap:7px}
+  & .repo .row {flex-wrap:wrap}
+  & .branch {background:var(--control);border-radius:5px;padding:3px 8px;font-size:12px}
+  & .repo .ok {width:fit-content;background:var(--mint);border-radius:10px;padding:2px 9px;font-size:11px}
+  & .overlay {display:grid;flex:1;position:relative;overflow:hidden}
+  & .overlay .repo-list {position:absolute;inset:0;pointer-events:none}
+  & .veil {background:light-dark(#121a2b36,#07090c88);display:grid;place-items:center;padding:12px;position:relative}
+  & .dialog {background:var(--paper);border:1px solid var(--edge);border-radius:10px;width:min(488px,100%);box-shadow:0 12px 30px light-dark(#19202e20,#0004);overflow:hidden}
+  & .dialog-bar {padding:9px 14px;background:var(--base);border-bottom:1px solid var(--line)}
+  & .dialog .panel {padding:13px 15px;gap:13px;border:0}
+  & .dialog .result {border:0;border-top:1px solid var(--line);border-radius:0;padding:10px 15px}
+  & .dialog .script-select {margin:0;font-weight:500;flex:1}
+  & .dialog .meta {margin-top:0}
+  & .dialog .notice {font-size:12px;padding:9px}
+  & .summary {display:grid;grid-template-columns:auto 1fr;gap:10px 16px}
+  & .summary span:nth-child(odd) {color:var(--sub)}
+  & .editor .fields {grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr))}
+  & .editor {gap:14px}
+  & .editor .binding {font:11.5px var(--mono);color:var(--sub)}
+  & .editor .check {display:flex;align-items:center;gap:8px;font-weight:400}
+  & .editor input[type=checkbox] {width:16px;height:16px;margin:0}
+  & .editor .param-row {flex-wrap:wrap;align-items:end;gap:8px}
+  & .param-row label {flex:1 1 105px}
+  & .param-row label:last-of-type {flex-basis:140px}
+  & .param-row button {margin-bottom:3px}
+  & .deck {padding:14px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;flex:1}
+  & .deck-bar {padding:11px 15px 0}
+  & .deck-bar b {font-weight:500;font-size:14px}
+  & .card {display:flex;flex-direction:column;gap:12px;padding:14px 16px;scroll-margin-block:15px}
+  & .card.focused {border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+  & .card .notice {padding:7px 9px;font-size:12px}
+  & .card .card-name {gap:10px;align-items:flex-start}
+  & .card .actions {margin-top:auto}
+  & .card .job-state {font-size:12px;font-weight:400;padding:1px 3px 1px 0;min-height:23px;background:transparent;border-color:transparent;text-align:left}
+  & .card .job-state:enabled:hover {text-decoration:underline}
+  & .card .job-state svg {width:14px;height:14px}
+  & .card[inert] {opacity:.55}
+  & .card .panel,& .card .result {border:0;padding:0;gap:12px}
+  & .card .result {border-top:1px solid var(--line);border-radius:0;padding-top:10px}
+  & .card .panel {flex:1}
+  & .deck:has(.result) {align-items:start}
+  & .manage {width:min(625px,100%);margin:0 auto}
+  & .deck .reviewing {border-color:var(--amber)}
+  & .cards-title {font-size:15px}
+  @container (max-width:810px) {
+    & .deck {padding:10px;gap:10px}
+    & .card {padding:12px}
+    & .card .edit-text {display:none}
+    & .card .actions {gap:5px}
+    & .card .actions button {padding-inline:7px}
+  }
+  @container (max-width:705px) {
+    & .deck {grid-template-columns:1fr}
+    & .card .actions .primary {flex:none}
+  }
+  @container (max-width:855px) {
+    & .tabs {font-size:11.5px}
+    & .tabs>* {padding-inline:6px}
+    & .top {padding-inline:10px;gap:8px}
+    & .workspace {padding:10px;gap:10px;grid-template-columns:222px minmax(0,1fr)}
+    & .panel,& .result {padding:14px;gap:13px}
+    & .entry {padding:9px 6px;gap:7px}
+    & .library {padding:5px}
+    & .entry .icon {width:26px;height:28px}
+    & .entry b {font-size:12.5px}
+    & .repo-tools .extra {display:none}
+  }
+  @container (min-width:666px) and (max-width:716px) {
+    & .tabs .extra {display:none}
+  }
+  @container (max-width:665px) {
+    & .top {padding:10px;gap:8px}
+    & .tabs {width:100%;order:3}
+    & .tabs .extra {display:block}
+    & .tabs>* {padding-inline:6px}
+    & .workspace {grid-template-columns:1fr;padding:8px}
+    & .library {display:grid;grid-template-columns:1fr 1fr;gap:3px}
+    & .library h3,& .category {display:none}
+    & .add {grid-column:1/-1;padding-top:2px}
+    & .main {gap:8px}
+    & .panel,& .result {padding:13px}
+    & .stage {min-height:615px}
+    & .repo-tools {padding:9px}
+    & .repo-tools .extra {display:none}
+    & .search {flex:1}
+    & .foot {padding:5px 10px}
+  }
+  @container (max-width:500px) {
+    & .tabs .extra,& .extra,& .repo-tools .search svg,& .entry .icon,& .foot .hint {display:none}
+    & .stage {min-height:685px}
+    & .fields {grid-template-columns:1fr}
+    & .entry {height:100%;align-items:start;justify-content:flex-start}
+    & .entry small {font-size:11px}
+    & .entry small svg {width:12px}
+    & .panel,& .result {padding:12px;gap:12px}
+    & h2 {font-size:16px}
+    & .title {flex-wrap:wrap}
+    & .title .flat {padding:4px}
+    & .actions {align-items:stretch}
+    & .actions .primary,& .actions .danger {flex:1;padding:8px}
+    & .actions .flat {padding-inline:2px}
+    & .veil {padding:7px}
+    & .dialog .panel {padding:12px}
+    & .dialog .script-select {width:0}
+    & .dialog .edit-text {display:none}
+    & .repo-tools {gap:5px}
+    & .search {font-size:11px}
+  }
+  @container (max-width:345px) {
+    & .actions .primary,& .actions .danger {flex-basis:100%}
+  }
+  @media(pointer:coarse) {
+    & button,& .tabs button,& .foot button,& input,& select {min-height:44px}
+    & input,& select {font-size:16px}
+  }
+}
+@keyframes gm-spin {to {transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce) {#gm-skripte .gm .spin {animation:none}}
+</style>
+</head>
+<body>
+<main>
+  <header class="mast">
+    <h1>Skripte in GitManager <span>· Entwürfe</span></h1>
+    <button id="theme" type="button" aria-label="Farbschema umschalten"></button>
+  </header>
+  <nav class="variants" aria-label="Ansicht vergleichen">
+    <button type="button" data-id="A" aria-controls="a" aria-pressed="false">
+      <svg class="wire" viewBox="0 0 76 52" aria-hidden="true">
+        <rect x="1" y="1" width="74" height="50" rx="5"/><path d="M1 11h74M26 11v40M6 27h14M6 34h14M6 41h14M32 18h28M32 24h17"/>
+        <rect class="blue" x="5" y="16" width="17" height="6" rx="2"/><rect class="blue" x="51" y="39" width="18" height="6" rx="2"/>
+      </svg>
+      <span><span class="design-name"><b>A</b> Eigener Reiter</span><span class="desc">Liste links, Parameter und Ausgabe rechts.</span></span>
+    </button>
+    <button type="button" data-id="B" aria-controls="b" aria-pressed="false">
+      <svg class="wire" viewBox="0 0 76 52" aria-hidden="true">
+        <rect x="1" y="1" width="74" height="50" rx="5"/><path d="M1 11h74M5 18h66M5 26h66M5 34h66M5 42h66"/>
+        <rect class="blue" x="16" y="13" width="44" height="31" rx="4"/><path d="M21 20h27M21 26h17M21 32h20"/><rect x="44" y="35" width="11" height="4" rx="1"/>
+      </svg>
+      <span><span class="design-name"><b>B</b> Schnellstart</span><span class="desc">Kurzer Dialog direkt über der Repo-Liste.</span></span>
+    </button>
+    <button type="button" data-id="C" aria-controls="c" aria-pressed="true">
+      <svg class="wire" viewBox="0 0 76 52" aria-hidden="true">
+        <rect x="1" y="1" width="74" height="50" rx="5"/><path d="M1 11h74"/>
+        <rect class="blue" x="6" y="16" width="29" height="13" rx="2"/><rect x="41" y="16" width="29" height="13" rx="2"/>
+        <rect x="6" y="33" width="29" height="13" rx="2"/><rect x="41" y="33" width="29" height="13" rx="2"/>
+        <path d="M10 21h12m23 0h12M10 38h12m23 0h12"/>
+      </svg>
+      <span><span class="design-name"><b>C</b> Skriptkarten</span><span class="desc">Alle Skripte mit ihren Eingabefeldern auf einen Blick.</span></span>
+    </button>
+  </nav>
+  <div class="tools">
+    <label class="demo"><span class="label">Nächster Testlauf</span>
+      <select id="outcome" aria-label="Ergebnis beim nächsten Testlauf">
+        <option value="success">Erfolg</option><option value="error">Fehler</option>
+      </select>
+    </label>
+    <div id="vote"><span role="status" id="choice"></span><button type="button" class="choose" id="choose"></button></div>
+  </div>
+  <div id="gm-skripte">
+    <section id="a" class="gm" aria-label="A · Eigener Reiter" hidden></section>
+    <section id="b" class="gm quick" aria-label="B · Schnellstart" hidden></section>
+    <section id="c" class="gm cards" aria-label="C · Skriptkarten"></section>
+  </div>
+  <p class="hint-row"><b>Zum Ausprobieren</b> · Wähle <b>Shop_Test</b>, bestätige die Wiederherstellung und gehe danach zu <b>Rechte vergeben</b>. Die Simulation läuft ohne Datenbankzugriff.</p>
+  <noscript>Für die interaktiven Entwürfe bitte JavaScript im Browser aktivieren.</noscript>
+</main>
+<script>
+(() => {
+  const root = document.getElementById("gm-skripte");
+  const paths = {
+    star:"m12 2 3.1 6.4 7 1-5.1 5 1.2 7L12 18l-6.2 3.4 1.2-7-5.1-5 7-1Z",
+    moon:"M21 13A9 9 0 0 1 11 3a9 9 0 1 0 10 10Z",
+    sun:"M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0Zm-5-10v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5",
+    branch:"M5 3v12m0 0a3 3 0 1 0 0 6 3 3 0 1 0 0-6Zm3 3c8 0 11-2 11-9m0 0a3 3 0 1 0 0-6 3 3 0 1 0 0 6Z",
+    db:"M4 5a8 3 0 1 0 16 0 8 3 0 1 0-16 0Zm0 0v14a8 3 0 0 0 16 0V5M4 12a8 3 0 0 0 16 0",
+    key:"M14 13a6 6 0 1 0-3-3L3 18v4h5v-3h3v-3Zm3-6h.01",
+    terminal:"M4 5l7 7-7 7m9 0h7",
+    file:"M14 3H5v18h14V8l-5-5Zm0 0v6h5M9 13h6m-6 4h6",
+    folder:"M3 19V5h7l2 3h9v11Z",
+    play:"M6 4v16l13-8Z",
+    warn:"M12 3 2 21h20L12 3ZM12 10v4m0 3v.2",
+    ok:"M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Zm-13 0 3 3 5-6",
+    err:"M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Zm-12-3 6 6m0-6-6 6",
+    run:"M21 12a9 9 0 1 1-9-9m4 1 1 .5m2.5 2 .8 1.4",
+    clock:"M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM12 7v5l3 2",
+    edit:"M4 16 16 4l4 4L8 20l-5 1 1-5Zm9-9 4 4",
+    down:"M6 9l6 6 6-6",up:"M6 15l6-6 6 6",
+    next:"M4 12h16m-7-7 7 7-7 7",
+    reset:"M4 5v6h6M4 11a8 8 0 1 1 2 7",
+    plus:"M12 5v14M5 12h14",close:"M6 6l12 12M6 18 18 6",
+    search:"M17 10a7 7 0 1 0-14 0 7 7 0 0 0 14 0ZM15 15l6 6",
+    flask:"M9 3h6m-5 0v7L4 20a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1L14 10V3M8 14h8",
+    lock:"M5 10h14v11H5ZM8 10V7a4 4 0 0 1 8 0v3M12 15v2",
+    dots:"M5 12h.2M12 12h.2M19 12h.2"
+  };
+  const icon = (key,cls="") => `<svg aria-hidden="true" class="${key==="run"?"spin":cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${paths[key]}"/></svg>`;
+  const esc = text => String(text).replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;").replaceAll('"',"&quot;");
+  const btn = (action,content,style="",disabled=false) =>
+    `<button type="button" class="${style}" data-action="${action}" ${disabled?"disabled":""}>${content}</button>`;
+  const choose = (key,values,v,aria="",cls="",disabled=false) =>
+    `<select data-key="${key}" aria-label="${esc(aria)}" class="${cls}" ${disabled?"disabled":""}>
+      ${values.map(value=>`<option ${value===v?"selected":""}>${esc(value)}</option>`).join("")}</select>`;
+  const entryField = (id,name,value,disabled=false) =>
+    `<label>${esc(name)}<input data-key="${id}" autocomplete="off" maxlength="80" value="${esc(value)}" ${disabled?"disabled":""}></label>`;
+  const format = seconds => `${String(Math.floor(seconds/60)).padStart(2,"0")}:${String(seconds%60).padStart(2,"0")}`;
+  const titles = {ok:"Erfolgreich",err:"Fehlgeschlagen",run:"Läuft"};
+  const shop = ["Shop_Dev","Shop_Test"], archive = ["Archiv_Dev","Archiv_Test"];
+  const users = ["alex","kim","sam"];
+  const samples = [
+    {name:"Shop wiederherstellen",kind:"restore",symbol:"db",file:"Restore.ps1",source:"Shop.bak",targets:shop,db:shop[0]},
+    {name:"Archiv wiederherstellen",kind:"restore",symbol:"db",file:"Restore.ps1",source:"Archiv.bak",targets:archive,db:archive[0]},
+    {name:"Rechte vergeben",kind:"grant",symbol:"key",file:"GrantAccess.ps1",targets:[...shop,...archive],db:shop[0],user:users[0]},
+    {name:"Bericht erstellen",kind:"tool",symbol:"file",file:"Report.ps1",params:[
+      {label:"Zeitraum",value:"Diese Woche",choices:"Heute, Diese Woche, Letzte Woche"},
+      {label:"Format",value:"PDF",choices:"PDF, CSV"}
+    ]}
+  ];
+  const initial = [
+    {state:"ok",time:"09:14",duration:"02:36",target:"Shop_Dev",lines:["Sicherung geprüft","Shop_Dev wiederhergestellt","Mehrbenutzerbetrieb aktiv"]},
+    {state:"err",time:"08:52",duration:"00:03",target:"Archiv_Test",lines:["Quelle geprüft","Archiv.bak nicht gefunden. Pfad prüfen."]},
+    {state:"ok",time:"09:17",duration:"00:04",target:"Shop_Dev · alex",lines:["Benutzer alex geprüft","Rechte für Shop_Dev vergeben"]},
+    null
+  ];
+  const views = [...root.querySelectorAll(".gm")];
+  const nav=[...document.querySelectorAll(".variants button")];
+  const favorite=document.getElementById("choose");
+  const choice=document.getElementById("choice");
+  const theme=document.getElementById("theme");
+  const outcome=document.getElementById("outcome");
+  let dark=matchMedia("(prefers-color-scheme: dark)").matches;
+  function applyTheme(){
+    document.documentElement.style.colorScheme=dark?"dark":"light";
+    theme.innerHTML=dark?icon("sun")+"Hell":icon("moon")+"Dunkel";
+  }
+  theme.onclick=()=>{dark=!dark;applyTheme()};
+  applyTheme();
+  const defaultView=nav.findIndex(node=>node.getAttribute("aria-pressed")==="true");
+  let showing=defaultView, pick=null;
+  const prefKey="gitmanager.scriptMockup.favorite";
+  try {
+    const stored=localStorage.getItem(prefKey);
+    if(nav.some(node=>node.dataset.id===stored)) pick=stored;
+  } catch {} // Private Fenster können die Speicherung lokaler Dateien blockieren.
+  function compare(index){
+    showing=index;
+    nav.forEach((node,i)=>{
+      node.setAttribute("aria-pressed",i===index);
+      node.classList.toggle("favorite",node.dataset.id===pick);
+      views[i].hidden=i!==index;
+    });
+    const letter=nav[index].dataset.id;
+    favorite.setAttribute("aria-pressed",pick===letter);
+    favorite.innerHTML=icon("star")+(letter===pick?letter+" ist mein Favorit":letter+" als Favorit wählen");
+    choice.textContent=pick?"Favorit "+pick+" ist lokal markiert.":"";
+  }
+  nav.forEach((node,i)=>{
+    node.querySelector(".design-name").insertAdjacentHTML("beforeend",icon("star","star"));
+    node.addEventListener("click",()=>compare(i));
+  });
+  favorite.onclick=()=>{
+    const id=nav[showing].dataset.id;
+    pick=pick===id?null:id;
+    try { if(pick) localStorage.setItem(prefKey,pick); else localStorage.removeItem(prefKey) } catch {}
+    compare(showing);
+  };
+  compare(pick?nav.findIndex(node=>node.dataset.id===pick):defaultView);
+
+  views.forEach((app,index) => {
+    const quick=index===1, cards=index===2;
+    const items = samples.map(item=>({...item}));
+    const last = structuredClone(initial);
+    const values=structuredClone(items);
+    let current=0;
+    let form=structuredClone(items[current]), scene="form", output=false, open=true;
+    let expanded=null;
+    let active=null, latest=null, draft=null, fromRestore=false;
+    const task = () => items[current];
+    const options = p => p.choices.split(",").map(value=>value.trim()).filter(Boolean);
+    const paramKey = i => i===0?"value":"value"+i;
+    const currentJob = () => active!==null && current===active;
+    function switchItem(id) {
+      current=id;
+      form=cards?values[id]:structuredClone(currentJob()?last[id].args:items[id]);
+      fromRestore=false;
+      output=false;
+      expanded=null;
+      scene="form";
+      open=true;
+    }
+    if(cards) switchItem(0);
+    function tabs(){
+      return `<header class="row top">
+        <div class="row brand">${icon("branch")}GitManager</div>
+        <div class="row tabs">
+          <button type="button" data-action="repos" ${quick||!open?'aria-current="page"':""}>Repositories <span class="extra">4</span></button>
+          <span class="extra">Merge Requests　<b class="counter">2</b></span>
+          <span class="extra">AI Sessions</span><span class="extra">Arbeitswoche</span>
+          ${quick?"":`<button type="button" data-action="show" ${open?'aria-current="page"':""}>Skripte ${active===null?"":'<span class="counter">1</span>'}</button>`}
+        </div>
+        <span class="row sim end">${icon("flask")}Simulation</span>
+      </header>`;
+    }
+    function library(){
+      return `<aside class="library sheet"><h3 class="row">Lokale Skripte <small class="end">${items.length}</small></h3>
+        ${items.map((s,i)=>{
+          const job=last[i];
+          return (i===0?'<small class="category">Datenbanken</small>':i===3?'<small class="category">Werkzeuge</small>':"")+
+            `<button type="button" class="entry" data-action="pick-${i}" aria-pressed="${i===current}">
+              <span class="icon ${s.kind}">${icon(s.symbol)}</span>
+              <span><b>${esc(s.name)}</b><small class="${job?.state||""}">${job?icon(job.state)+titles[job.state]+" · "+(job.state==="run"?job.duration:job.time):"Noch nie gestartet"}</small></span>
+            </button>`;
+        }).join("")}
+        <div class="add">${btn("add",icon("plus")+"Skript hinzufügen","flat link")}</div>
+      </aside>`;
+    }
+    function repoView(){
+      const repos=[["shop-backend","feature/checkout"],["web-frontend","main"],["inventory-api","develop"],["docs-site","main"]];
+      return `<div class="row repo-tools">
+        <div class="row search">${icon("search")}Repos durchsuchen …</div>
+        <span class="end"></span><span class="extra muted">Aufräumen …</span>
+        ${quick?btn("show",icon("terminal")+"Skripte …","link"):""}
+        <span class="extra row">${icon("plus")}Neuer Worktree</span>
+      </div>
+      <div class="${quick&&open?"overlay":""}">
+        <div class="repo-list" ${quick&&open?'aria-hidden="true"':""}>
+          ${repos.map(([name,branch])=>`<div class="repo sheet">
+            <div class="row"><b>${name}</b>${icon("branch")}<span class="branch">${branch}</span>
+            <span class="ok end">Keine Änderungen</span></div>
+            <small>Code / ${name}</small>
+            <div class="row muted">${icon("folder")}${icon("terminal")}<span class="end">${icon("dots")}</span></div></div>`).join("")}
+        </div>
+        ${quick&&open?`<div class="veil"><div class="dialog" role="dialog" aria-label="Schnellstart">
+          <div class="dialog-bar row">${icon("terminal")}<h3>Skripte</h3>
+          ${btn("add",icon("plus")+"Hinzufügen","flat end")}
+          <button class="flat" data-action="repos" aria-label="Schließen">${icon("close")}</button></div>
+          ${panel()}</div></div>`:""}
+      </div>`;
+    }
+    function header(){
+      const t=task();
+      const meta=`<div class="meta row">${icon("terminal")}PowerShell · ${esc(t.file.split(/[\\/]/).pop())}</div>`;
+      const edit=`<button type="button" class="flat end" aria-label="Bearbeiten" data-action="edit" ${currentJob()?"disabled":""}>${icon("edit")}<span class="edit-text">Bearbeiten</span></button>`;
+      return quick?
+        `<div class="row">${choose("script",items.map(s=>s.name),t.name,"Skript","script-select")}${edit}</div>`:
+        `<div class="row title"><div class="grow"><h2>${esc(t.name)}</h2>${meta}</div>${edit}</div>`;
+    }
+    function parameters(t=task(),formValue=form,locked=currentJob()){
+      const label=t.kind==="restore"?"Zieldatenbank":"Datenbank";
+      const field=()=>`<label>${label}${choose("db",t.targets,formValue.db,label,"",locked)}</label>`;
+      if(t.kind==="restore") return `<div class="fields">
+        <div><b>Sicherung</b><div class="source">${icon("file")}${esc(t.source)}</div></div>${field()}
+        </div>
+        <div class="row notice">${icon("warn")}<span>${cards?"Überschreibt":"Die Wiederherstellung trennt aktive Verbindungen und überschreibt"} <b>${esc(formValue.db)}</b> auf <b>SQL-DEV</b>.</span></div>`;
+      if(t.kind==="grant") return `<div class="fields">${field()}<label>Benutzer${choose("user",users,formValue.user,"Benutzer","",locked)}</label></div>
+        <div class="row notice info">${icon("key")}<span>${fromRestore?"Ziel aus der Wiederherstellung übernommen. ":""}<b>${esc(formValue.user)}</b> erhält Zugriff auf <b>${esc(formValue.db)}</b> auf SQL-DEV.</span></div>`;
+      return `<div class="fields">${formValue.params.map((p,i)=>options(p).length?
+        `<label>${esc(p.label)}${choose(paramKey(i),options(p),p.value,p.label,"",locked)}</label>`:
+        entryField(paramKey(i),p.label,p.value,locked)).join("")}</div>`;
+    }
+    function review(){
+      const t=task();
+      return `<div class="sheet panel">
+        <div><h2>${t.kind==="restore"?"Datenbank überschreiben?":"Start bestätigen"}</h2><div class="meta">${esc(t.name)}</div></div>
+        <div class="summary">
+          ${t.kind==="restore"?`<span>Sicherung</span><b>${esc(t.source)}</b>`:""}
+          ${form.db?`<span>Ziel</span><b>SQL-DEV / ${esc(form.db)}</b>`:""}
+          ${form.user?`<span>Benutzer</span><b>${esc(form.user)}</b>`:""}
+          ${form.params?form.params.map(p=>`<span>${esc(p.label)}</span><b>${esc(p.value)}</b>`).join(""):""}
+        </div>
+        ${t.kind==="restore"?`<div class="row notice">${icon("warn")}<span>Alle Verbindungen werden getrennt. Nicht gespeicherte Änderungen gehen verloren. Die Sicherung ersetzt den aktuellen Datenbestand.</span></div>`:""}
+        <div class="cluster actions">${btn("cancel","Zurück")}${btn("execute",t.kind==="restore"?"Überschreiben und starten":"Jetzt starten",t.kind==="restore"?"danger end":"primary end")}</div>
+      </div>`;
+    }
+    function editor(){
+      const d=draft, restore=d.kind==="restore";
+      const field = (label,binding,k,values) =>
+        `<label>${label} <span class="binding">${binding}</span>${choose(k,values,d[k],label+" als Standard")}</label>`;
+      return `<div class="sheet panel editor">
+        <h2>${scene==="add"?"Skript hinzufügen":"Skript bearbeiten"}</h2>
+        ${entryField("name","Anzeigename",d.name)}
+        ${entryField("file","Lokale PowerShell-Datei",d.file)}
+        <div class="divider"></div>
+        <h3>Standardwerte</h3>
+        ${d.params?`${d.params.map((p,i)=>`<div class="row param-row">
+          ${entryField("p-"+i+"-label","Parameter",p.label)}
+          ${entryField("p-"+i+"-value","Standardwert",p.value)}
+          ${entryField("p-"+i+"-choices","Auswahl (optional)",p.choices)}
+          <button type="button" class="flat" data-action="remove-${i}" aria-label="Parameter ${i+1} entfernen">${icon("close")}</button>
+        </div>`).join("")}
+        <small>Werte mit Komma trennen. Bei freier Eingabe bleibt die Auswahl leer.</small>
+        <div>${btn("parameter",icon("plus")+"Parameter hinzufügen","flat link")}</div>`:
+        `<div class="fields">
+          ${restore?entryField("source","Sicherung",d.source):""}
+          ${d.db?field("Datenbank","-Database","db",d.targets):""}
+          ${d.user?field("Benutzer","-User","user",users):""}
+        </div>`}
+        <label class="check"><input type="checkbox" data-key="confirm" ${restore||d.confirm?"checked":""} ${restore?"disabled":""}>Vor jedem Start bestätigen</label>
+        <small class="row">${icon("lock")}Simulation · Änderungen gelten bis zum Neuladen.</small>
+        <div class="error" role="alert" hidden></div>
+        <div class="cluster actions">${btn("cancel","Abbrechen")}${btn("save","Speichern","primary end")}</div>
+      </div>`;
+    }
+    function outputLines(job){
+      return job.lines.map((line,i)=>`<div class="${job.state==="err"&&i===job.lines.length-1?"err":""}"><span>${String(i+1).padStart(2,"0")}</span>${esc(line)}</div>`).join("");
+    }
+    function result(){
+      const job=last[current];
+      if(!job) return "";
+      const live=job.state==="run";
+      const failure=job.state==="err";
+      const share=task().kind==="restore" && job.state==="ok" && !job.outdated;
+      const log=output;
+      return `<div class="sheet result">
+        <div class="cluster">
+          <h3>${live?"Aktueller Lauf":"Letzter Lauf"}</h3>
+          <span class="row status ${job.state}">${icon(job.state)}${titles[job.state]}${live&&job.progress!=null?" · "+job.progress+" %":""}</span>
+          <span class="row sub time">${icon("clock")}${job.duration}</span>
+          ${btn("log","Ausgabe "+icon(log?"up":"down"),"flat end")}
+        </div>
+        ${live&&job.progress!=null?`<div role="progressbar" aria-label="Wiederherstellung" aria-valuenow="${job.progress}" class="track"><i style="width:${job.progress}%"></i></div>`:""}
+        <div class="cluster"><span class="sub">${job.time} Uhr · <b>${esc(job.target)}</b></span>
+          ${share?btn("follow","Weiter zu „"+esc(items[2].name)+"“ "+icon("next"),"follow end",active!==null):""}</div>
+        ${failure&&!log?`<div class="err">${esc(job.lines.at(-1))}</div>`:""}
+        ${log?`<div class="log">${outputLines(job)}</div>`:""}
+      </div>`;
+    }
+    function panel(){
+      if(scene==="edit"||scene==="add") return editor();
+      if(scene==="confirm") return review();
+      return `<div class="sheet panel">${header()}
+        ${parameters()}
+        ${actions(current,form)}
+        </div>${result()}`;
+    }
+    function actions(id,values){
+      const t=items[id], busy=active!==null;
+      const label=active===id?"Läuft …":busy&&!cards?"Anderes Skript läuft":t.kind==="restore"?"Wiederherstellen …":t.confirm?"Starten …":"Starten";
+      return `<div class="cluster actions">${btn("defaults",icon("reset")+"Standardwerte","flat",busy)}
+        ${btn("start",icon("play")+label,"primary end",busy||values.params?.some(p=>!p.value.trim()))}</div>`;
+    }
+    function deck(){
+      if(scene==="edit"||scene==="add") return `<div class="veil"><div class="manage">${editor()}</div></div>`;
+      return `<div class="row deck-bar"><b>Lokale Skripte</b><small>${items.length}</small>
+        ${btn("add",icon("plus")+"Skript hinzufügen","end",active!==null||scene==="confirm")}</div>
+        <div class="deck">${items.map((t,i)=>{
+          const job=last[i], detail=expanded===i, confirm=scene==="confirm";
+          if(current===i&&confirm) return `<article class="card sheet reviewing" data-slot="${i}">${review()}</article>`;
+          const highlight=active===i || (t.kind==="grant"&&fromRestore);
+          const status=job&&active!==i
+            ?btn("detail",icon(job.state)+titles[job.state]+" · "+job.time+icon(detail?"up":"down"),"job-state "+job.state,active!==null)
+            :`<small>${active===i?"Ausführung läuft …":"Noch nie gestartet"}</small>`;
+          return `<article class="card sheet ${highlight?"focused":""}" data-slot="${i}" aria-label="${esc(t.name)}" ${confirm?"inert":""}>
+            <div class="row card-name"><span class="icon ${t.kind}">${icon(t.symbol)}</span>
+              <div class="grow"><h3 class="cards-title">${esc(t.name)}</h3>${status}</div>
+              <button data-action="edit" aria-label="Bearbeiten" class="flat" ${active!==null?"disabled":""}>${icon("edit")}<span class="edit-text">Bearbeiten</span></button>
+            </div>
+            ${parameters(t,values[i],i===active)}
+            ${actions(i,values[i])}
+            ${detail&&current===i?result():""}
+          </article>`;
+        }).join("")}</div>`;
+    }
+    function footer(){
+      const job=last[latest];
+      const status=job?btn("recent",icon(job.state)+esc(items[latest].name)+" · "+titles[job.state]+" · "+job.duration+icon("next"),"flat "+job.state):
+        `<span class="row">${icon("lock")}Nur lokal · ${items.length} Skripte</span>`;
+      return `<div class="foot">${status}<span class="hint">Simulation · keine Ausführung</span></div>`;
+    }
+    const display=document.createElement("div");
+    const announcements=document.createElement("div");
+    announcements.setAttribute("role","status");
+    announcements.setAttribute("aria-live","polite");
+    announcements.style.cssText="position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden";
+    app.append(display,announcements);
+    function draw(){
+      const focus=app.contains(document.activeElement)?document.activeElement.dataset:null;
+      const slot=document.activeElement?.closest("[data-slot]")?.dataset.slot;
+      const center=quick||!open?repoView():cards?deck():`<div class="workspace">${library()}<div class="main">${panel()}</div></div>`;
+      display.innerHTML=tabs()+`<div class="stage">${center}</div>`+footer();
+      const which=focus?.action==="follow"||focus?.action==="recent"||slot===undefined?current:slot;
+      const scope=app.querySelector('[data-slot="'+which+'"]')||app;
+      if(focus?.key) scope.querySelector('[data-key="'+focus.key+'"]')?.focus({preventScroll:true});
+      else if(focus?.action) {
+        const returnTo={start:"cancel",edit:"cancel",add:"cancel",cancel:"start",save:"edit",follow:"start",execute:"log",show:"start"};
+        const key=returnTo[focus.action]||focus.action;
+        scope.querySelector('[data-action="'+key+'"]')?.focus({preventScroll:true});
+      }
+    }
+    function start(){
+      if(active!==null) return;
+      const id=current,t={...form},restore=t.kind==="restore";
+      const target=t.user?t.db+" · "+t.user:t.db||t.params.map(p=>p.value).join(" · ")||"Ohne Parameter";
+      const fail=outcome.value==="error";
+      const job={
+        state:"run",time:new Date().toLocaleTimeString("de-DE",{hour:"2-digit",minute:"2-digit"}),
+        duration:"00:00",args:t,target,progress:restore?0:null,
+        lines:[restore?"Sicherung wird geprüft":t.user?"Benutzer wird geprüft":"Skript gestartet"]
+      };
+      last[id]=job;
+      active=latest=id;
+      expanded=id;
+      scene="form";
+      output=true;
+      announcements.textContent=t.name+" läuft";
+      const began=Date.now();
+      const timer=setInterval(()=>{
+        const elapsed=Date.now()-began;
+        const pct=Math.min(100,Math.floor(elapsed/(restore?6000:3000)*20)*5);
+        job.duration=format(Math.floor(elapsed/1000));
+        if(job.progress!=null) job.progress=pct;
+        if(pct>=20&&job.lines.length===1) job.lines.push(restore?"Ziel geprüft · "+target:target);
+        if(restore&&pct>=40&&job.lines.length===2) job.lines.push("Daten werden wiederhergestellt");
+        if(pct>=100 || (fail&&pct>=30)){
+          clearInterval(timer);
+          job.state=fail?"err":"ok";
+          if(fail) job.lines.push(restore?"Sicherung nicht lesbar. Zugriff prüfen.":"Zugriff verweigert.");
+          else if(restore) job.lines.push("Mehrbenutzerbetrieb aktiv","Wiederherstellung abgeschlossen");
+          else job.lines.push(t.user?"Zugriff erteilt":"Skript abgeschlossen");
+          announcements.textContent=t.name+" · "+titles[job.state];
+          values[id]=structuredClone(items[id]);
+          if(current===id) {form=values[id];fromRestore=false}
+          active=null;
+          draw();
+          return;
+        }
+        // Nur den Laufstatus erneuern. Eingaben und Fokus bleiben erhalten.
+        const timerText=node=>{if(node) node.lastChild.textContent="Läuft · "+job.duration};
+        timerText(app.querySelector('[data-action="pick-'+id+'"] small'));
+        const recent=app.querySelector('[data-action="recent"]');
+        if(recent) recent.childNodes[1].textContent=t.name+" · Läuft · "+job.duration;
+        if(currentJob()&&scene==="form"&&open){
+          const track=app.querySelector(".track");
+          if(track){
+            track.setAttribute("aria-valuenow",pct);
+            track.firstChild.style.width=pct+"%";
+            app.querySelector(".status").lastChild.textContent="Läuft · "+pct+" %";
+          }
+          app.querySelector(".time").lastChild.textContent=job.duration;
+          const log=app.querySelector(".log");
+          if(log&&log.childElementCount!==job.lines.length)log.innerHTML=outputLines(job);
+        }
+      },300);
+    }
+    function changeDraft(field){
+      const key=field.dataset.key;
+      if(key.startsWith("p-")){
+        const [,i,attr]=key.split("-");
+        draft.params[i][attr]=field.value;
+      } else draft[key]=field.type==="checkbox"?field.checked:field.value;
+    }
+    function save(){
+      app.querySelectorAll(".editor input, .editor select").forEach(changeDraft);
+      draft.name=draft.name.trim();
+      draft.file=draft.file.trim();
+      const invalid=app.querySelector(".editor .error");
+      const at=scene==="add"?items.length:current;
+      if(draft.params?.some(p=>!p.label.trim() || !p.value.trim() ||
+          (options(p).length && !options(p).includes(p.value)))){
+        invalid.textContent="Jeder Parameter braucht einen Namen und einen gültigen Standardwert.";
+        invalid.hidden=false;
+        return;
+      }
+      if([draft.name,draft.file,draft.source?.trim()].includes("") ||
+         items.some((t,i)=>i!==at&&t.name===draft.name)){
+        invalid.textContent="Fülle alle Felder aus und wähle einen eindeutigen Namen.";
+        invalid.hidden=false;
+        return;
+      }
+      if(scene==="edit"){
+        // Ein früherer Erfolg gehört noch zur alten Konfiguration.
+        items.forEach((item,i)=>{
+          if(item.kind==="restore" && (at===i || draft.kind==="grant") && last[i]){
+            last[i].outdated=true;
+          }
+        });
+      }
+      items[at]=draft;
+      values[at]=structuredClone(draft);
+      draft=null;
+      switchItem(at);
+    }
+    app.addEventListener("input",e=>{
+      const key=e.target.dataset.key;
+      if(!key) return;
+      if(draft && (scene==="add"||scene==="edit")) {
+        changeDraft(e.target);
+        app.querySelector(".editor .error").hidden=true;
+      } else if(key.startsWith("value")){
+        const card=e.target.closest("[data-slot]");
+        const target=card?values[card.dataset.slot]:form;
+        target.params[Number(key.slice(5))].value=e.target.value;
+        (card||app).querySelector('[data-action="start"]').disabled=active!==null||target.params.some(p=>!p.value.trim());
+      }
+    });
+    app.addEventListener("change",e=>{
+      const key=e.target.dataset.key;
+      if(scene!=="form"||!key) return;
+      if(key==="script") switchItem(e.target.selectedIndex);
+      else if(key==="db"||key==="user") {
+        const card=e.target.closest("[data-slot]");
+        const target=card?values[card.dataset.slot]:form;
+        target[key]=e.target.value;
+        if(key==="db"&&target.kind==="grant") fromRestore=false;
+      } else return;
+      draw();
+    });
+    app.addEventListener("click",e=>{
+      const action=e.target.closest("button")?.dataset.action;
+      if(!action) return;
+      const card=e.target.closest("[data-slot]");
+      if(card&&current!==Number(card.dataset.slot)) switchItem(Number(card.dataset.slot));
+      if(action.startsWith("pick-")) switchItem(Number(action.slice(5)));
+      else if(action.startsWith("remove-")) draft.params.splice(Number(action.slice(7)),1);
+      else switch(action){
+        case "repos": open=false;scene="form";draft=null;break;
+        case "show": open=true;break;
+        case "log": output=!output;break;
+        case "detail": expanded=expanded===current?null:current;output=false;break;
+        case "defaults": values[current]=form=structuredClone(task());fromRestore=false;break;
+        case "recent": switchItem(latest);expanded=latest;output=true;break;
+        case "follow":{
+          const db=last[current].target;
+          switchItem(2);
+          form.db=db;
+          fromRestore=true;
+          break;
+        }
+        case "edit": scene="edit";draft=structuredClone(task());break;
+        case "parameter": draft.params.push({label:"",value:"",choices:""});break;
+        case "add":
+          if(scene==="add") return;
+          scene="add";
+          draft={name:"",kind:"tool",symbol:"terminal",file:"",params:[{label:"Umgebung",value:"Test",choices:""}],confirm:false};
+          break;
+        case "save": save();if(draft) return;break;
+        case "cancel": scene="form";draft=null;break;
+        case "start":
+          if(task().kind==="restore"||task().confirm) scene="confirm";
+          else start();
+          break;
+        case "execute": if(scene==="confirm") start();break;
+      }
+      draw();
+      if(cards&&["follow","recent","save"].includes(action)){
+        app.querySelector('[data-slot="'+current+'"]')?.scrollIntoView({block:"nearest"});
+      }
+    });
+    draw();
+  });
+})();
+</script>
+</body>
+</html>
