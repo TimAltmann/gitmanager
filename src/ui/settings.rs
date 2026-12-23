@@ -22,7 +22,31 @@ pub use merge_requests::{
     TokenEvent,
 };
 
-use crate::ui::icons::ICON_CROSS;
+use crate::ui::icons::{mr, ICON_CROSS};
+use crate::ui::widgets::icon_image;
+
+fn status_label(
+    ui: &mut egui::Ui,
+    icon: egui::ImageSource<'static>,
+    color: Color32,
+    text: RichText,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.;
+        ui.add(icon_image(icon, 13., color));
+        ui.add(egui::Label::new(text.color(color)).wrap());
+    });
+}
+
+fn setting_hint(ui: &mut egui::Ui, enabled: bool, text: String) {
+    let text = RichText::new(text).size(10.).italics();
+    let color = Color32::from_gray(120);
+    if enabled {
+        status_label(ui, mr::ICON_CHECK, color, text);
+    } else {
+        ui.label(text.color(color));
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
@@ -642,11 +666,11 @@ pub fn show_settings_window(
                     }
 
                     if let Some(err) = &state.error {
-                        ui.colored_label(Color32::from_rgb(200, 40, 40), format!("✗ {}", err));
+                        status_label(ui, mr::ICON_CROSS, Color32::from_rgb(200, 40, 40), RichText::new(err));
                         ui.add_space(4.0);
                     }
                     if let Some(msg) = &state.success {
-                        ui.colored_label(Color32::from_rgb(40, 140, 40), format!("✓ {}", msg));
+                        status_label(ui, mr::ICON_CHECK, Color32::from_rgb(40, 140, 40), RichText::new(msg));
                         ui.add_space(4.0);
                     }
 

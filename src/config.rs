@@ -9,7 +9,7 @@ use std::sync::Mutex;
 
 // --- Default helpers ---
 fn default_config_version() -> u32 {
-    16
+    17
 }
 fn default_sort_mode() -> RepoSortMode {
     RepoSortMode::LastUsed
@@ -814,6 +814,9 @@ pub struct AppConfig {
     #[serde(default = "default_config_version")]
     pub config_version: u32,
 
+    #[serde(default)]
+    pub scripts: Vec<crate::scripts::Script>,
+
     #[serde(default = "default_active_profile")]
     pub active_profile_id: String,
 
@@ -1210,6 +1213,7 @@ impl Default for AppConfig {
             roots,
             max_depth: 2,
             config_version: default_config_version(),
+            scripts: Vec::new(),
             active_profile_id: default_active_profile(),
             profiles: default_profiles(),
             agents: default_agents(),
@@ -1573,6 +1577,10 @@ impl AppConfig {
             }
             cfg.config_version = 16;
         }
+        // v17: lokale Skriptkarten, bei älteren Konfigurationen leer.
+        if cfg.config_version < 17 {
+            cfg.config_version = 17;
+        }
         // M5: auch laufende Configs clampen (JSON-Handedit mit 1000 o.ä.).
         // K1/K2/N2: alle numerischen Clamps gleich behandeln — bei tatsächlicher
         // Änderung einmalig speichern (statt drei Zwischen-Saves / stiller Clamps).
@@ -1594,11 +1602,13 @@ impl AppConfig {
         };
         // MR-Einstellungen normalisieren (Intervall, glab-Programm, Listen) — zählt mit.
         let mr_changed = cfg.merge_requests.normalize();
+        let scripts_changed = crate::scripts::normalize_ids(&mut cfg.scripts);
         let clamp_changed = clamped_fetch != cfg.auto_fetch_interval_min
             || clamped_branch != cfg.branch_display_limit
             || clamped_tray != cfg.tray_branch_limit
             || clamped_max != cfg.tray_icons.max_display
-            || mr_changed;
+            || mr_changed
+            || scripts_changed;
         cfg.auto_fetch_interval_min = clamped_fetch;
         cfg.branch_display_limit = clamped_branch;
         cfg.tray_branch_limit = clamped_tray;

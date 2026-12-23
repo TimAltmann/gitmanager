@@ -4,10 +4,11 @@ use super::SettingsState;
 use crate::config::{AppConfig, IdeConfig, LanguageProfile};
 use crate::i18n::tr;
 use crate::ui::icons::{
-    ide_icon_for, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_FOLDER, ICON_PLUS, ICON_TRASH,
-    ICON_WARNING,
+    ide_icon_for, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_FOLDER, ICON_PLUS, ICON_STAR_FILL,
+    ICON_TRASH, ICON_WARNING,
 };
 use crate::ui::theme::COLOR_MUTED;
+use crate::ui::widgets::icon_image;
 use egui::{Color32, RichText, Vec2};
 
 pub(super) fn show_profiles_tab(ui: &mut egui::Ui, state: &mut SettingsState) {
@@ -309,11 +310,9 @@ pub(super) fn show_profiles_tab(ui: &mut egui::Ui, state: &mut SettingsState) {
                             );
                             let is_default = Some(&ide.id) == profile.default_ide_id.as_ref();
                             if is_default {
-                                ui.label(
-                                    RichText::new("★ Default")
-                                        .size(10.0)
-                                        .color(Color32::from_rgb(60, 120, 220)),
-                                );
+                                let color = Color32::from_rgb(60, 120, 220);
+                                ui.add(icon_image(ICON_STAR_FILL, 11.0, color));
+                                ui.label(RichText::new("Default").size(10.0).color(color));
                             } else if ui.small_button("Als Default").clicked() {
                                 profile.default_ide_id = Some(ide.id.clone());
                             }

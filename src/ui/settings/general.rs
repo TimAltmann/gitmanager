@@ -247,16 +247,12 @@ pub(super) fn show_general_tab(
         {
             state.draft.check_for_updates = check_updates;
         }
-        ui.label(
-            RichText::new(if check_updates {
-                tr(lang, "tray_update_hint_on")
-            } else {
-                tr(lang, "tray_update_hint_off")
-            })
-            .size(10.0)
-            .color(Color32::from_rgb(120, 120, 120))
-            .italics(),
-        );
+        let hint = if check_updates {
+            "tray_update_hint_on"
+        } else {
+            "tray_update_hint_off"
+        };
+        super::setting_hint(ui, check_updates, tr(lang, hint));
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(

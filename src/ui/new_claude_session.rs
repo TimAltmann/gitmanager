@@ -4,6 +4,8 @@
 use crate::claude_new::{target_matches_search, NewSessionTarget};
 use crate::claude_sessions::Provider;
 use crate::i18n::{tr, tr_fmt, Language};
+use crate::ui::icons::mr::ICON_BRANCH;
+use crate::ui::widgets::icon_image;
 use egui::{Color32, Key, RichText, Ui};
 use std::path::PathBuf;
 
@@ -192,11 +194,10 @@ fn target_row(ui: &mut Ui, t: &NewSessionTarget, selected: bool, lang: Language)
                     _ => {}
                 }
                 if let Some(branch) = &t.branch {
-                    ui.label(
-                        RichText::new(format!("⎇ {branch}"))
-                            .size(11.0)
-                            .color(visuals.hyperlink_color),
-                    );
+                    let color = visuals.hyperlink_color;
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    ui.add(icon_image(ICON_BRANCH, 12.0, color).alt_text("Branch"));
+                    ui.label(RichText::new(branch).size(11.0).color(color));
                 }
             });
             ui.label(

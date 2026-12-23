@@ -22,7 +22,9 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 
+use crate::ui::icons::mr::{ICON_CHECK, ICON_CROSS};
 use crate::ui::theme::{COLOR_CLEAN as GREEN, COLOR_ERROR as RED, COLOR_WARN as ORANGE};
+use crate::ui::widgets::icon_image;
 
 /// Offener Dialog und Kanal für die Ergebnisse der Worker.
 pub(super) struct CleanupUi {
@@ -748,13 +750,17 @@ fn show_results(ui: &mut egui::Ui, lang: crate::i18n::Language, results: &[Clean
         .show(ui, |ui| {
             for r in results {
                 let (icon, color, text) = match &r.outcome {
-                    CleanupOutcome::Ok => ("✓", GREEN, tr(lang, "cleanup_ok")),
-                    CleanupOutcome::Changed => ("✗", ORANGE, tr(lang, "cleanup_changed")),
-                    CleanupOutcome::BranchKept => ("✓", ORANGE, tr(lang, "cleanup_branch_kept")),
-                    CleanupOutcome::Failed(e) => ("✗", RED, tr_fmt(lang, "cleanup_failed", &[e])),
+                    CleanupOutcome::Ok => (ICON_CHECK, GREEN, tr(lang, "cleanup_ok")),
+                    CleanupOutcome::Changed => (ICON_CROSS, ORANGE, tr(lang, "cleanup_changed")),
+                    CleanupOutcome::BranchKept => {
+                        (ICON_CHECK, ORANGE, tr(lang, "cleanup_branch_kept"))
+                    }
+                    CleanupOutcome::Failed(e) => {
+                        (ICON_CROSS, RED, tr_fmt(lang, "cleanup_failed", &[e]))
+                    }
                 };
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(icon).color(color).strong());
+                    ui.add(icon_image(icon, 14.0, color));
                     ui.label(&r.label);
                     ui.label(RichText::new(text).color(color).size(11.0));
                 });

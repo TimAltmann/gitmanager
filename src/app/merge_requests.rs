@@ -669,7 +669,7 @@ impl MyApp {
         }
     }
 
-    /// Umschalter der vier Hauptansichten in der Top-Leiste.
+    /// Umschalter der Hauptansichten in der Top-Leiste.
     pub(super) fn view_switcher(&mut self, ui: &mut Ui) {
         let lang = self.config.language;
         let p = mr_palette(&self.config.theme, ui.visuals());
@@ -787,6 +787,13 @@ impl MyApp {
                     .clicked()
                 {
                     clicked = Some(MainView::WorkWeek);
+                }
+                let scripts = Atoms::new(RichText::new(tr(lang, "view_scripts")).size(12.0));
+                if ui
+                    .add(segment(self.main_view == MainView::Scripts, scripts))
+                    .clicked()
+                {
+                    clicked = Some(MainView::Scripts);
                 }
             });
         if let Some(view) = clicked {
@@ -2337,7 +2344,7 @@ pub(super) mod tests {
     /// Mindestfenster (920 px, nur Icons, ohne Beschriftungen), ab
     /// `TOP_BAR_CAPTIONS_WIDTH` mit Beschriftungen, 1080/1200 px und ab
     /// `TOP_BAR_COMPACT_WIDTH` (Standardfenster) mit Button-Texten, immer
-    /// mit den vier Ansichten. Zeile 1 bleibt ohne Überlappungen im Fenster.
+    /// mit den fünf Ansichten. Zeile 1 bleibt ohne Überlappungen im Fenster.
     #[test]
     fn top_bar_fits_at_min_width() {
         for width in [920.0, TOP_BAR_CAPTIONS_WIDTH, 1080.0, TOP_BAR_COMPACT_WIDTH] {
@@ -2347,6 +2354,7 @@ pub(super) mod tests {
                     MainView::MergeRequests,
                     MainView::ClaudeSessions,
                     MainView::WorkWeek,
+                    MainView::Scripts,
                 ] {
                     let case = format!("{width} {lang:?} {view:?}");
                     let mut app = test_app();
@@ -2378,6 +2386,11 @@ pub(super) mod tests {
                         .collect();
                     app.last_window_size = [width, 680.0];
                     let row = assert_top_bar_row_fits(&mut app, width, &case);
+                    assert!(
+                        row.iter()
+                            .any(|name| name.contains(&tr(lang, "view_scripts"))),
+                        "{row:?}"
+                    );
                     let caption = tr(lang, "profile_label");
                     assert_eq!(
                         row.contains(&caption),
@@ -2387,6 +2400,16 @@ pub(super) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn top_bar_fits_with_one_long_agent_name() {
+        let mut app = test_app();
+        app.config.language = Language::De;
+        app.config.agents.truncate(1);
+        app.config.agents[0].display_name = "Long agent display name ".repeat(6);
+        app.last_window_size = [920., 680.];
+        assert_top_bar_row_fits(&mut app, 920., "single agent");
     }
 
     /// Prüft Zeile 1 und liefert die Namen ihrer Bedienelemente.

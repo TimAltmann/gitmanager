@@ -3,11 +3,12 @@ use crate::git::RepoInfo;
 use crate::i18n::{tr, tr_fmt, Language};
 use crate::ui::theme::mr_palette;
 use crate::ui::theme::COLOR_MUTED;
+use crate::ui::widgets::icon_image;
 use egui::{Color32, RichText, Vec2, WidgetAtomResponse};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use crate::ui::icons::mr::ICON_PULL_REQUEST;
+use crate::ui::icons::mr::{ICON_PULL_REQUEST, ICON_WARNING};
 use crate::ui::icons::{
     agent_image, ide_image, ICON_CROSS, ICON_FOLDER, ICON_GEAR, ICON_REFRESH, ICON_TERMINAL,
 };
@@ -491,10 +492,10 @@ pub fn show_tray_popup_ui(
                 // N5: Theme-Farben statt hardcoded Creme/Braun (Dark-Mode!).
                 // (warn_bg_color existiert in egui 0.36 nicht — faint_bg
                 // als neutraler Badge-Grund mit Warn-Textfarbe.)
-                let banner = egui::Button::new(
-                    RichText::new(format!("⚠ {text}"))
-                        .size(11.0)
-                        .color(ui.visuals().warn_fg_color),
+                let color = ui.visuals().warn_fg_color;
+                let banner = egui::Button::image_and_text(
+                    icon_image(ICON_WARNING, 13.0, color),
+                    RichText::new(text).size(11.0).color(color),
                 )
                 .fill(ui.visuals().faint_bg_color);
                 if ui

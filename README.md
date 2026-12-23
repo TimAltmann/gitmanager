@@ -56,7 +56,7 @@ Preview a conversation, expand a ticket and find the **Resume** button for the s
 2. Download `gitmanager-v<version>-windows-gnu.exe` from the release assets.
 3. Double-click to run — portable, no installer, no admin rights.
 
-On Windows x64, choose **Update now** when prompted, or use **Settings → General → Check for updates now**. Turning off startup checks still allows manual checks. GitManager downloads the stable release from GitHub, checks its size and SHA-256 digest, waits for Git and build jobs, and restarts at the same path. You can cancel before installation begins. Save any pending settings changes first.
+On Windows x64, choose **Update now** when prompted, or use **Settings → General → Check for updates now**. Turning off startup checks still allows manual checks. GitManager downloads the stable release from GitHub, checks its size and SHA-256 digest, waits for Git operations, builds and scripts, and restarts at the same path. You can cancel before installation begins. Save any pending settings changes first.
 
 Keep the EXE in a folder you can write to. The temporary helper keeps a backup until the new window initializes. If startup fails, it tries to restore and restart the previous version. The GitHub link remains available when the download cannot be verified or installed. Releases through v0.1.5 need a one-time manual upgrade to a version with the updater.
 
@@ -118,7 +118,8 @@ After building: double-click `gitmanager.exe`. On first launch go to `⚙ Settin
 | **🤖 AI agents** | Launch any CLI agent in a terminal (`wt` → `powershell` → `cmd` auto-detected, `cmd /K` keeps window open). Presets: Claude, Codex, Gemini, Copilot, Cursor, Aider — add your own. |
 | **📂 Explorer** | Icon button (`explorer` / `xdg-open`). |
 | **🔧 Config dropdowns** | Per-profile XML `key=value` switching (`App.config` `<add key="Database" value="...">`) – define `file`, `key`, options in `Settings → Languages/Profiles`, shown as dropdown per repo row. |
-| **⚙ Profiles** | Language profiles (e.g. `.NET` → `*.sln,*.slnf,*.slnx`, `Rust` → `Cargo.toml`) + agents + terminal preference; per-repo override in the card's `⋯` menu (*Profile*). Stored as `config.json` v16. |
+| **⚙ Profiles** | Language profiles (e.g. `.NET` → `*.sln,*.slnf,*.slnx`, `Rust` → `Cargo.toml`) + agents + terminal preference; per-repo override in the card's `⋯` menu (*Profile*). Stored as `config.json` v17. |
+| **[Scripts](#local-powershell-scripts)** | Run trusted local PowerShell scripts with saved defaults, optional confirmation, live output and a manual follow-up. |
 | **↕ Sorting** | Repo list sorted by last used (default) or by name — menu next to `Refresh` or `Settings → General → Sorting`. |
 | **🎨 Theming** | 5 themes: Light, Dark, Nord, Dracula, Solarized Light. Instant preview. |
 | **⏻ Autostart & updates** | Optional start with Windows (`Settings → General`, Registry Run key) and one-click updates from GitHub Releases. Automatic startup checks can be disabled for offline / corporate networks. |
@@ -140,6 +141,34 @@ Select a solution or solution filter in **Repositories**. The top right of the c
 - A failed build never launches an older executable. The error dialog lets you copy the diagnostics.
 
 GitManager uses MSBuild from Visual Studio when available, then looks for `msbuild` or `dotnet msbuild`. Install the project's SDK and targeting packs. Only build repositories you trust. Builds can run project-defined commands.
+
+## Local PowerShell scripts
+
+Open **Scripts → Add script**. The tab works even with no repositories configured. Choose a trusted local `.ps1` file and give the card a name. The list starts empty. GitManager never scans repositories for scripts.
+
+![Four script cards showing a simulated restore at 45 percent, its inputs, warning and output](assets/media/scripts.png)
+
+To try it without changing any data, save this example locally as `Preview.ps1`. Add a **List** parameter with the PowerShell name `Format`, enter `CSV` and `PDF` on separate lines, then choose `CSV` as the default. Select `PDF` on the card and click **Start**.
+
+```powershell
+param([string]$Format)
+Write-Output "Previewing $Format"
+Write-Output "PROGRESS 45"
+Start-Sleep -Seconds 2
+Write-Output "Preview complete"
+exit 0
+```
+
+- Each parameter has a label, a PowerShell name without the leading dash and a required default. Use **Text**, **List** or **Fixed value**. Names must be unique and use ASCII letters, digits or underscores, starting with a letter or underscore. Values must be nonempty, single-line strings without a leading dash. Each run resets only that card to its defaults.
+- For two restore presets, point two cards at the same local script. Give each a fixed backup, a fixed server and a list of allowed targets. Enable **Confirm before each run** and describe the risk of overwriting data. The local script must validate the target, handle failures and restore database access as appropriate. A failed run does not imply rollback.
+- Create a separate access card with an editable database field and a user field. On each restore card choose this follow-up and map the database parameter. After success, **Continue to** copies the actual target after checking it against the destination. Review the user and start the second script yourself. Saving changes to either card invalidates the previous handoff.
+- One script runs at a time per GitManager instance. While it runs, card definitions are locked. Switch tabs or minimize to the tray and use the status bar to return. Click the card status for the time, values and recent output. **Quit after run** waits for success. A failure keeps the app open and cancels any waiting update.
+
+GitManager uses `pwsh` on `PATH`, falling back to Windows PowerShell on Windows. The working directory is the script folder. The runner uses `-NoProfile -NonInteractive -File`, passes named values as separate arguments and respects the current execution policy. Use UTF-8 output. An exact stdout line such as `PROGRESS 45` updates the bar. Exit with code 0 on success and a nonzero code on failure. Wait for any child processes your task requires before exiting.
+
+**Keep credentials out of parameters and output.** Card definitions and defaults are stored in plain text in the local GitManager configuration. Command-line values may be visible to other tools. GitManager keeps run inputs and the last output excerpt in memory only. Removing a card leaves the script file untouched.
+
+Back up `config.json` before switching to an older build. Versions without script support can drop the cards when they save the configuration.
 
 ## AI sessions and work week
 
@@ -261,7 +290,8 @@ Config lives at `%APPDATA%\gitmanager\config\config.json` (resolved via `directo
 
 ```json
 {
-  "config_version": 16,
+  "config_version": 17,
+  "scripts": [],
   "roots": ["C:\\Dev"],
   "max_depth": 2,
   "active_profile_id": "dotnet",
@@ -304,6 +334,7 @@ Config lives at `%APPDATA%\gitmanager\config\config.json` (resolved via `directo
 - `program` + `args` support placeholders `{file}`, `{dir}`, `{repo}`. `use_shell=false` by default for safety; `allow_unsafe` enables `&|;`.
 - `terminal.preference`: `Auto` → `wt` → `powershell` → `cmd` (probed via `where`/`which`).
 - `merge_requests`: settings of the Merge Requests view — see [Configuration & downgrade](#configuration--downgrade).
+- `scripts` holds the [local PowerShell cards](#local-powershell-scripts), including their parameter defaults.
 
 ---
 
@@ -333,7 +364,8 @@ src/
   main.rs       # eframe bootstrap + load_icon (256)
   app.rs        # MyApp, image loaders, scan thread, branch dialog, top/status bars, language switch
   i18n.rs       # Language enum (En/De) + TEXTS table + tr() translations
-  config.rs     # AppConfig v16 (roots, profiles, agents, terminal, theme, language, repo_state, merge_requests) + migration
+  config.rs     # AppConfig v17 (roots, profiles, agents, terminal, theme, language, repo_state, merge_requests, scripts) + migration
+  scripts.rs / scripts/runner.rs  # Local script definitions, session values and PowerShell process
   git/          # mod.rs (RepoInfo, branches), fetch.rs, checkout.rs (safe/force/stash), worktree.rs,
                 #   cleanup.rs, launch.rs (IDE/agent/shell/explorer), ide_discovery.rs
   scanner.rs    # WalkDir + rayon, scan_repos + scan_solutions_for_repo (depth 3, cap 20)
@@ -362,7 +394,7 @@ src/
     theme.rs      # Light/Dark/Nord/Dracula/Solarized themes
 assets/
   icon.ico/icon.png (6 sizes, winres)
-  media/ (README screenshots & videos, generated by scripts/demo/run.sh)
+  media/ (README screenshots & videos)
   icons/*.svg (Simple Icons CC0 + Phosphor MIT)
 scripts/
   build.sh / build.ps1 (Docker → gitmanager.exe)
@@ -374,13 +406,15 @@ scripts/
 Run the script from the repository root with Bash, Docker and Docker Compose. The build downloads its dependencies as needed. Each recording runs in a separate container with networking disabled, a fresh `/home/demo` and its own virtual display. Only the Linux binary, the selected demo scripts and their example configuration are mounted as inputs.
 
 ```bash
-./scripts/demo/run.sh                 # All PNGs, MP4s and GIFs in assets/media
+./scripts/demo/run.sh                 # Repository, merge request, session and work week media
 ./scripts/demo/run.sh build            # Only the Build / Start card
 ./scripts/demo/run.sh shots week      # Screenshots and the AI Sessions / Work week tour
 ./scripts/demo/run.sh repos mrs       # Branch and merge request tours
 ```
 
 Set `DEMO_OUT` to a separate directory to preview a recording before replacing the README assets. The demo creates Git repositories with local mirrors, writes fictional Claude Code and Codex history and uses `fake-glab.py` for GitLab responses. It needs no credentials, account or installed AI agent. `record.sh` drives the UI with xdotool on Xvfb and captures it with ImageMagick and FFmpeg.
+
+The separate Scripts screenshot uses PowerShell with fictional inputs and simulated progress. It does not require a database.
 
 ---
 

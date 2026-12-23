@@ -10,6 +10,7 @@ mod project;
 mod pull;
 mod remove_worktree;
 pub(crate) mod repo_badges;
+mod scripts;
 mod updates;
 mod work_week;
 
@@ -43,6 +44,26 @@ const _: () = assert!(DEFAULT_WINDOW_SIZE[0] >= TOP_BAR_COMPACT_WIDTH);
 
 /// Kleinste Fenstergröße (Punkte, also unabhängig von der Skalierung).
 pub const MIN_WINDOW_SIZE: [f32; 2] = [920.0, 560.0];
+
+// ComboBox::width setzt nur die Mindestbreite. Auch lange benutzerdefinierte
+// Namen müssen den Platz für die Aktionen am rechten Rand frei lassen.
+fn top_combo(
+    ui: &mut egui::Ui,
+    id: &'static str,
+    selected: String,
+    width: f32,
+    contents: impl FnOnce(&mut egui::Ui),
+) -> egui::InnerResponse<Option<()>> {
+    ui.scope(|ui| {
+        ui.set_max_width(width);
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(selected)
+            .width(width)
+            .truncate()
+            .show_ui(ui, contents)
+    })
+    .inner
+}
 
 use crate::ui::icons::{ICON_CHEVRON_DOWN as ICON_SORT, ICON_GEAR, ICON_REFRESH, ICON_WARNING};
 
@@ -373,6 +394,7 @@ enum MainView {
     MergeRequests,
     ClaudeSessions,
     WorkWeek,
+    Scripts,
 }
 
 /// Was gerade die Refs der Repos hält: höchstens ein Scan, manueller Fetch
@@ -516,6 +538,7 @@ pub struct MyApp {
     main_view: MainView,
     work_week: work_week::WeekState,
     projects: project::Projects,
+    scripts: scripts::Scripts,
     claude: claude_sessions::ClaudeViewState,
     /// glab-Aufrufe der Sitzung (immer `GatedRunner`, E16); Tests: `FakeGlab`
     glab: Arc<dyn GlabRunner>,
@@ -685,6 +708,7 @@ impl MyApp {
             main_view: MainView::Repos,
             work_week: Default::default(),
             projects: Default::default(),
+            scripts: Default::default(),
             claude: claude_sessions::ClaudeViewState::new(),
             glab,
             glab_program,
@@ -748,6 +772,7 @@ impl MyApp {
         // M1: --minimized (Autostart) startet versteckt im Tray.
         // N6: gleiche Entscheidung wie main() (Single Source).
         let start_minimized = crate::start_minimized_flag();
+        crate::ui::theme::install_fonts(&cc.egui_ctx);
         crate::ui::theme::apply_theme(&cc.egui_ctx, &config.theme);
         // SVG Icons loader für egui_extras
         egui_extras::install_image_loaders(&cc.egui_ctx);
@@ -1549,10 +1574,13 @@ impl MyApp {
                 if let Some(shared) = &self.tray_shared {
                     clear_tray_popup(shared);
                 }
+            } else if self.defer_script_quit(ctx) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             } else {
                 // F1#F4: echter Fenster-Close — gebatchte Usage-Saves forcen
                 // wie bei Tray-Quit, sonst gehen MRU-Timestamps im
                 // Throttle-Fenster (<200 ms) verloren.
+                self.should_quit = true;
                 self.save_config_now();
             }
         }
@@ -1665,6 +1693,9 @@ impl MyApp {
                     self.show_main_window(ctx);
                 }
                 crate::tray_service::TrayAction::Quit => {
+                    if self.defer_script_quit(ctx) {
+                        continue;
+                    }
                     self.should_quit = true;
                     // L6: Usage-Timestamps nicht verlieren — Force-Flush
                     // (Throttle umgehen), sonst bleibt pending ungespeichert.
@@ -2241,7 +2272,7 @@ impl MyApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    // Platz für vier Ansichten, Auswahllisten und Aktionen bei 920 Punkten.
+                    // Platz für fünf Ansichten, Auswahllisten und Aktionen bei 920 Punkten.
                     ui.spacing_mut().button_padding.x = 4.;
                     if no_captions {
                         ui.spacing_mut().item_spacing.x = 4.;
@@ -2260,17 +2291,20 @@ impl MyApp {
                         );
                     }
                     let mut new_profile = self.config.active_profile_id.clone();
-                    let profile_combo = egui::ComboBox::from_id_salt("active_profile_top")
-                        .selected_text(self.config.get_active_profile().display_name.clone())
-                        .width(if no_captions { 66. } else { 86. })
-                        .show_ui(ui, |ui| {
+                    let profile_combo = top_combo(
+                        ui,
+                        "active_profile_top",
+                        self.config.get_active_profile().display_name.clone(),
+                        if no_captions { 66. } else { 86. },
+                        |ui| {
                             for p in &self.config.profiles {
                                 let is_active = p.id == self.config.active_profile_id;
                                 if ui.selectable_label(is_active, &p.display_name).clicked() {
                                     new_profile = p.id.clone();
                                 }
                             }
-                        });
+                        },
+                    );
                     if no_captions {
                         profile_combo
                             .response
@@ -2316,10 +2350,12 @@ impl MyApp {
                                 )
                             };
                             let mut agents_changed = false;
-                            let agent_combo = egui::ComboBox::from_id_salt("active_agent_top")
-                                .selected_text(current_text)
-                                .width(100.)
-                                .show_ui(ui, |ui| {
+                            let agent_combo = top_combo(
+                                ui,
+                                "active_agent_top",
+                                current_text,
+                                if no_captions { 78. } else { 100. },
+                                |ui| {
                                     // M6: keine Full-Clones pro Frame — nur
                                     // (id, display_name) snapshotten (2 Strings
                                     // statt kompletter AgentProfile inkl.
@@ -2357,7 +2393,8 @@ impl MyApp {
                                         self.config.active_agent_id = None;
                                         agents_changed = true;
                                     }
-                                });
+                                },
+                            );
                             if no_captions {
                                 agent_combo
                                     .response
@@ -2372,15 +2409,14 @@ impl MyApp {
                             }
                         } else if let Some(agent) = self.config.get_active_agent() {
                             ui.add_space(2.0);
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} {}",
-                                    tr(lang, "ai_label"),
-                                    agent.display_name
-                                ))
-                                .size(11.0)
-                                .color(COLOR_MUTED),
-                            );
+                            ui.scope(|ui| {
+                                ui.set_max_width(if no_captions { 78. } else { 120. });
+                                let text =
+                                    format!("{} {}", tr(lang, "ai_label"), agent.display_name);
+                                let label = RichText::new(&text).size(11.).color(COLOR_MUTED);
+                                ui.add(egui::Label::new(label).truncate())
+                                    .on_hover_text(text);
+                            });
                         }
                     }
 
@@ -2431,6 +2467,9 @@ impl MyApp {
                                     state.select_work_week_tab();
                                 }
                             }
+                        }
+                        if self.main_view == MainView::Scripts {
+                            return;
                         }
                         ui.add_space(8.0);
                         // E19: in der MR-Ansicht lädt „Aktualisieren“ die MRs neu.
@@ -2530,7 +2569,10 @@ impl MyApp {
                 });
 
                 // Only show path info when not collapsed
-                if !effective_collapse && !self.config.roots.is_empty() {
+                if self.main_view != MainView::Scripts
+                    && !effective_collapse
+                    && !self.config.roots.is_empty()
+                {
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
@@ -2597,7 +2639,7 @@ impl MyApp {
             });
     }
 
-    fn show_status_bar(&self, ui: &mut egui::Ui) {
+    fn show_status_bar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let lang = self.config.language;
         egui::Panel::bottom("status_bar")
@@ -2612,7 +2654,22 @@ impl MyApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if self.main_view == MainView::MergeRequests {
+                    if self.show_script_status(ui) {
+                        if let Some(message) = &self.status_message {
+                            ui.separator();
+                            ui.add(
+                                egui::Label::new(RichText::new(message).weak().size(11.))
+                                    .truncate(),
+                            );
+                        }
+                    } else if self.main_view == MainView::Scripts && self.status_message.is_none() {
+                        let text = tr_fmt(
+                            lang,
+                            "script_count",
+                            &[&self.config.scripts.len().to_string()],
+                        );
+                        ui.label(RichText::new(text).weak().size(11.0));
+                    } else if self.main_view == MainView::MergeRequests {
                         // Statusmeldung (3 s) hat Vorrang, sonst Hosts und Stand.
                         let (text, is_message) = self.mr_status_line();
                         let color = if is_message {
@@ -2815,10 +2872,10 @@ impl eframe::App for MyApp {
             if self.tray_shared.is_some() {
                 // Dedicated tray service handles tray events efficiently in its own viewport
                 self.maybe_sync_tray_service();
+                self.show_tray_service_viewport(ctx);
                 if !self.updates.installing() {
                     self.poll_tray_service_actions(ctx);
                 }
-                self.show_tray_service_viewport(ctx);
             } else {
                 // Kein Tray-Service (Erstellung fehlgeschlagen): kein Popup.
                 // Früherer Fallback (tray_event_rx + show_tray_popup_viewport) gestrichen.
@@ -2838,6 +2895,9 @@ impl eframe::App for MyApp {
         self.poll_projects(ctx);
         self.maybe_refresh_mr(ctx);
         self.handle_close_request(ctx);
+        // Auch wenn das Ergebnis im selben Frame eintrifft, muss ein
+        // Schließen während des Laufs bei Fehlern die Diagnose zeigen.
+        self.poll_scripts(ctx);
         // P5: gebatchte Usage-Saves hier flush (deckt auch ui()-Actions vom
         // Vorframe ab — max. 1 Save pro Frame).
         self.flush_config_save(ctx);
@@ -2872,6 +2932,7 @@ impl eframe::App for MyApp {
         self.show_new_session_dialog(&ctx);
         self.show_mr_pull_prompt(&ctx);
         self.show_project_dialog(&ctx);
+        self.show_script_dialogs(&ctx);
 
         egui::CentralPanel::default()
             .frame(
@@ -2888,6 +2949,10 @@ impl eframe::App for MyApp {
                 }
                 // Ansicht verlassen: Fokus gilt nicht mehr
                 self.mr_view.focus = None;
+                if self.main_view == MainView::Scripts {
+                    self.show_scripts(ui);
+                    return;
+                }
                 if self.main_view == MainView::WorkWeek {
                     self.show_work_week(ui);
                     return;

@@ -1,6 +1,18 @@
 use crate::config::Theme;
 use egui::{Color32, Visuals};
 
+/// Ubuntu Light fehlen u. a. die Pfeile und Kreise in den Beschriftungen.
+/// Die mitgelieferte Monospace-Schrift ergänzt nur die fehlenden Zeichen.
+pub fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .push("Hack".into());
+    ctx.set_fonts(fonts);
+}
+
 pub fn apply_theme(ctx: &egui::Context, theme: &Theme) {
     let mut visuals = match theme {
         Theme::Light => {
