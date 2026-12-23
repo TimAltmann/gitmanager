@@ -17,6 +17,7 @@ GitManager is licensed under the **MIT License** (see `LICENSE`). The table list
 | `eframe` | 0.38.1 | MIT OR Apache-2.0 | egui framework with the glow backend |
 | `egui` | 0.38.1 | MIT OR Apache-2.0 | Immediate-mode GUI |
 | `egui_extras` | 0.38.1 | MIT OR Apache-2.0 | SVG, file and image loaders |
+| `ring` | 0.17.14 | Apache-2.0 AND ISC | SHA-256 verification for updates |
 | `git2` | 0.22.0 | MIT OR Apache-2.0 | Safe bindings to libgit2 |
 | `serde` | 1.0.230 | MIT OR Apache-2.0 | Serialization |
 | `serde_json` | 1.0.157 | MIT OR Apache-2.0 | JSON |

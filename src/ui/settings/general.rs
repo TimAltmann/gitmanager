@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 pub(super) fn show_general_tab(
     ui: &mut egui::Ui,
     state: &mut SettingsState,
-    update_error: Option<&str>,
+    check: &mut super::UpdateCheck<'_>,
 ) {
     ui.label(
         RichText::new(
@@ -257,7 +257,23 @@ pub(super) fn show_general_tab(
             .color(Color32::from_rgb(120, 120, 120))
             .italics(),
         );
-        if let Some(err) = update_error {
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    !check.checking,
+                    egui::Button::new(tr(lang, "update_check_now")),
+                )
+                .clicked()
+            {
+                check.requested = true;
+            }
+            if check.checking {
+                ui.spinner();
+            } else if check.current {
+                ui.label(tr(lang, "update_current"));
+            }
+        });
+        if let Some(err) = check.error {
             ui.add_space(4.0);
             ui.label(
                 RichText::new(crate::i18n::tr_fmt(lang, "tray_update_error", &[err]))

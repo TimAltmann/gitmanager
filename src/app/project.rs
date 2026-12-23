@@ -278,6 +278,11 @@ fn program_to_start<'a>(
 }
 
 impl Projects {
+    #[cfg(any(windows, test))]
+    pub(super) fn has_jobs(&self) -> bool {
+        !self.jobs.is_empty()
+    }
+
     pub(super) fn works_on(&self, repo: &Path) -> bool {
         let same =
             |request: &Request| AppConfig::path_key(&request.repo) == AppConfig::path_key(repo);

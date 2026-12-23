@@ -56,6 +56,10 @@ Preview a conversation, expand a ticket and find the **Resume** button for the s
 2. Download `gitmanager-v<version>-windows-gnu.exe` from the release assets.
 3. Double-click to run — portable, no installer, no admin rights.
 
+On Windows x64, choose **Update now** when prompted, or use **Settings → General → Check for updates now**. Turning off startup checks still allows manual checks. GitManager downloads the stable release from GitHub, checks its size and SHA-256 digest, waits for Git and build jobs, and restarts at the same path. You can cancel before installation begins. Save any pending settings changes first.
+
+Keep the EXE in a folder you can write to. The temporary helper keeps a backup until the new window initializes. If startup fails, it tries to restore and restart the previous version. The GitHub link remains available when the download cannot be verified or installed. Releases through v0.1.5 need a one-time manual upgrade to a version with the updater.
+
 > CI builds also publish the `.exe` as a workflow artifact on every push to `main` (see `Actions → CI → Artifacts`).
 
 ### Option 2 — Build from source (no local Rust needed, via Docker)
@@ -117,7 +121,7 @@ After building: double-click `gitmanager.exe`. On first launch go to `⚙ Settin
 | **⚙ Profiles** | Language profiles (e.g. `.NET` → `*.sln,*.slnf,*.slnx`, `Rust` → `Cargo.toml`) + agents + terminal preference; per-repo override in the card's `⋯` menu (*Profile*). Stored as `config.json` v16. |
 | **↕ Sorting** | Repo list sorted by last used (default) or by name — menu next to `Refresh` or `Settings → General → Sorting`. |
 | **🎨 Theming** | 5 themes: Light, Dark, Nord, Dracula, Solarized Light. Instant preview. |
-| **⏻ Autostart & updates** | Optional start with Windows (`Settings → General`, Registry Run key) and optional update check against GitHub Releases on startup (can be turned off for offline / corporate networks). |
+| **⏻ Autostart & updates** | Optional start with Windows (`Settings → General`, Registry Run key) and one-click updates from GitHub Releases. Automatic startup checks can be disabled for offline / corporate networks. |
 | **🌐 Languages** | App UI in **English** and **German** — switch in the top bar (`Language`) or `Settings → Language`. |
 | **🪶 Portable** | Single `.exe` ~15 MB (with icon + SVGs), no installer, config in `%APPDATA%\gitmanager\config\config.json` (atomic write, auto-migration from legacy `repomanager`). |
 
@@ -161,7 +165,7 @@ In **AI Sessions**, search by repository, path, branch, title or last prompt. Fi
 
 **How the total works.** Each session spans its first to last recorded activity that day in local time, including breaks. For `SHOP-128`, the first two sessions overlap from 09:45 to 10:30. Together they cover 09:00–11:00. The third adds 11:30–12:15, giving **2 h 45 min** for the ticket. The half-hour gap is excluded.
 
-**Ticket matching.** Preview your pattern in **Settings → Work week**. The default `\b[A-Z][A-Z0-9]+-\d+\b` checks the session title first, then the branch. GitManager skips look-alikes such as `UTF-8`, `SHA-256`, `ISO-8601` and `GPT-4`. Unmatched sessions keep their own titles. Clear the pattern to disable grouping.
+**Ticket matching.** Preview your pattern in **Settings → Work week**. The default `\b[A-Z][A-Z0-9]+-\d+\b` checks the session title first, then the branches recorded that day, most recent first. For example, `feature-AB-1239-v2` matches `AB-1239` even after switching back to `main`. On the last active day, GitManager also checks the session branch. If neither the title nor a branch matches, it checks that day’s repository or worktree name. This also works when the recorded branch is `HEAD`. GitManager skips look-alikes such as `UTF-8`, `SHA-256`, `ISO-8601` and `GPT-4`. Unmatched sessions keep their own titles. Clear the pattern to disable grouping.
 
 ---
 
@@ -343,7 +347,8 @@ src/
                 #   remove_worktree.rs, cleanup.rs (dialog + workers), repo_badges.rs (MR chip per folder)
   tray.rs / tray_service.rs  # Windows tray icon, menu and popup service
   autostart.rs  # Windows autostart (Registry Run key)
-  updater.rs    # Update check against GitHub Releases
+  updater.rs    # GitHub release checks, asset selection and integrity checks
+  updater/install.rs # Windows update helper, replacement and rollback
   ui/
     claude_sessions.rs / work_week.rs  # Session list, previews and weekly journal
     merge_requests.rs  # Merge Requests view (two columns, chips, checkout menu)
