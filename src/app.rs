@@ -772,6 +772,7 @@ impl MyApp {
         // M1: --minimized (Autostart) startet versteckt im Tray.
         // N6: gleiche Entscheidung wie main() (Single Source).
         let start_minimized = crate::start_minimized_flag();
+        crate::ui::theme::install_fonts(&cc.egui_ctx);
         crate::ui::theme::apply_theme(&cc.egui_ctx, &config.theme);
         // SVG Icons loader für egui_extras
         egui_extras::install_image_loaders(&cc.egui_ctx);

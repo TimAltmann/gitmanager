@@ -160,16 +160,12 @@ pub(super) fn show_tray_icons_tab(ui: &mut egui::Ui, state: &mut SettingsState) 
         {
             state.draft.minimize_to_tray = minimize;
         }
-        ui.label(
-            RichText::new(if minimize {
-                tr(lang, "tray_minimize_hint_on")
-            } else {
-                tr(lang, "tray_minimize_hint_off")
-            })
-            .size(10.0)
-            .color(Color32::from_rgb(120, 120, 120))
-            .italics(),
-        );
+        let hint = if minimize {
+            "tray_minimize_hint_on"
+        } else {
+            "tray_minimize_hint_off"
+        };
+        super::setting_hint(ui, minimize, tr(lang, hint));
     }
     ui.add_space(8.0);
     ui.label(

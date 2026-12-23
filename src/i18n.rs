@@ -399,10 +399,10 @@ const TEXTS: &[(&str, &str, &str)] = &[
     ("tray_icons_title", "Tray Icons & Popup", "Tray Icons & Popup"),
     ("tray_behavior_title", "System Tray Behavior", "System Tray Verhalten"),
     ("tray_minimize_label", "Minimize to tray on close (instead of quit)", "Beim Schließen in Tray minimieren (statt beenden)"),
-    ("tray_minimize_hint_on", "✓ Window is hidden on close and keeps running in tray (left/right click: custom menu).", "✓ Das Fenster wird beim Schließen ausgeblendet und läuft im Tray weiter (Links-/Rechts-Klick: eigenes Menü)."),
+    ("tray_minimize_hint_on", "Window is hidden on close and keeps running in tray (left/right click: custom menu).", "Das Fenster wird beim Schließen ausgeblendet und läuft im Tray weiter (Links-/Rechts-Klick: eigenes Menü)."),
     ("tray_minimize_hint_off", "Window quits on close.", "Das Fenster wird beim Schließen beendet."),
     ("tray_update_label", "Check for updates on startup (GitHub Releases)", "Beim Start auf Updates prüfen (GitHub Releases)"),
-    ("tray_update_hint_on", "✓ api.github.com is queried once on startup (5 s timeout). Disable for offline/corporate networks. Takes effect after restart.", "✓ Beim Start wird einmalig api.github.com abgefragt (5 s Timeout). Deaktivieren für Offline-/Firmennetze. Änderung wirkt ab Neustart."),
+    ("tray_update_hint_on", "api.github.com is queried once on startup (5 s timeout). Disable for offline/corporate networks. Takes effect after restart.", "Beim Start wird einmalig api.github.com abgefragt (5 s Timeout). Deaktivieren für Offline-/Firmennetze. Änderung wirkt ab Neustart."),
     ("tray_update_hint_off", "Update check disabled — no network request on startup. Takes effect after restart.", "Update-Check deaktiviert — keine Netzwerkabfrage beim Start. Änderung wirkt ab Neustart."),
     ("autostart_label", "Start automatically with Windows", "Automatisch mit Windows starten"),
     ("autostart_hint", "Adds/removes GitManager in Windows Autostart (Registry Run key). Takes effect on next login.", "Trägt GitManager in den Windows-Autostart ein (Registry Run-Key). Wirkt ab der nächsten Anmeldung."),
@@ -984,6 +984,34 @@ pub fn count_text(lang: Language, n: usize, one: &str, many: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ui_fonts_cover_translations_and_inline_symbols() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        // Auch die direkt formatierten Versions-, Branch- und Statuszeilen.
+        let chars: std::collections::BTreeSet<_> = TEXTS
+            .iter()
+            .flat_map(|(_, en, de)| en.chars().chain(de.chars()))
+            .chain("→↑↓↻○●".chars())
+            .filter(|c| !c.is_control())
+            .collect();
+        ctx.run_ui(Default::default(), |ui| {
+            ui.fonts_mut(|fonts| {
+                for id in [
+                    egui::FontId::proportional(13.),
+                    egui::FontId::monospace(13.),
+                ] {
+                    let missing: String = chars
+                        .iter()
+                        .filter(|&&c| !fonts.has_glyph(&id, c))
+                        .collect();
+                    assert!(missing.is_empty(), "{:?} fehlt {missing:?}", id.family);
+                }
+            });
+        })
+        .drop_without_applying_deltas();
+    }
 
     #[test]
     fn language_default_is_en() {
