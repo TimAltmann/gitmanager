@@ -36,6 +36,17 @@ enum Download {
 }
 
 impl Updates {
+    // Ein fehlgeschlagenes Skript darf seine einzige Diagnose nicht durch
+    // einen bereits angeforderten Neustart verlieren.
+    #[cfg(windows)]
+    pub(super) fn cancel_for_script_error(&mut self) -> bool {
+        if matches!(self.stage, Stage::Downloading(_) | Stage::Waiting(_)) {
+            self.dismiss();
+            return true;
+        }
+        false
+    }
+
     fn dismiss(&mut self) {
         self.info = None;
         #[cfg(windows)]
@@ -145,6 +156,7 @@ impl MyApp {
             && self.branch_switch.is_none()
             && self.pending_branch_switches.is_empty()
             && !self.projects.has_jobs()
+            && self.scripts.deck.active.is_none()
     }
 
     #[cfg(windows)]
@@ -334,6 +346,26 @@ mod update_tests {
         assert!(app.updates.info.is_some());
         assert!(!app.updates.current);
         assert!(app.updates.error.is_none());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn script_failure_cancels_the_waiting_handoff() {
+        let mut updates = Updates::default();
+        let (go, wait) = mpsc::channel();
+        updates.stage = Stage::Waiting(go);
+        assert!(updates.cancel_for_script_error());
+        assert!(matches!(wait.try_recv(), Err(TryRecvError::Disconnected)));
+        assert!(!updates.installing());
+    }
+
+    #[test]
+    fn restart_waits_for_running_script() {
+        let mut app = tests::test_app();
+        app.scripts.deck.active = Some(1);
+        assert!(!app.can_restart_for_update());
+        app.scripts.deck.active = None;
+        assert!(app.can_restart_for_update());
     }
 
     #[test]

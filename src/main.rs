@@ -22,6 +22,7 @@ mod path_probe;
 mod process;
 mod project;
 mod scanner;
+mod scripts;
 mod text;
 mod tray;
 mod tray_service;
